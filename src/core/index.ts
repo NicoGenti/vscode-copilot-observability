@@ -13,6 +13,8 @@ export type { RunScanOptions } from "./scan.ts";
 export { computeMetrics, computeSessionMetrics } from "./metrics.ts";
 export {
   buildViewData,
+  configureRedaction,
+  getRedactionRunSecret,
   redactRequest,
   redactSession,
   redactText,

@@ -11,12 +11,15 @@ import {
   buildViewData,
   computeMetrics,
   computeSessionMetrics,
+  configureRedaction,
   exportHtml,
   exportJson,
   exportMarkdown,
+  getRedactionRunSecret,
   normalizeScan,
   redactSession,
   redactText,
+  sanitizeExportPayload,
 } from "../src/core/index.ts";
 import type { ExportPayload } from "../src/core/index.ts";
 
@@ -343,7 +346,7 @@ test("tolerates partial records and preserves adapter diagnostics per session", 
   assert.equal(first.diagnostics.length, 2);
 });
 
-test("redacts deterministically, hides raw strings, and is idempotent", () => {
+test("redacts stably within a run, hides raw strings, and is idempotent", () => {
   const normalized = normalizeScan(mergeScan());
   const merged = normalized.sessions.find((session) => session.id === MERGE_SESSION_ID);
   assert.ok(merged);
@@ -360,6 +363,31 @@ test("redacts deterministically, hides raw strings, and is idempotent", () => {
   assert.equal(redactText("hello"), redactText("hello"));
   assert.notEqual(redactText("hello"), redactText("world"));
   assert.equal(redactText(first.title, "title"), first.title);
+});
+
+test("keyed redaction: placeholders are stable within a run and differ across secrets", () => {
+  const original = getRedactionRunSecret();
+  try {
+    configureRedaction({ runSecret: "run-secret-one" });
+    const first = redactText("SAME CONTENT");
+    assert.match(first, /^text [0-9a-f]{8}$/);
+    assert.equal(redactText("SAME CONTENT"), first, "labels must be stable within one secret");
+
+    configureRedaction({ runSecret: "run-secret-two" });
+    const second = redactText("SAME CONTENT");
+    assert.notEqual(first, second, "a different run secret must yield a different placeholder");
+
+    configureRedaction({ runSecret: "run-secret-one" });
+    assert.equal(redactText("SAME CONTENT"), first, "re-configuring must be deterministic");
+  } finally {
+    configureRedaction({ runSecret: original });
+  }
+});
+
+test("the default run secret is 256-bit random and never appears in a placeholder", () => {
+  const secret = getRedactionRunSecret();
+  assert.match(secret, /^[0-9a-f]{64}$/);
+  assert.equal(redactText("anything").includes(secret), false);
 });
 
 test("computes hand-checked aggregate metrics with nearest-rank p90", () => {
@@ -534,6 +562,38 @@ test("exporters re-redact a hand-assembled payload (defence in depth)", () => {
     }
     assert.ok(output.includes("title "), "exports should show hash labels");
   }
+});
+
+test("the sanitizer allows only diagnostic vocabulary in a diagnostics message (M5)", () => {
+  const payload = buildViewData(normalizeScan(mergeScan()), { generatedAt: FIXED_GENERATED_AT });
+  const session = payload.sessions[0];
+  assert.ok(session);
+
+  const mutable = session as unknown as Record<string, unknown>;
+  // Non-diagnostic field named `message`: was exempted before, must be redacted.
+  mutable.message = "leak <script>alert(1)</script>";
+  mutable.diagnostics = [
+    {
+      code: "missing-request-field",
+      file: "workspaceStorage/aaaa/chatSessions/merge.json",
+      message: "missing or invalid field: requestId",
+    },
+    {
+      code: "jsonl-read-error",
+      file: "workspaceStorage/aaaa/chatSessions/merge.json",
+      message: "leak <script>alert(1)</script>",
+    },
+  ];
+
+  const safe = sanitizeExportPayload(payload);
+  const serialized = JSON.stringify(safe);
+  assert.equal(serialized.includes("<script>"), false, "no user content may pass the sanitizer");
+
+  const safeSession = safe.sessions[0] as unknown as Record<string, unknown>;
+  const diagnostics = safeSession.diagnostics as Array<{ message: string }>;
+  assert.equal(diagnostics[0].message, "missing or invalid field: requestId");
+  assert.match(diagnostics[1].message, /^text [0-9a-f]{8}$/);
+  assert.match(String(safeSession.message), /^text [0-9a-f]{8}$/);
 });
 
 test("degrades gracefully when only Class A snapshots exist (no usage)", () => {

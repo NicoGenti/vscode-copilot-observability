@@ -27,3 +27,14 @@ jobs:
 
       - name: Check (lint + typecheck + tests)
         run: npm run check
+
+      # DR-4 verification of the shipped artifact: the source-only scan in
+      # `npm run check` cannot see what the bundler inlines from dependencies.
+      - name: Build the server bundle
+        run: npm run build:server
+
+      - name: Build the UI bundle
+        run: npm run build:ui
+
+      - name: Verify the built UI bundle has no external references (DR-4)
+        run: node --test test/web-bundle.test.ts

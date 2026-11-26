@@ -435,12 +435,14 @@ function extractRequestRows(
   visit(patch, 0);
 }
 
+/**
+ * Class B rows are matched by the one key that is always present on a request
+ * patch record. Missing `timestamp`/`modelId` are reported by
+ * `buildRequestRow` as `missing-request-field` diagnostics and still yield a
+ * typed partial row — a silently dropped request would lose token usage.
+ */
 function isRequestRecord(record: Record<string, unknown>): boolean {
-  return (
-    stringField(record, "requestId") !== undefined &&
-    numberField(record, "timestamp") !== undefined &&
-    stringField(record, "modelId") !== undefined
-  );
+  return stringField(record, "requestId") !== undefined;
 }
 
 function collectSnapshotRequests(

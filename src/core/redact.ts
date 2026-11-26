@@ -10,12 +10,20 @@
  * `sanitizeExportPayload` again as defence in depth, so a payload that was
  * assembled by hand cannot leak a raw title, username or location.
  *
- * Placeholders are deterministic: the same input always yields the same
- * `kind <sha256-prefix>` token, across calls and processes. Placeholders are
- * also idempotent, so re-running redaction over a redacted payload is safe.
+ * Placeholders are keyed: `kind <hmac8>` is an HMAC-SHA256 prefix over the
+ * input, keyed by a per-run secret. Within one process run the same input
+ * always yields the same token (determinism by secret, so labels stay stable
+ * for the UI and tests); a different run secret yields different tokens, so a
+ * placeholder cannot be reversed by walking a dictionary of likely titles off
+ * a published export. Placeholders are also idempotent, so re-running
+ * redaction over a redacted payload is safe.
+ *
+ * The run secret is generated at module load with `randomBytes` and may be
+ * replaced once at startup via {@link configureRedaction}. It is never logged
+ * and never leaves the process (DR-2).
  */
 
-import { createHash } from "node:crypto";
+import { createHmac, randomBytes } from "node:crypto";
 
 import { computeMetrics } from "./metrics.ts";
 import {
@@ -37,9 +45,43 @@ export type RedactKind = "title" | "location" | "user" | "text";
 
 const PLACEHOLDER_PATTERN = /^(?:title|location|user|text|untitled) [0-9a-f]{8}$/;
 
+/** Bytes of the per-run HMAC key; 32 bytes = 256 bits of entropy. */
+const RUN_SECRET_BYTES = 32;
+
+/**
+ * Per-run HMAC key. Generated once at module load so the module is safe to use
+ * without any setup; `startServer` replaces it with the freshly minted session
+ * token so redaction is keyed to a value that only exists for this run.
+ */
+let runSecret: string = randomBytes(RUN_SECRET_BYTES).toString("hex");
+
+/**
+ * Replace the redaction run secret. Called once at server startup with the
+ * newly minted token (deliberate single-key reuse, inside the process only).
+ * Tests call it to compare runs; an omitted/empty secret mints a fresh random
+ * one, so reconfiguring never leaves the module without a key.
+ */
+export function configureRedaction(options: { runSecret?: string } = {}): void {
+  const supplied = options.runSecret;
+  runSecret =
+    supplied !== undefined && supplied.length > 0
+      ? supplied
+      : randomBytes(RUN_SECRET_BYTES).toString("hex");
+}
+
+/**
+ * Informational only: lets a caller confirm a secret was configured. MUST NOT
+ * be logged or exported to a client (DR-2).
+ */
+export function getRedactionRunSecret(): string {
+  return runSecret;
+}
+
 /**
  * Structural identifiers are not user content and must survive sanitization so
- * the report stays useful. Everything else that is a string gets redacted.
+ * the report stays useful. Free-form keys are deliberately absent: `message`
+ * is not structural (user chat bodies use it), so it is only allowed through by
+ * shape inside a diagnostic record (see DIAGNOSTIC_MESSAGE_PATTERN).
  */
 const STRUCTURAL_STRING_KEYS = new Set([
   "id",
@@ -53,8 +95,14 @@ const STRUCTURAL_STRING_KEYS = new Set([
   "date",
   "code",
   "file",
-  "message",
 ]);
+
+/**
+ * Scanner diagnostics are structural vocabulary (`missing or invalid field:
+ * requestId`). A `diagnostics[].message` that does not match is user content
+ * and gets redacted like any other free-form string.
+ */
+const DIAGNOSTIC_MESSAGE_PATTERN = /^[A-Za-z0-9 .:/_-]+$/;
 
 /**
  * Replace a free-form string with a stable placeholder. Already-redacted
@@ -164,25 +212,31 @@ function sanitizeValue(value: unknown): unknown {
   if (typeof value === "object" && value !== null) {
     const result: Record<string, unknown> = {};
     for (const [key, child] of Object.entries(value)) {
-      result[key] = sanitizeChild(key, child);
+      result[key] = sanitizeChild(key, child, false);
     }
     return result;
   }
   return value;
 }
 
-function sanitizeChild(key: string, value: unknown): unknown {
+function sanitizeChild(key: string, value: unknown, inDiagnosticRecord: boolean): unknown {
   if (typeof value === "string") {
+    if (inDiagnosticRecord && key === "message") {
+      return DIAGNOSTIC_MESSAGE_PATTERN.test(value) ? value : redactText(value);
+    }
     if (STRUCTURAL_STRING_KEYS.has(key) || PLACEHOLDER_PATTERN.test(value)) return value;
     return redactByKey(key, value);
   }
   if (Array.isArray(value)) {
-    return value.map((item) => sanitizeChild(key, item));
+    // Only an array reached through a `diagnostics` key opens the structural
+    // message allowance; anywhere else a `message` is user content.
+    const itemsAreDiagnostics = key === "diagnostics";
+    return value.map((item) => sanitizeChild(key, item, itemsAreDiagnostics));
   }
   if (typeof value === "object" && value !== null) {
     const result: Record<string, unknown> = {};
     for (const [childKey, child] of Object.entries(value)) {
-      result[childKey] = sanitizeChild(childKey, child);
+      result[childKey] = sanitizeChild(childKey, child, inDiagnosticRecord);
     }
     return result;
   }
@@ -212,5 +266,5 @@ function resolveGeneratedAt(value: string | Date | undefined): string {
 }
 
 function hash8(value: string): string {
-  return createHash("sha256").update(value, "utf8").digest("hex").slice(0, 8);
+  return createHmac("sha256", runSecret).update(value, "utf8").digest("hex").slice(0, 8);
 }

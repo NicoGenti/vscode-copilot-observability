@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { after, before, test } from "node:test";
@@ -289,6 +289,79 @@ test("discovers the globalStorage/emptyWindowChatSessions layout", () => {
   assert.equal(session.workspaceHash, EMPTY_WINDOW_WORKSPACE_HASH);
   assert.equal(session.sessionId, "44444444-4444-4444-8444-444444444444");
   assert.equal(session.customTitle, "<synthetic empty window title>");
+});
+
+test("keeps kind-2 request patches with missing fields as partial rows plus diagnostics (M4)", async () => {
+  const partialRoot = await mkdtemp(join(tmpdir(), "vscode-copilot-adapter-partial-"));
+  const relativePath = `workspaceStorage/${HASH_CLASS_B}/chatSessions/partial-request.jsonl`;
+  const absolutePath = join(partialRoot, ...relativePath.split("/"));
+  const lines = [
+    JSON.stringify({
+      kind: 0,
+      v: {
+        __schemaVersion: 3,
+        version: 3,
+        sessionId: "55555555-5555-4555-8555-555555555555",
+        creationDate: 1730002000000,
+        requests: [],
+      },
+    }),
+    JSON.stringify({
+      kind: 2,
+      v: [
+        {
+          requestId: "req-partial-1",
+          timestamp: 1730002001000,
+          result: {
+            metadata: {
+              promptTokens: 7,
+              outputTokens: 3,
+              summaries: [{ usage: { total_tokens: 10 } }],
+            },
+          },
+        },
+      ],
+    }),
+    JSON.stringify({
+      kind: 2,
+      v: [{ requestId: "req-partial-2", modelId: "synthetic-model-c" }],
+    }),
+  ];
+
+  try {
+    await mkdir(dirname(absolutePath), { recursive: true });
+    await writeFile(absolutePath, `${lines.join("\n")}\n`, "utf8");
+    const result = await scanVsCodeStorage({ root: partialRoot });
+
+    assert.equal(result.stats.filesScanned, 1);
+    assert.equal(result.stats.jsonlLines, lines.length);
+
+    const missingModel = result.requests.find((row) => row.requestId === "req-partial-1");
+    assert.ok(missingModel, "a kind-2 row missing modelId must not be silently dropped");
+    assert.equal(missingModel.source, "class-b");
+    assert.equal(missingModel.relativePath, relativePath);
+    assert.equal(missingModel.timestamp, 1730002001000);
+    assert.equal(missingModel.modelId, undefined);
+    assert.equal(missingModel.result?.metadata?.promptTokens, 7);
+
+    const missingTimestamp = result.requests.find((row) => row.requestId === "req-partial-2");
+    assert.ok(missingTimestamp, "a kind-2 row missing timestamp must not be silently dropped");
+    assert.equal(missingTimestamp.timestamp, undefined);
+    assert.equal(missingTimestamp.modelId, "synthetic-model-c");
+
+    const partialDiagnostics = result.diagnostics.filter(
+      (diagnostic) => diagnostic.code === "missing-request-field",
+    );
+    assert.deepEqual(partialDiagnostics.map((diagnostic) => diagnostic.message).sort(), [
+      "missing or invalid field: modelId",
+      "missing or invalid field: timestamp",
+    ]);
+    for (const diagnostic of partialDiagnostics) {
+      assert.equal(diagnostic.file, relativePath);
+    }
+  } finally {
+    await rm(partialRoot, { recursive: true, force: true });
+  }
 });
 
 test("resolves the default root from APPDATA at runtime and never hard-codes it", async () => {
