@@ -8,10 +8,13 @@
  *
  * Authentication model (DR-6):
  * - `GET /login` serves the static login shell without a cookie.
+ * - The static shell (`GET /` and the hashed `/ui/*` assets) is public so the
+ *   SPA can render the login screen before any cookie exists; it carries no
+ *   storage content. Every data route still requires the cookie.
  * - `POST /login` exchanges the token-file contents for a signed session cookie;
  *   JSON `{ token }` and `application/x-www-form-urlencoded` are both accepted so
  *   the pre-UI fallback page works without scripts.
- * - Every other route (API and static UI) requires the cookie and returns
+ * - Every other route (API and SPA fallback) requires the cookie and returns
  *   `401 { "error": "unauthorized" }` otherwise. Auth is checked before routing,
  *   so an unauthenticated probe cannot discover which API paths exist.
  */
@@ -102,7 +105,13 @@ async function handleRequest(
     return;
   }
 
-  if (!isAuthenticated(context, request)) {
+  // DR-6: the static shell (index.html + hashed assets) must load before the
+  // session cookie exists; it carries no storage content. This is what makes
+  // the printed ready-login URL (`/?token=...`) and the SPA login screen
+  // reachable at all. Every data route below stays behind the cookie gate.
+  const staticShell = method === "GET" && (pathname === "/" || pathname.startsWith(UI_MOUNT));
+
+  if (!staticShell && !isAuthenticated(context, request)) {
     sendJson(response, 401, { error: "unauthorized" });
     return;
   }

@@ -12,9 +12,11 @@ Apple-style glass look. Findings can be exported to HTML, Markdown or JSON.
 - **No telemetry, no egress.** The app makes no outbound network requests and the
   built UI references no CDN assets, fonts or analytics.
 - **Loopback only.** The server refuses any non-loopback bind address.
-- **Authenticated by default.** Each startup mints a fresh random token in an OS
-  temporary file. Paste it on the login page to receive an HTTP-only session
-  cookie. The token file is deleted on graceful shutdown.
+- **Authenticated by default.** Each startup mints a fresh random token and
+  prints a ready-to-use login URL carrying it; opening that URL unlocks the
+  dashboard and strips the token from the address bar. The token file remains
+  as a copy/paste fallback and is deleted on graceful shutdown. The browser
+  keeps only an HTTP-only session cookie.
 - **Redacted output.** Chat message bodies, usernames and titles are replaced by
   deterministic placeholders before any API response or export is produced.
 
@@ -34,10 +36,13 @@ npm run start
 The server scans your local VS Code storage read-only, then prints:
 
 - the loopback URL (default `http://127.0.0.1:4173`),
-- the path of the token file created for this run.
+- a ready-to-use login URL with the one-time token embedded,
+- the path of the token file created for this run (the copy/paste fallback).
 
-Open the URL, read the token from that file, and paste it on the login page.
-Press `Ctrl+C` to stop; the token file is removed.
+Open the printed `URL:` line and the dashboard unlocks automatically; the app
+exchanges the token for a session cookie and removes it from the address bar.
+If you prefer, open the loopback URL and paste the token file contents on the
+login page instead. Press `Ctrl+C` to stop; the token file is removed.
 
 `npm run build` is required on a fresh clone because `npm run start` serves the
 prebuilt UI. Optional environment variables: `HOST` (loopback only), `PORT`
@@ -55,6 +60,7 @@ root override for development).
 | `npm run build`      | Build both targets                                          |
 | `npm run build:server` | Bundle the server to `dist-server/server.mjs`             |
 | `npm run build:ui`   | Build the SPA to `dist-ui/`                                 |
+| `node --test test/web-bundle.test.ts` | Verify the built `dist-ui` bundle references no external resources (DR-4); run it after `npm run build:ui` |
 | `npm run dev`        | Run the server directly with `node --watch`                 |
 
 Tests use synthetic fixtures only and never read live VS Code storage.

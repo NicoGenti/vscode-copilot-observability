@@ -5,18 +5,23 @@ import { ApiError, type ApiClient } from "../lib/api.ts";
 
 export interface LoginPageProps {
   client: ApiClient;
+  /** Contextual notice, e.g. the token embedded in the startup URL was refused. */
+  message?: string | null;
 }
 
 /**
  * Token exchange. The token is user-provided, held only in component state and
- * sent once to `POST /login`; nothing is logged or persisted. On success the
- * server has set the HttpOnly cookie, so a full navigation to `/` boots the
- * authenticated dashboard.
+ * sent once to `POST /login`; nothing is logged or persisted. The startup URL
+ * (`?token=…`) is the primary path and is handled by the app shell before this
+ * page renders; the form remains the fallback for the printed token file. On
+ * success the server has set the HttpOnly cookie, so a full navigation to `/`
+ * boots the authenticated dashboard.
  */
-export function LoginPage({ client }: LoginPageProps) {
+export function LoginPage({ client, message = null }: LoginPageProps) {
   const [token, setToken] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const shownError = error ?? message;
 
   async function submit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
@@ -48,8 +53,9 @@ export function LoginPage({ client }: LoginPageProps) {
           Sign in
         </h1>
         <p className="mt-2 text-sm leading-relaxed text-ink-soft">
-          Open the token file printed at server startup and paste its contents below. The token is
-          exchanged for an HttpOnly session cookie and is never stored by the browser app.
+          Open the login URL printed at server startup: it carries a one-time token that is
+          exchanged automatically for an HttpOnly session cookie. If you prefer, paste the
+          contents of the printed token file below.
         </p>
 
         <form className="mt-6 space-y-4" onSubmit={(event) => void submit(event)}>
@@ -68,13 +74,13 @@ export function LoginPage({ client }: LoginPageProps) {
               spellCheck={false}
               required
               onChange={(event) => setToken(event.target.value)}
-              aria-describedby={error === null ? undefined : "login-error"}
+              aria-describedby={shownError === null ? undefined : "login-error"}
             />
           </div>
 
-          {error !== null ? (
+          {shownError !== null ? (
             <p id="login-error" role="alert" className="text-sm text-danger">
-              {error}
+              {shownError}
             </p>
           ) : null}
 

@@ -4,11 +4,16 @@
  * Startup sequence (DR-5, DR-6):
  * 1. Resolve and validate the listen address: only loopback is accepted, any
  *    other value (including `0.0.0.0`, `::` and public hostnames) is a fatal
- *    startup error.
+ *    startup error. `localhost` is mapped to `127.0.0.1`; no DNS lookup is ever
+ *    performed. After `listen`, the bound address is re-checked and a
+ *    non-loopback socket is closed and refused.
  * 2. Scan VS Code storage read-only and normalize it once, in process, BEFORE
  *    listening. Scan failures abort startup with a structural message only.
  * 3. Mint a 256-bit random token, write it to an OS temporary token file, print
- *    that path plus the URL (never the token itself).
+ *    a ready-to-use login URL embedding that token plus the token-file path as
+ *    the copy/paste fallback, and use it as the in-process redaction run
+ *    secret. The URL line is the only place the token is printed (sibling
+ *    style); the token file keeps the same value for manual login.
  * 4. Bind loopback and serve the authenticated API and the built UI.
  * 5. On graceful shutdown, close the server and delete the token file.
  *
@@ -27,11 +32,13 @@ import { existsSync, unlinkSync } from "node:fs";
 import { unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import type { Server } from "node:http";
+import { isIPv4 } from "node:net";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { runScan } from "../core/index.ts";
+import { configureRedaction, runScan } from "../core/index.ts";
 import { createRequestHandler, signSessionToken } from "./routes.ts";
 
 /** Loopback bind default (DR-5). */
@@ -41,8 +48,13 @@ export const DEFAULT_PORT = 4173;
 
 const TOKEN_BYTES = 32;
 const TOKEN_DIR_PREFIX = "vscode-copilot-observability-token-";
-const LOOPBACK_HOSTNAMES = new Set(["localhost", "127.0.0.1", "::1"]);
-const IPV4_LOOPBACK = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
+const LOCALHOST_NAME = "localhost";
+const IPV4_LOOPBACK = "127.0.0.1";
+const IPV6_LOOPBACK = "::1";
+/** Canonical IPv4 octet: no leading zeros, so `127.0.0.01` is rejected. */
+const CANONICAL_OCTET = /^(?:0|[1-9]\d{0,2})$/;
+/** IPv4-mapped loopback as reported by some dual-stack kernels. */
+const IPV4_MAPPED_LOOPBACK = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i;
 
 /** Options accepted by {@link startServer}; every field is optional. */
 export interface ServerOptions {
@@ -74,14 +86,16 @@ export interface RunningServer {
 }
 
 /**
- * Accept exactly the loopback forms allowed by DR-5: IPv4 `127.x.x.x`, IPv6
- * `::1`, or the hostnames `localhost`/`127.0.0.1`/`::1`. No DNS lookup is made
- * (that would be outbound), so a public hostname is always rejected.
+ * Accept exactly the loopback forms allowed by DR-5 and return the IP that will
+ * be bound. `localhost` maps to `127.0.0.1`; IPv4 must be canonical loopback
+ * (`127.0.0.0/8`, no leading-zero octets); IPv6 must be literally `::1`.
+ * Nothing is resolved through DNS (that would be an outbound request), so a
+ * public hostname can never be accepted.
  */
 export function assertLoopbackHost(host: string): string {
   const value = host.trim().toLowerCase();
-  if (LOOPBACK_HOSTNAMES.has(value)) return value;
-  if (isIpv4Loopback(value)) return value;
+  const candidate = value === LOCALHOST_NAME ? IPV4_LOOPBACK : value;
+  if (isLoopbackIp(candidate)) return candidate;
   const shown = value.length === 0 ? "<empty>" : value;
   throw new Error(`refusing to bind non-loopback host "${shown}"; loopback only (DR-5)`);
 }
@@ -113,6 +127,10 @@ export async function startServer(options: ServerOptions = {}): Promise<RunningS
   );
 
   const token = randomBytes(TOKEN_BYTES).toString("hex");
+  // H1: key every redaction placeholder with this run's secret. The token is
+  // already minted for this single process run; it is never logged and never
+  // leaves the machine beyond the 0600 token file.
+  configureRedaction({ runSecret: token });
   const tokenFilePath = join(options.tokenDir ?? tmpdir(), tokenFileName());
 
   try {
@@ -138,23 +156,27 @@ export async function startServer(options: ServerOptions = {}): Promise<RunningS
     throw error;
   }
 
+  // Post-bind assertion (DR-5): trust the socket, not the request string. A
+  // non-loopback bound address is closed and refused structurally.
   const address = server.address();
+  if (!isBoundLoopbackAddress(address)) {
+    await closeListener(server);
+    await unlink(tokenFilePath).catch(() => undefined);
+    throw new Error("refusing to serve a non-loopback bound address; loopback only (DR-5)");
+  }
+
   const boundPort = typeof address === "object" && address !== null ? address.port : port;
   const url = `http://${formatHostForUrl(host)}:${boundPort}`;
 
   log(`vscode-copilot-observability listening at ${url}`);
-  log(`token file: ${tokenFilePath}`);
-  log("one-time token: open the token file and paste its contents on the login page");
+  log(`URL: ${url}/?token=${token}`);
+  log(`token file: ${tokenFilePath} (fallback if you prefer copy/paste)`);
 
   let closed = false;
   const close = async (): Promise<void> => {
     if (closed) return;
     closed = true;
-    await new Promise<void>((resolveClose) => {
-      server.close(() => resolveClose());
-      // Release idle keep-alive sockets so shutdown never hangs.
-      server.closeAllConnections();
-    });
+    await closeListener(server);
     await unlink(tokenFilePath).catch(() => undefined);
   };
 
@@ -162,9 +184,25 @@ export async function startServer(options: ServerOptions = {}): Promise<RunningS
 }
 
 function isIpv4Loopback(host: string): boolean {
-  const match = IPV4_LOOPBACK.exec(host);
-  if (match === null) return false;
-  return match.slice(1).every((octet) => Number(octet) <= 255);
+  if (!isIPv4(host)) return false;
+  const octets = host.split(".");
+  if (octets.length !== 4 || octets[0] !== "127") return false;
+  return octets.every((octet) => CANONICAL_OCTET.test(octet) && Number(octet) <= 255);
+}
+
+/** Loopback check over an already-resolved literal IP (post-bind assertion). */
+function isLoopbackIp(value: string): boolean {
+  if (value === IPV6_LOOPBACK) return true;
+  return isIpv4Loopback(value);
+}
+
+function isBoundLoopbackAddress(address: AddressInfo | string | null): boolean {
+  if (typeof address !== "object" || address === null) return false;
+  const bound = address.address.toLowerCase();
+  const mapped = IPV4_MAPPED_LOOPBACK.exec(bound);
+  const mappedHost = mapped?.[1];
+  if (mappedHost !== undefined) return isIpv4Loopback(mappedHost);
+  return isLoopbackIp(bound);
 }
 
 function tokenFileName(): string {
@@ -188,6 +226,14 @@ function listen(server: Server, port: number, host: string): Promise<void> {
       server.removeListener("error", onError);
       resolveListen();
     });
+  });
+}
+
+function closeListener(server: Server): Promise<void> {
+  return new Promise<void>((resolveClose) => {
+    server.close(() => resolveClose());
+    // Release idle keep-alive sockets so shutdown never hangs.
+    server.closeAllConnections();
   });
 }
 

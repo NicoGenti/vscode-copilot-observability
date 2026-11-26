@@ -8,6 +8,7 @@ import {
 
 import { ApiError, createApiClient, LOGIN_PATH } from "./lib/api.ts";
 import { errorMessage } from "./lib/format.ts";
+import { loginWithUrlToken } from "./lib/login.ts";
 import { ExportBar } from "./components/ExportBar.tsx";
 import { LoginPage } from "./components/LoginPage.tsx";
 import { SessionList } from "./components/SessionList.tsx";
@@ -17,23 +18,30 @@ import { Toast, type ToastTone } from "./components/Toast.tsx";
 
 type Phase = "booting" | "login" | "dashboard" | "error";
 
+/** Shown when the token embedded in the startup URL is refused. */
+const TOKEN_REJECTED_MESSAGE =
+  "That login URL token was not accepted. It may belong to an earlier server run: use the URL or token file printed by the server that is running now.";
+
 interface ToastState {
   tone: ToastTone;
   message: string;
 }
 
 /**
- * App shell: boot auth probe → login or dashboard.
+ * App shell: URL-token auto-login → boot auth probe → login or dashboard.
  *
- * The boot probe is `GET /api/health`. A `401` means the session cookie is
- * absent or stale, so the login page renders; any other failure is a local
- * server problem and shows a retry state. After a successful token exchange the
- * page navigates to `/` so the whole SPA boots with the new cookie.
+ * When the startup URL embeds the one-time token (`?token=…` or `#/?token=…`),
+ * the token is exchanged once through `POST /login`, the address bar is
+ * stripped with `history.replaceState`, and the normal boot probe follows. A
+ * refused token falls back to the login page with an explanatory message. The
+ * boot probe is `GET /api/health`: a `401` renders the login page; any other
+ * failure is a local server problem and shows a retry state.
  */
 export function App() {
   const [phase, setPhase] = useState<Phase>("booting");
   const [bootAttempt, setBootAttempt] = useState(0);
   const [bootError, setBootError] = useState<string | null>(null);
+  const [loginMessage, setLoginMessage] = useState<string | null>(null);
   const [toast, setToast] = useState<ToastState | null>(null);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
 
@@ -46,21 +54,37 @@ export function App() {
     }
   }, []);
 
+  /** Replace the address bar without a reload (used to strip the token). */
+  const replaceUrl = useCallback((url: string) => {
+    if (typeof window !== "undefined") window.history.replaceState(null, "", url);
+  }, []);
+
   const client = useMemo(() => createApiClient({ navigate: handleNavigate }), [handleNavigate]);
 
   useEffect(() => {
     let cancelled = false;
     setBootError(null);
-    client
-      .health()
-      .then(() => {
+    void (async () => {
+      try {
+        const outcome = await loginWithUrlToken({
+          href: typeof window === "undefined" ? "" : window.location.href,
+          login: (token) => client.login(token),
+          replaceUrl,
+        });
+        if (cancelled) return;
+        if (outcome === "rejected") {
+          setLoginMessage(TOKEN_REJECTED_MESSAGE);
+          setPhase("login");
+          return;
+        }
+
+        await client.health();
         if (cancelled) return;
         setPhase("dashboard");
         if (typeof window !== "undefined" && window.location.pathname === LOGIN_PATH) {
-          window.history.replaceState(null, "", "/");
+          replaceUrl("/");
         }
-      })
-      .catch((error: unknown) => {
+      } catch (error) {
         if (cancelled) return;
         if (error instanceof ApiError && error.status === 401) {
           setPhase("login");
@@ -68,11 +92,12 @@ export function App() {
         }
         setPhase("error");
         setBootError(errorMessage(error));
-      });
+      }
+    })();
     return () => {
       cancelled = true;
     };
-  }, [client, bootAttempt]);
+  }, [client, bootAttempt, replaceUrl]);
 
   function retryBoot(): void {
     setPhase("booting");
@@ -90,7 +115,7 @@ export function App() {
   }
 
   if (phase === "login") {
-    return <LoginPage client={client} />;
+    return <LoginPage client={client} message={loginMessage} />;
   }
 
   if (phase === "error") {

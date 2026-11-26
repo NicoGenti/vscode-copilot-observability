@@ -129,12 +129,33 @@ function assertNoRawFixtureStrings(text: string): void {
   }
 }
 
-test("accepts exactly loopback bind values and rejects everything else", () => {
-  for (const allowed of ["127.0.0.1", "127.8.9.10", "127.0.0.1", "::1", "localhost", "LOCALHOST"]) {
-    assert.equal(assertLoopbackHost(allowed), allowed.toLowerCase());
+test("accepts exactly loopback bind values and resolves them to a literal IP", () => {
+  const accepted: ReadonlyArray<readonly [string, string]> = [
+    ["127.0.0.1", "127.0.0.1"],
+    ["127.8.9.10", "127.8.9.10"],
+    ["::1", "::1"],
+    ["localhost", "127.0.0.1"],
+    ["LOCALHOST", "127.0.0.1"],
+    ["  LocalHost  ", "127.0.0.1"],
+  ];
+  for (const [input, expected] of accepted) {
+    assert.equal(assertLoopbackHost(input), expected);
   }
-  for (const rejected of ["0.0.0.0", "::", "192.168.1.5", "10.0.0.1", "example.com", ""]) {
-    assert.throws(() => assertLoopbackHost(rejected), /loopback/);
+
+  const rejected = [
+    "0.0.0.0",
+    "::",
+    "0:0:0:0:0:0:0:1",
+    "127.0.0.01",
+    "127.000.0.001",
+    "192.168.1.5",
+    "10.0.0.1",
+    "example.com",
+    "127.0.0.1:4173",
+    "",
+  ];
+  for (const host of rejected) {
+    assert.throws(() => assertLoopbackHost(host), /loopback/, `expected "${host}" to be rejected`);
   }
 });
 
@@ -153,7 +174,29 @@ test("fails startup loudly for a non-loopback HOST", async () => {
   }
 });
 
-test("mints a 256-bit token file and prints its path and URL but not the token", async () => {
+test("binding the localhost alias succeeds and the bound address is 127.0.0.1", async () => {
+  const running = await startServer({
+    host: "localhost",
+    port: 0,
+    root: scanRoot,
+    uiDir,
+    tokenDir,
+    log: () => undefined,
+  });
+
+  try {
+    assert.equal(running.host, "127.0.0.1");
+    const address = running.server.address();
+    assert.ok(typeof address === "object" && address !== null, "server must report a bound address");
+    assert.equal(address.address, "127.0.0.1");
+    assert.ok(running.url.startsWith("http://127.0.0.1:"), `unexpected url: ${running.url}`);
+    assert.ok(running.port > 0, "an ephemeral port must be reported");
+  } finally {
+    await running.close();
+  }
+});
+
+test("prints a ready login URL embedding the token once, plus the token-file fallback", async () => {
   assert.ok(existsSync(app.tokenFilePath), "token file must exist while running");
   assert.ok(basename(app.tokenFilePath).startsWith(TOKEN_PREFIX));
 
@@ -162,10 +205,22 @@ test("mints a 256-bit token file and prints its path and URL but not the token",
   assert.match(app.token, TOKEN_PATTERN);
 
   const printed = startupLog.join("\n");
-  assert.ok(printed.includes(app.tokenFilePath), "startup must print the token file path");
-  assert.ok(printed.includes(app.url), "startup must print the listen URL");
-  assert.ok(printed.includes("token file:"), "startup must hint at the token file");
-  assert.equal(printed.includes(app.token), false, "the token itself must never be logged");
+  const urlLine = startupLog.find((line) => line.startsWith("URL: "));
+  assert.ok(urlLine !== undefined, "startup must print a ready-to-use login URL line");
+  assert.equal(urlLine, `URL: ${app.url}/?token=${app.token}`);
+
+  // Host and port are the bound loopback values, never the request string.
+  const boundLoopback = /^URL: http:\/\/127\.0\.0\.1:(\d+)\/\?token=([0-9a-f]{64})$/;
+  const match = boundLoopback.exec(urlLine);
+  assert.ok(match !== null, `URL line must use the bound loopback host: ${urlLine}`);
+  assert.equal(Number(match?.[1]), app.port);
+  assert.equal(match?.[2], app.token);
+
+  // The token is exposed exactly once — on the intended URL line only.
+  assert.equal(printed.split(app.token).length - 1, 1, "the token must appear exactly once");
+  assert.ok(printed.includes(app.tokenFilePath), "startup must keep printing the token file path");
+  assert.ok(printed.includes("token file:"), "startup must label the token-file fallback");
+  assert.ok(printed.includes("fallback"), "startup must mark the token file as the fallback");
 });
 
 test("rejects a wrong token without setting a cookie", async () => {
@@ -330,16 +385,27 @@ test("exports redacted HTML, Markdown and JSON through the core exporters", asyn
   assert.equal(scopedPayload.sessions[0]?.id, SESSION_CLASS_B);
 });
 
-test("serves the login shell unauthenticated and protects the rest of the UI", async () => {
+test("boots the static shell unauthenticated and keeps every data route gated", async () => {
   const shell = await request("/login");
   assert.equal(shell.response.status, 200);
   assert.match(shell.response.headers.get("content-type") ?? "", /text\/html/);
   assert.match(shell.text, /Sign in/);
 
-  assert.equal((await request("/")).response.status, 401);
-  assert.equal((await request("/ui/assets/app.js")).response.status, 401);
+  // DR-6: the shell and its hashed assets are public so the SPA can render the
+  // login screen (and consume a ready-login URL token) before a cookie exists.
+  // With no dist/ui in the test, these requests are a clean 404 — never a 401
+  // that would stop the SPA from ever booting.
+  for (const path of ["/", "/?token=deadbeef", "/ui/assets/app.js"]) {
+    const anonymous = await request(path);
+    assert.equal(anonymous.response.status, 404, `${path} must not expose data`);
+    assert.deepEqual(JSON.parse(anonymous.text), { error: "not_found" });
+  }
 
-  // No dist/ui in the test: an authenticated static request is a clean 404.
+  // Data routes stay behind the session cookie.
+  const anonymousApi = await request("/api/health");
+  assert.equal(anonymousApi.response.status, 401);
+  assert.deepEqual(JSON.parse(anonymousApi.text), { error: "unauthorized" });
+
   const rootWithCookie = await request("/", { cookie: sessionCookie });
   assert.equal(rootWithCookie.response.status, 404);
   assert.deepEqual(JSON.parse(rootWithCookie.text), { error: "not_found" });
