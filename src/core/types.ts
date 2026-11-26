@@ -12,8 +12,13 @@
 
 import type { AdapterDiagnostic, AdapterStats } from "../adapter/types.ts";
 
-/** Current shape version for every exported payload. */
-export const CORE_FORMAT_VERSION = 1 as const;
+/**
+ * Current shape version for every exported payload.
+ *
+ * v2 (review fix round): additive `scanDiagnostics` array on the view payload,
+ * so store-level/link-level scan notices reach the UI and exports.
+ */
+export const CORE_FORMAT_VERSION = 2 as const;
 
 /**
  * Free-form string carrying user content (session title, username, storage
@@ -52,6 +57,11 @@ export interface TokenUsage {
 export interface Session {
   id: string;
   workspaceHash: string;
+  /**
+   * Resolved project folder path. It is a configurable redaction kind: emitted
+   * verbatim only when the server enables `showProjectPaths`, hashed otherwise.
+   */
+  projectPath: string | null;
   title: Redactable | null;
   createdAt: number | null;
   lastActivityAt: number | null;
@@ -61,6 +71,10 @@ export interface Session {
   requestCount: number;
   modelIds: string[];
   hasTokenUsage: boolean;
+  /** Sum of per-request token totals; `null` only when no request has usage. */
+  tokenTotal: number | null;
+  parentId: string | null;
+  childIds: string[];
   diagnostics: CoreDiagnostic[];
 }
 
@@ -88,6 +102,8 @@ export interface NormalizedScan {
 export interface RedactedSession {
   id: string;
   workspaceHash: string;
+  /** Verbatim when `showProjectPaths` is enabled; a `location` placeholder otherwise. */
+  projectPath: string | null;
   title: string;
   createdAt: number | null;
   lastActivityAt: number | null;
@@ -97,6 +113,9 @@ export interface RedactedSession {
   requestCount: number;
   modelIds: string[];
   hasTokenUsage: boolean;
+  tokenTotal: number | null;
+  parentId: string | null;
+  childIds: string[];
   diagnostics: CoreDiagnostic[];
 }
 
@@ -179,12 +198,39 @@ export interface SessionMetrics {
   modelIds: string[];
   hasTokenUsage: boolean;
   usage: TokenTotals | null;
+  /** Sum of per-request token totals; mirrors `Session.tokenTotal`. */
+  tokenTotal: number | null;
   timing: ModelTiming;
   models: ModelUsage[];
   daily: DailyRequestCount[];
   activeDays: number;
   firstRequestAt: number | null;
   lastRequestAt: number | null;
+}
+
+/** Per-session token roll-up for list columns and chart series. */
+export interface SessionTokenTotal {
+  sessionId: string;
+  requestCount: number;
+  hasTokenUsage: boolean;
+  tokenTotal: number | null;
+}
+
+/**
+ * One aggregated, sanitized scan-diagnostic bucket for the outbound payload.
+ *
+ * Store-level and link-level notices (`sqlite-open-error`,
+ * `unexpected-schema-version`, `provider-filtered`,
+ * `session-state-read-error`, `unresolved-child-session`, `parent-cycle`, …)
+ * must not be swallowed by normalization. `file` is already a masked reference
+ * (a `location <hash>` placeholder), never a raw storage path (DR-2).
+ */
+export interface ScanDiagnosticSummary {
+  code: CoreDiagnostic["code"];
+  /** How many normalized diagnostics collapsed into this bucket. */
+  count: number;
+  /** Masked file reference; never a raw path. */
+  file: string;
 }
 
 /**
@@ -197,6 +243,7 @@ export interface ExportPayload {
   sessions: RedactedSession[];
   requests: RedactedRequest[];
   metrics: AggregateMetrics;
+  scanDiagnostics: ScanDiagnosticSummary[];
 }
 
 /** Options for `buildViewData`; the clock is injectable for deterministic tests. */

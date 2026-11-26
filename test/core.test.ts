@@ -8,10 +8,19 @@ import { fileURLToPath } from "node:url";
 import { scanVsCodeStorage } from "../src/adapter/index.ts";
 import type { AdapterScanResult, RawRequestRow, RawSession } from "../src/adapter/index.ts";
 import {
+  DEFAULT_GUARDRAILS,
+  DIGEST_MAX_CHARS,
+  buildContextGrowthSeries,
+  buildReviewPrompt,
+  buildSessionDigest,
+  buildTokenDistributionSeries,
   buildViewData,
   computeMetrics,
   computeSessionMetrics,
+  computeSessionTokenTotals,
   configureRedaction,
+  evaluateGuardrails,
+  evaluateRecommendations,
   exportHtml,
   exportJson,
   exportMarkdown,
@@ -21,7 +30,13 @@ import {
   redactText,
   sanitizeExportPayload,
 } from "../src/core/index.ts";
-import type { ExportPayload } from "../src/core/index.ts";
+import type {
+  ExportPayload,
+  NormalizedScan,
+  RedactedRequest,
+  RedactedSession,
+  SessionMetrics,
+} from "../src/core/index.ts";
 
 /**
  * Phase 3 core pipeline verification. All inputs are synthetic records shaped
@@ -476,7 +491,7 @@ test("computes per-session trajectory metrics and handles zero-request sessions"
 
 test("buildViewData is the redaction boundary and leaks no raw strings", () => {
   const view = buildViewData(normalizeScan(mergeScan()), { generatedAt: FIXED_GENERATED_AT });
-  assert.equal(view.formatVersion, 1);
+  assert.equal(view.formatVersion, 2);
   assert.equal(view.generatedAt, FIXED_GENERATED_AT);
 
   const serialized = JSON.stringify(view);
@@ -510,8 +525,9 @@ test("exports versioned stable JSON with the expected key order", () => {
     "sessions",
     "requests",
     "metrics",
+    "scanDiagnostics",
   ]);
-  assert.equal(parsed.formatVersion, 1);
+  assert.equal(parsed.formatVersion, 2);
   assert.equal(parsed.generatedAt, FIXED_GENERATED_AT);
   assert.equal(output.includes("MERGE SECRET"), false);
 });
@@ -701,5 +717,1108 @@ test("runs end-to-end on the committed fixtures without leaking fixture strings"
     }
   } finally {
     await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+const LINK_PARENT = "88888888-8888-4888-8888-888888888888";
+const LINK_CHILD = "99999999-9999-4999-8999-999999999999";
+const LINK_UNKNOWN = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+const CYCLE_A = "cccccccc-1111-4111-8111-cccccccccccc";
+const CYCLE_B = "dddddddd-2222-4222-8222-dddddddddddd";
+const CLI_PARENT = "eeeeeeee-3333-4333-8333-eeeeeeeeeeee";
+const CLI_CHILD = "ffffffff-4444-4444-8444-ffffffffffff";
+
+function linkScan(): AdapterScanResult {
+  const sessions = [
+    rawSession({
+      workspaceHash: "parent",
+      relativePath: "workspaceStorage/parent/chatSessions/parent.json",
+      sessionId: LINK_PARENT,
+      creationDate: DAY_ONE,
+    }),
+    rawSession({
+      workspaceHash: "child",
+      relativePath: "workspaceStorage/child/chatSessions/child.json",
+      sessionId: LINK_CHILD,
+      creationDate: DAY_ONE,
+    }),
+    rawSession({
+      workspaceHash: "cycle-a",
+      relativePath: "workspaceStorage/cycle-a/chatSessions/a.json",
+      sessionId: CYCLE_A,
+      creationDate: DAY_ONE,
+    }),
+    rawSession({
+      workspaceHash: "cycle-b",
+      relativePath: "workspaceStorage/cycle-b/chatSessions/b.json",
+      sessionId: CYCLE_B,
+      creationDate: DAY_ONE,
+    }),
+    rawSession({
+      workspaceHash: "cli-parent",
+      relativePath: "workspaceStorage/cli-parent/chatSessions/parent.json",
+      sessionId: CLI_PARENT,
+      creationDate: DAY_ONE,
+    }),
+    rawSession({
+      workspaceHash: "cli-child",
+      relativePath: "workspaceStorage/cli-child/chatSessions/child.json",
+      sessionId: CLI_CHILD,
+      creationDate: DAY_ONE,
+    }),
+  ];
+  const requests = [
+    rawRequest({
+      workspaceHash: "parent",
+      relativePath: "workspaceStorage/parent/chatSessions/parent.json",
+      sessionId: LINK_PARENT,
+      requestId: "link-1",
+      timestamp: DAY_ONE,
+      modelId: "link-model",
+      result: {
+        metadata: {
+          sessionId: LINK_CHILD,
+          subAgentInvocationId: "invocation-not-a-session",
+          toolSpecificData: { sessionId: LINK_UNKNOWN, terminalToolSessionId: LINK_UNKNOWN },
+        },
+      },
+      timeSpentWaiting: 3,
+    }),
+  ];
+
+  return {
+    ...scanResult(sessions, requests),
+    projectMappings: [],
+    sessionState: [
+      {
+        sessionId: CLI_PARENT,
+        relativePath: `.copilot/session-state/${CLI_PARENT}`,
+        workspacePresent: true,
+        workspace: { id: CLI_PARENT },
+        eventsPresent: true,
+        eventCount: 1,
+        events: [{ id: "evt-parent-tool", type: "tool.start", data: { toolCallId: "tool-parent" } }],
+      },
+    ],
+    stores: {
+      sessions: [],
+      usageEvents: [
+        { store: "copilot-cli", sessionId: CLI_CHILD, parentToolCallId: "tool-parent" },
+      ],
+      chatLinks: [
+        {
+          store: "agent-host",
+          chatUri: "chat://cycle-a/default",
+          ownerSessionUri: `agent://copilot/${CYCLE_A}`,
+        },
+        {
+          store: "agent-host",
+          chatUri: "chat://cycle-a/child",
+          ownerSessionUri: `agent://copilot/${CYCLE_B}`,
+          parentChat: "chat://cycle-a/default",
+        },
+        {
+          store: "agent-host",
+          chatUri: "chat://cycle-b/default",
+          ownerSessionUri: `agent://copilot/${CYCLE_B}`,
+        },
+        {
+          store: "agent-host",
+          chatUri: "chat://cycle-b/child",
+          ownerSessionUri: `agent://copilot/${CYCLE_A}`,
+          parentChat: "chat://cycle-b/default",
+        },
+      ],
+      agentHostProjectState: [],
+      storesScanned: ["agent-host", "copilot-cli"],
+      filteredProviderCounts: {},
+    },
+  };
+}
+
+test("resolves projectPath from session and workspace mappings, null when unmapped", () => {
+  const sessionUuid = "12121212-1212-4121-8121-121212121212";
+  const agentUuid = "34343434-3434-4343-8343-343434343434";
+  const bareUuid = "56565656-5656-4565-8565-565656565656";
+  const result: AdapterScanResult = {
+    ...scanResult(
+      [
+        rawSession({
+          workspaceHash: "aaaa",
+          relativePath: "workspaceStorage/aaaa/chatSessions/s.json",
+          sessionId: sessionUuid,
+        }),
+        rawSession({
+          workspaceHash: "bbbb",
+          relativePath: "workspaceStorage/bbbb/chatSessions/s.json",
+          sessionId: agentUuid,
+        }),
+        rawSession({
+          workspaceHash: "cccc",
+          relativePath: "workspaceStorage/cccc/chatSessions/s.json",
+          sessionId: bareUuid,
+        }),
+      ],
+      [],
+    ),
+    projectMappings: [
+      {
+        source: "session-store",
+        sessionId: sessionUuid,
+        projectPath: "C:/work/synthetic-session-project",
+      },
+      {
+        source: "agent-host-project-state",
+        sessionId: `agent://copilot/${agentUuid}`,
+        projectPath: "C:/work/synthetic-agent-project",
+      },
+    ],
+  };
+
+  const normalized = normalizeScan(result);
+  const byId = new Map(normalized.sessions.map((session) => [session.id, session]));
+  assert.equal(byId.get(sessionUuid)?.projectPath, "C:/work/synthetic-session-project");
+  assert.equal(byId.get(agentUuid)?.projectPath, "C:/work/synthetic-agent-project");
+  assert.equal(byId.get(bareUuid)?.projectPath, null);
+});
+
+test("store rows dedupe by raw CLI uuid into one session (M4)", () => {
+  const uuid = "5a5a5a5a-1111-4111-8111-5a5a5a5a5a5a";
+  const result: AdapterScanResult = {
+    ...scanResult([], []),
+    projectMappings: [
+      { source: "session-store", sessionId: uuid, projectPath: "C:/work/synthetic-dupe" },
+    ],
+    stores: {
+      sessions: [
+        {
+          store: "agent-host",
+          sessionId: `agent://copilot/${uuid}`,
+          startTime: 1000,
+          modifiedTime: 3000,
+        },
+        {
+          store: "copilot-cli",
+          sessionId: uuid,
+          cwd: "C:/work/synthetic-dupe",
+          createdAt: "1970-01-01T00:00:02.000Z",
+          updatedAt: "1970-01-01T00:00:04.000Z",
+        },
+      ],
+      usageEvents: [],
+      chatLinks: [],
+      agentHostProjectState: [],
+      storesScanned: ["agent-host", "copilot-cli"],
+      filteredProviderCounts: {},
+    },
+  };
+
+  const normalized = normalizeScan(result);
+  assert.equal(normalized.sessions.length, 1, "one raw uuid = one session, links merged");
+  const session = normalized.sessions[0];
+  assert.ok(session);
+  assert.equal(session.id, `cli-${uuid}`);
+  assert.equal(session.projectPath, "C:/work/synthetic-dupe");
+  assert.equal(session.createdAt, 1000);
+  assert.equal(session.lastActivityAt, 4000);
+  assert.equal(session.requestCount, 0);
+  assert.equal(session.tokenTotal, null);
+
+  const dedupe = normalized.diagnostics.find(
+    (diagnostic) => diagnostic.code === "store-session-deduped",
+  );
+  assert.ok(dedupe, "a non-trivial store merge is counted in diagnostics");
+  assert.match(dedupe.message, /1 store session row\(s\) collapsed into 1 session/);
+});
+
+test("links children from editor metadata, agent-host chats and CLI aliases, cycle-safe", () => {
+  const normalized = normalizeScan(linkScan());
+  const byId = new Map(normalized.sessions.map((session) => [session.id, session]));
+
+  const parent = byId.get(LINK_PARENT);
+  assert.ok(parent);
+  assert.equal(parent.parentId, null);
+  assert.deepEqual(parent.childIds, [LINK_CHILD, LINK_UNKNOWN].sort());
+  assert.equal(byId.get(LINK_CHILD)?.parentId, LINK_PARENT);
+
+  const codes = normalized.diagnostics.map((diagnostic) => diagnostic.code);
+  assert.ok(codes.includes("unresolved-child-session"));
+  assert.ok(codes.includes("parent-cycle"));
+
+  const cycleA = byId.get(CYCLE_A);
+  const cycleB = byId.get(CYCLE_B);
+  assert.ok(cycleA);
+  assert.ok(cycleB);
+  assert.equal(cycleA.parentId, null, "a cycle-closing edge must be dropped");
+  assert.deepEqual(cycleA.childIds, [CYCLE_B]);
+  assert.equal(cycleB.parentId, CYCLE_A);
+  assert.deepEqual(cycleB.childIds, []);
+
+  assert.equal(byId.get(CLI_CHILD)?.parentId, CLI_PARENT);
+  assert.deepEqual(byId.get(CLI_PARENT)?.childIds, [CLI_CHILD]);
+});
+
+const ID_SHAPE = /^[A-Za-z0-9._-]{1,128}$/;
+
+test("non-shape-valid child ids are never emitted verbatim (H1)", () => {
+  const parentId = "12341234-1234-4123-8123-123412341234";
+  const badChildId = "child id with spaces";
+  const relativePath = "workspaceStorage/h1/chatSessions/parent.json";
+
+  const normalized = normalizeScan(
+    scanResult(
+      [rawSession({ workspaceHash: "h1", relativePath, sessionId: parentId })],
+      [
+        rawRequest({
+          workspaceHash: "h1",
+          relativePath,
+          sessionId: parentId,
+          requestId: "h1-req-1",
+          timestamp: DAY_ONE,
+          modelId: "h1-model",
+          result: { metadata: { toolSpecificData: { sessionId: badChildId } } },
+        }),
+      ],
+    ),
+  );
+
+  const session = normalized.sessions.find((candidate) => candidate.id === parentId);
+  assert.ok(session);
+  assert.equal(session.childIds.length, 1);
+  assert.equal(session.childIds.includes(badChildId), false);
+  assert.match(session.childIds[0] ?? "", /^child-[0-9a-f]{8}$/);
+  assert.ok(normalized.diagnostics.some((d) => d.code === "unresolved-child-session"));
+
+  const view = buildViewData(normalized, { generatedAt: FIXED_GENERATED_AT });
+  const redacted = view.sessions.find((candidate) => candidate.id === parentId);
+  assert.ok(redacted);
+  for (const childId of redacted.childIds) assert.match(childId, ID_SHAPE);
+  assert.equal(JSON.stringify(view).includes("with spaces"), false);
+
+  const html = exportHtml(view);
+  assert.equal(html.includes(badChildId), false, "HTML export must not carry the raw child id");
+  for (const childId of redacted.childIds) assert.equal(html.includes(childId), true);
+
+  // A hand-assembled payload cannot smuggle an id-shaped bypass either.
+  const tampered = structuredClone(view);
+  const tamperedSession = tampered.sessions.find((candidate) => candidate.id === parentId);
+  assert.ok(tamperedSession);
+  tamperedSession.parentId = badChildId;
+  tamperedSession.childIds = [badChildId];
+  const sanitized = sanitizeExportPayload(tampered);
+  const safeSession = sanitized.sessions.find((candidate) => candidate.id === parentId);
+  assert.ok(safeSession);
+  const ids = [safeSession.parentId ?? "", ...safeSession.childIds];
+  for (const id of ids) assert.match(id, ID_SHAPE);
+  assert.equal(JSON.stringify(sanitized).includes("with spaces"), false);
+});
+
+test("buildViewData exposes global scan diagnostics as masked summaries (H2)", () => {
+  const normalized: NormalizedScan = {
+    sessions: [],
+    requests: [],
+    stats: { filesScanned: 0, jsonlLines: 0, skipped: 0 },
+    diagnostics: [
+      {
+        code: "sqlite-open-error",
+        file: "globalStorage/agent-host.db",
+        message: "SQLite store could not be opened read-only; skipped",
+      },
+      {
+        code: "sqlite-open-error",
+        file: "globalStorage/agent-host.db",
+        message: "SQLite store could not be opened read-only; skipped",
+      },
+      {
+        code: "unexpected-schema-version",
+        file: "globalStorage/github.copilot-chat/session-store.db",
+        message: "store schema version is not 3",
+      },
+      {
+        code: "unresolved-child-session",
+        file: ".copilot/session-state/s/events.jsonl",
+        message: "child session reference does not resolve to a scanned session",
+      },
+    ],
+  };
+
+  const view = buildViewData(normalized, { generatedAt: FIXED_GENERATED_AT });
+  const byCode = new Map(view.scanDiagnostics.map((summary) => [summary.code, summary]));
+
+  assert.equal(byCode.get("sqlite-open-error")?.count, 2, "equal buckets aggregate by code+file");
+  assert.ok(byCode.has("unexpected-schema-version"));
+  assert.ok(byCode.has("unresolved-child-session"));
+  for (const summary of view.scanDiagnostics) {
+    assert.match(summary.file, /^location [0-9a-f]{8}$/, "file references are masked");
+  }
+  for (const raw of ["globalStorage", "agent-host.db", "session-store.db", "events.jsonl"]) {
+    assert.equal(JSON.stringify(view).includes(raw), false);
+  }
+});
+
+test("redaction config: project paths are gated, every other string stays keyed", () => {
+  const originalSecret = getRedactionRunSecret();
+  const normalized = normalizeScan({
+    ...mergeScan(),
+    projectMappings: [
+      {
+        source: "workspace-json",
+        workspaceHash: "aaaa",
+        projectPath: "C:/work/SECRET-PROJECT",
+      },
+    ],
+  });
+  const merged = normalized.sessions.find((session) => session.id === MERGE_SESSION_ID);
+  assert.ok(merged);
+
+  try {
+    configureRedaction({ runSecret: "redaction-config-test", showProjectPaths: false });
+    const hidden = redactSession(merged);
+    assert.match(hidden.projectPath ?? "", /^location [0-9a-f]{8}$/);
+    assert.equal((hidden.projectPath ?? "").includes("SECRET-PROJECT"), false);
+    assert.match(hidden.title, /^title [0-9a-f]{8}$/);
+
+    configureRedaction({ runSecret: "redaction-config-test", showProjectPaths: true });
+    const shown = redactSession(merged);
+    assert.equal(shown.projectPath, "C:/work/SECRET-PROJECT");
+    assert.match(shown.title, /^title [0-9a-f]{8}$/, "other strings stay hashed");
+    assert.equal(shown.title.includes("MERGE SECRET"), false);
+
+    // A secret-only reconfigure must not flip the path posture.
+    configureRedaction({ runSecret: "redaction-config-test" });
+    assert.equal(redactSession(merged).projectPath, "C:/work/SECRET-PROJECT");
+
+    const view = buildViewData(normalized, { generatedAt: FIXED_GENERATED_AT });
+    const shownView = view.sessions.find((session) => session.id === MERGE_SESSION_ID);
+    assert.ok(shownView);
+    assert.equal(shownView.projectPath, "C:/work/SECRET-PROJECT");
+    assert.equal(JSON.stringify(view).includes("MERGE SECRET"), false);
+
+    const tampered = structuredClone(view);
+    const tamperedSession = tampered.sessions.find((session) => session.id === MERGE_SESSION_ID);
+    assert.ok(tamperedSession);
+    tamperedSession.projectPath = "C:/work/TAINTED-PROJECT";
+    assert.equal(
+      sanitizeExportPayload(tampered).sessions.find((session) => session.id === MERGE_SESSION_ID)
+        ?.projectPath,
+      "C:/work/TAINTED-PROJECT",
+      "the sanitizer honours the enabled path exception",
+    );
+
+    configureRedaction({ runSecret: "redaction-config-test", showProjectPaths: false });
+    assert.match(
+      sanitizeExportPayload(tampered).sessions.find((session) => session.id === MERGE_SESSION_ID)
+        ?.projectPath ?? "",
+      /^location [0-9a-f]{8}$/,
+      "the same payload is hashed again when the switch is off",
+    );
+  } finally {
+    configureRedaction({ runSecret: originalSecret, showProjectPaths: false });
+  }
+});
+
+test("tokenTotal distinguishes no usage (null) from usage summing zero (0)", () => {
+  const zeroId = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa";
+  const noneId = "bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb";
+  const zeroFile = "workspaceStorage/zero/chatSessions/zero.json";
+  const noneFile = "workspaceStorage/none/chatSessions/none.json";
+  const normalized = normalizeScan(
+    scanResult(
+      [
+        rawSession({ workspaceHash: "zero", relativePath: zeroFile, sessionId: zeroId }),
+        rawSession({ workspaceHash: "none", relativePath: noneFile, sessionId: noneId }),
+      ],
+      [
+        rawRequest({
+          workspaceHash: "zero",
+          relativePath: zeroFile,
+          sessionId: zeroId,
+          requestId: "zero-1",
+          timestamp: DAY_ONE,
+          modelId: "zero-model",
+          result: usageMetadata(0, 0, 0),
+          timeSpentWaiting: 0,
+        }),
+        rawRequest({
+          workspaceHash: "none",
+          relativePath: noneFile,
+          sessionId: noneId,
+          requestId: "none-1",
+          timestamp: DAY_ONE,
+          modelId: "none-model",
+          result: { timings: { firstProgress: 1, totalElapsed: 10 } },
+        }),
+      ],
+    ),
+  );
+
+  const zero = normalized.sessions.find((session) => session.id === zeroId);
+  const none = normalized.sessions.find((session) => session.id === noneId);
+  assert.ok(zero);
+  assert.ok(none);
+  assert.equal(zero.hasTokenUsage, true);
+  assert.equal(zero.tokenTotal, 0);
+  assert.equal(none.hasTokenUsage, false);
+  assert.equal(none.tokenTotal, null);
+
+  assert.equal(computeSessionMetrics(zero, normalized.requests).tokenTotal, 0);
+  assert.equal(computeSessionMetrics(none, normalized.requests).tokenTotal, null);
+
+  const totals = computeSessionTokenTotals(normalized.sessions, normalized.requests);
+  assert.deepEqual(
+    totals.map((entry) => [entry.sessionId, entry.hasTokenUsage, entry.tokenTotal]),
+    [
+      [zeroId, true, 0],
+      [noneId, false, null],
+    ],
+  );
+});
+
+test("emits an orphan-usage diagnostic when a usage row attaches to no session", () => {
+  const orphanFile = "workspaceStorage/orphan/chatSessions/orphan.jsonl";
+  const normalized = normalizeScan(
+    scanResult(
+      [],
+      [
+        rawRequest({
+          workspaceHash: "orphan",
+          relativePath: orphanFile,
+          source: "class-b",
+          sessionId: LINK_UNKNOWN,
+          requestId: "orphan-1",
+          timestamp: DAY_ONE,
+          modelId: "orphan-model",
+          result: usageMetadata(5, 5, 10),
+        }),
+      ],
+    ),
+  );
+
+  assert.equal(normalized.sessions.length, 0);
+  assert.equal(normalized.requests[0]?.usage?.totalTokens, 10);
+  const orphan = normalized.diagnostics.find((diagnostic) => diagnostic.code === "orphan-usage");
+  assert.ok(orphan);
+  assert.equal(orphan.file, orphanFile);
+});
+
+test("census-shaped Class B rows yield numeric Tokens and Wait end to end", async () => {
+  const tempRoot = await mkdtemp(join(tmpdir(), "vscode-copilot-core-census-"));
+  const treeRoot = join(tempRoot, "appdata", "Code", "User");
+  const relativePath = "workspaceStorage/7777/chatSessions/census-usage.jsonl";
+  const destination = join(treeRoot, ...relativePath.split("/"));
+
+  try {
+    await mkdir(dirname(destination), { recursive: true });
+    await copyFile(
+      join(FIXTURES_ROOT, "schema-v3-class-b-census-usage.jsonl"),
+      destination,
+    );
+
+    const scan = await scanVsCodeStorage({ root: treeRoot });
+    const normalized = normalizeScan(scan);
+    assert.equal(normalized.sessions.length, 1);
+
+    const session = normalized.sessions[0];
+    assert.equal(session?.id, "77777777-7777-4777-8777-777777777777");
+    assert.equal(session?.requestCount, 4);
+    assert.equal(session?.hasTokenUsage, true);
+    assert.equal(session?.tokenTotal, 480);
+
+    const byRequestId = new Map(
+      normalized.requests.map((request) => [request.id, request]),
+    );
+    const first = byRequestId.get("req-census-1");
+    assert.ok(first);
+    assert.equal(first.waitMs, 42);
+    assert.equal(first.timing.totalElapsedMs, 500);
+    assert.deepEqual(first.usage, {
+      promptTokens: null,
+      outputTokens: 80,
+      totalTokens: null,
+      cachedTokens: null,
+      reasoningTokens: null,
+    });
+
+    const second = byRequestId.get("req-census-2");
+    assert.ok(second);
+    assert.equal(second.waitMs, 17);
+    assert.equal(second.usage?.totalTokens, 150);
+
+    const third = byRequestId.get("req-census-3");
+    assert.ok(third);
+    assert.equal(third.waitMs, 5);
+    assert.equal(third.usage?.totalTokens, 250);
+
+    const fourth = byRequestId.get("req-census-4");
+    assert.ok(fourth);
+    assert.equal(fourth.waitMs, 15, "wait fallback from result.timings.waitMs");
+    assert.equal(fourth.timing.totalElapsedMs, 70);
+    assert.equal(fourth.usage, null);
+
+    const metrics = computeSessionMetrics(session, normalized.requests);
+    assert.equal(metrics.tokenTotal, 480);
+    assert.equal(metrics.timing.waitMs.count, 4);
+
+    const view = buildViewData(normalized, { generatedAt: FIXED_GENERATED_AT });
+    const outbound = view.sessions[0];
+    assert.ok(outbound);
+    assert.equal(outbound.tokenTotal, 480);
+    assert.equal(JSON.stringify(view).includes("<synthetic census"), false);
+  } finally {
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Phase 3: digest, recommendations, guardrails, chart series, export fields
+// ---------------------------------------------------------------------------
+
+function redactedUsage(
+  promptTokens: number | null,
+  outputTokens: number | null,
+  totalTokens: number | null,
+  extra: { cachedTokens?: number | null; reasoningTokens?: number | null } = {},
+): NonNullable<RedactedRequest["usage"]> {
+  return {
+    promptTokens,
+    outputTokens,
+    totalTokens,
+    cachedTokens: extra.cachedTokens ?? null,
+    reasoningTokens: extra.reasoningTokens ?? null,
+  };
+}
+
+function redactedSession(overrides: Partial<RedactedSession> = {}): RedactedSession {
+  return {
+    id: "phase3-session",
+    workspaceHash: "phase3",
+    projectPath: null,
+    title: "title 00000000",
+    createdAt: DAY_ONE,
+    lastActivityAt: DAY_ONE,
+    initialLocation: null,
+    requesterUsername: null,
+    responderUsername: null,
+    requestCount: 0,
+    modelIds: [],
+    hasTokenUsage: false,
+    tokenTotal: null,
+    parentId: null,
+    childIds: [],
+    diagnostics: [],
+    ...overrides,
+  };
+}
+
+function redactedRequest(
+  overrides: Partial<RedactedRequest> & Pick<RedactedRequest, "id">,
+): RedactedRequest {
+  return {
+    sessionId: "phase3-session",
+    timestamp: DAY_ONE,
+    modelId: "model-a",
+    timing: { firstProgressMs: 1, totalElapsedMs: 100 },
+    waitMs: 10,
+    usage: null,
+    vote: null,
+    ...overrides,
+  };
+}
+
+function metricsFixture(overrides: Partial<SessionMetrics> = {}): SessionMetrics {
+  return {
+    sessionId: "phase3-session",
+    requestCount: 0,
+    modelIds: [],
+    hasTokenUsage: false,
+    usage: null,
+    tokenTotal: null,
+    timing: {
+      totalElapsed: { count: 0, medianMs: null, p90Ms: null },
+      waitMs: { count: 0, medianMs: null, p90Ms: null },
+    },
+    models: [],
+    daily: [],
+    activeDays: 0,
+    firstRequestAt: null,
+    lastRequestAt: null,
+    ...overrides,
+  };
+}
+
+test("digest is deterministic, structured, and excludes every body-like decoy", () => {
+  const session = redactedSession({
+    projectPath: "C:/work/digest-project",
+    title: "<decoy title body>",
+    initialLocation: "<decoy location body>",
+    requesterUsername: "<decoy requester body>",
+    responderUsername: "<decoy responder body>",
+    requestCount: 2,
+    modelIds: ["model-a", "model-b"],
+    hasTokenUsage: true,
+    tokenTotal: 150,
+    diagnostics: [
+      {
+        code: "missing-request-field",
+        file: "workspaceStorage/a/chatSessions/s.json",
+        message: "<decoy diagnostic body>",
+      },
+    ],
+  });
+  const first = redactedRequest({
+    id: "d-1",
+    timestamp: DAY_ONE,
+    modelId: "model-a",
+    waitMs: 5,
+    timing: { firstProgressMs: 10, totalElapsedMs: 100 },
+    usage: redactedUsage(100, 50, 150, { cachedTokens: 10, reasoningTokens: 5 }),
+  });
+  const second = redactedRequest({
+    id: "d-2",
+    timestamp: DAY_ONE + 1000,
+    modelId: "model-b",
+    waitMs: 15,
+    timing: { firstProgressMs: 20, totalElapsedMs: 300 },
+  });
+  // A caller cannot inject bodies through the Request type; even if it tries,
+  // the digest reads only structural fields.
+  const tainted = {
+    ...first,
+    message: "<decoy prompt body>",
+    response: "<decoy response body>",
+  } as RedactedRequest;
+
+  const digest = buildSessionDigest(session, [second, tainted]);
+  const again = buildSessionDigest(session, [second, tainted]);
+  assert.equal(digest, again, "equal input must render byte-identical output");
+
+  for (const heading of [
+    "# Session digest",
+    "## Totals",
+    "## Timing",
+    "## Model usage",
+    "## Request trajectory",
+    "## Diagnostics",
+  ]) {
+    assert.ok(digest.includes(heading), `missing heading ${heading}`);
+  }
+  assert.ok(digest.includes("- Requests: 2"));
+  assert.ok(digest.includes("- Tokens: 150"));
+  assert.ok(digest.includes("C:/work/digest-project"));
+  assert.ok(digest.includes("| # | Model | Elapsed (ms) | Wait (ms) | Tokens |"));
+  assert.ok(digest.includes("| 1 | model-a | 100 | 5 | 150 |"));
+  assert.ok(digest.includes("| 2 | model-b | 300 | 15 | — |"));
+
+  for (const decoy of [
+    "<decoy title body>",
+    "<decoy location body>",
+    "<decoy requester body>",
+    "<decoy responder body>",
+    "<decoy diagnostic body>",
+    "<decoy prompt body>",
+    "<decoy response body>",
+  ]) {
+    assert.equal(digest.includes(decoy), false, `digest leaked ${decoy}`);
+  }
+
+  const prompt = buildReviewPrompt(digest);
+  assert.ok(prompt.startsWith("You are reviewing one VS Code Copilot chat session"));
+  assert.ok(prompt.endsWith(digest));
+  assert.equal(/https?:\/\//i.test(prompt), false);
+});
+
+test("digest distinguishes a null token total from a real zero", () => {
+  const none = buildSessionDigest(redactedSession(), []);
+  const zero = buildSessionDigest(
+    redactedSession({ requestCount: 1, hasTokenUsage: true, tokenTotal: 0 }),
+    [
+      redactedRequest({
+        id: "zero-1",
+        usage: redactedUsage(0, 0, 0),
+        waitMs: 0,
+        timing: { firstProgressMs: 0, totalElapsedMs: 0 },
+      }),
+    ],
+  );
+
+  assert.ok(none.includes("- Tokens: —"));
+  assert.equal(none.includes("- Tokens: 0"), false);
+  assert.ok(zero.includes("- Tokens: 0"));
+  assert.ok(zero.includes("| 1 | model-a | 0 | 0 | 0 |"));
+});
+
+test("digest enforces a hard size cap with a truncation marker", () => {
+  const requests = Array.from({ length: 120 }, (_, index) =>
+    redactedRequest({
+      id: `cap-${String(index).padStart(3, "0")}`,
+      timestamp: DAY_ONE + index * 1000,
+      modelId: "cap-model",
+      waitMs: index,
+      timing: { firstProgressMs: 1, totalElapsedMs: index },
+      usage: redactedUsage(index, index, index * 2),
+    }),
+  );
+  const session = redactedSession({
+    projectPath: `C:/work/${"long-segment/".repeat(700)}`,
+    requestCount: requests.length,
+    modelIds: ["cap-model"],
+    hasTokenUsage: true,
+    tokenTotal: requests.length,
+    diagnostics: Array.from({ length: 40 }, (_, index) => ({
+      code: "jsonl-malformed-line" as const,
+      file: `workspaceStorage/cap/chatSessions/${"f".repeat(200)}-${index}.jsonl`,
+      line: index + 1,
+      message: "line could not be parsed",
+    })),
+  });
+
+  const digest = buildSessionDigest(session, requests);
+  assert.ok(digest.length <= DIGEST_MAX_CHARS, `digest is ${digest.length} chars`);
+  assert.ok(digest.includes("[digest truncated:"));
+  assert.ok(digest.endsWith("no prompt or response text is included."));
+  assert.ok(digest.includes("## Request trajectory"));
+});
+
+test("recommendations are deterministic fact/hypothesis rows with aggregate evidence", () => {
+  const session = redactedSession({
+    requestCount: 5,
+    modelIds: ["alpha", "beta"],
+    hasTokenUsage: true,
+    tokenTotal: 5330,
+    diagnostics: [
+      {
+        code: "oplog-patch-unapplied",
+        file: "workspaceStorage/r/a.jsonl",
+        message: "1 patch line skipped",
+      },
+      {
+        code: "oplog-patch-unapplied",
+        file: "workspaceStorage/r/b.jsonl",
+        message: "2 patch lines skipped",
+      },
+    ],
+  });
+  const requests = [
+    redactedRequest({
+      id: "r-1",
+      timestamp: DAY_ONE,
+      modelId: "alpha",
+      waitMs: 100,
+      usage: redactedUsage(1000, 0, 100),
+      timing: { firstProgressMs: 1, totalElapsedMs: 100 },
+    }),
+    redactedRequest({
+      id: "r-2",
+      timestamp: DAY_ONE + 1000,
+      modelId: "alpha",
+      waitMs: 100,
+      usage: redactedUsage(5000, 0, 110),
+      timing: { firstProgressMs: 1, totalElapsedMs: 110 },
+    }),
+    redactedRequest({
+      id: "r-3",
+      timestamp: DAY_ONE + 2000,
+      modelId: "alpha",
+      waitMs: 100,
+      usage: redactedUsage(20000, 0, 120),
+      timing: { firstProgressMs: 1, totalElapsedMs: 120 },
+    }),
+    redactedRequest({
+      id: "r-4",
+      timestamp: DAY_ONE + 3000,
+      modelId: "alpha",
+      waitMs: 10_000,
+      usage: redactedUsage(20000, 0, 5000),
+      timing: { firstProgressMs: 1, totalElapsedMs: 5000 },
+    }),
+    redactedRequest({
+      id: "r-5",
+      timestamp: DAY_ONE + 4000,
+      modelId: "beta",
+      waitMs: 100,
+      usage: redactedUsage(20000, 0, 20000),
+      timing: { firstProgressMs: 1, totalElapsedMs: 400 },
+    }),
+  ];
+
+  const rows = evaluateRecommendations(session, requests);
+  assert.deepEqual(evaluateRecommendations(session, requests), rows);
+
+  for (let index = 0; index < rows.length; index += 2) {
+    assert.equal(rows[index]?.kind, "fact");
+    assert.equal(rows[index + 1]?.kind, "hypothesis");
+    assert.equal(rows[index]?.evidence, rows[index + 1]?.evidence);
+  }
+  assert.deepEqual(
+    rows.filter((row) => row.kind === "fact").map((row) => row.label),
+    [
+      "High tail wait",
+      "Requests concentrated on one model",
+      "Token outlier request",
+      "Prompt context growth",
+      "Unapplied op-log patches",
+    ],
+  );
+  const evidence = rows.map((row) => row.evidence).join("\n");
+  assert.ok(evidence.includes("wait p90 10000 ms vs median 100 ms"));
+  assert.ok(evidence.includes("4 of 5 requests (80%) used alpha"));
+  assert.ok(evidence.includes("largest request #5 used 20000 tokens"));
+  assert.ok(evidence.includes("prompt tokens 1000 → 20000"));
+  assert.ok(evidence.includes("2 oplog-patch-unapplied diagnostic(s) across 2 file(s)"));
+  for (const row of rows) {
+    assert.ok(row.detail.length > 0);
+    assert.equal(row.detail.includes("<"), false);
+  }
+});
+
+test("recommendations cover zero usage and stay null-safe on an empty session", () => {
+  const zeroUsage = evaluateRecommendations(
+    redactedSession({ requestCount: 2 }),
+    [
+      redactedRequest({ id: "u-1", usage: null }),
+      redactedRequest({ id: "u-2", timestamp: DAY_ONE + 1000, usage: null }),
+    ],
+  );
+  assert.deepEqual(
+    zeroUsage.filter((row) => row.kind === "fact").map((row) => row.label),
+    ["No token usage recorded"],
+  );
+  assert.equal(
+    zeroUsage.some((row) => row.evidence.includes("tokenTotal is null")),
+    true,
+  );
+
+  assert.deepEqual(evaluateRecommendations(redactedSession({ id: "empty" }), []), []);
+});
+
+test("guardrails use inclusive warn/exceeded boundaries and fall back on hostile thresholds", () => {
+  const metrics = metricsFixture({
+    requestCount: 100,
+    tokenTotal: 1_000_000,
+    firstRequestAt: DAY_ONE,
+    lastRequestAt: DAY_ONE + 30 * 60_000,
+    timing: {
+      totalElapsed: { count: 100, medianMs: 100, p90Ms: 500 },
+      waitMs: { count: 100, medianMs: 1000, p90Ms: 25_000 },
+    },
+  });
+
+  const rows = evaluateGuardrails(metrics);
+  assert.deepEqual(
+    rows.map((row) => [row.budget, row.value, row.state]),
+    [
+      ["tokensTotal", 1_000_000, "ok"],
+      ["elapsedMinutes", 30, "ok"],
+      ["requestCount", 100, "ok"],
+      ["waitP90", 25_000, "warn"],
+    ],
+  );
+  assert.ok(rows[3]?.detail.includes("of budget 30000 ms (warn)"));
+
+  const exactlyAtBudget = evaluateGuardrails(metrics, { requestCount: 100 });
+  assert.equal(
+    exactlyAtBudget.find((row) => row.budget === "requestCount")?.state,
+    "exceeded",
+    "value >= budget is exceeded (inclusive)",
+  );
+  const atWarnBoundary = evaluateGuardrails(metrics, { requestCount: 125 });
+  assert.equal(
+    atWarnBoundary.find((row) => row.budget === "requestCount")?.state,
+    "warn",
+    "value >= 80% of budget is warn (inclusive)",
+  );
+
+  const hostile = evaluateGuardrails(metrics, {
+    tokensTotal: Number.NaN,
+    elapsedMinutes: Number.POSITIVE_INFINITY,
+    requestCount: -5,
+    waitP90: Number.NEGATIVE_INFINITY,
+  });
+  assert.deepEqual(
+    hostile.map((row) => [row.budget, row.state]),
+    [
+      ["tokensTotal", "ok"],
+      ["elapsedMinutes", "ok"],
+      ["requestCount", "ok"],
+      ["waitP90", "warn"],
+    ],
+    "hostile values fall back to the defaults",
+  );
+  assert.ok(hostile[0]?.detail.includes(String(DEFAULT_GUARDRAILS.tokensTotal)));
+  assert.ok(hostile[2]?.detail.includes(String(DEFAULT_GUARDRAILS.requestCount)));
+});
+
+test("guardrails leave missing metrics null and never report a false zero", () => {
+  const rows = evaluateGuardrails(metricsFixture());
+
+  assert.deepEqual(
+    rows.map((row) => [row.budget, row.value, row.state]),
+    [
+      ["tokensTotal", null, "ok"],
+      ["elapsedMinutes", null, "ok"],
+      ["requestCount", 0, "ok"],
+      ["waitP90", null, "ok"],
+    ],
+  );
+  for (const row of rows) {
+    assert.equal(row.detail.includes("NaN"), false);
+    assert.equal(row.detail.includes("undefined"), false);
+  }
+});
+
+test("context-growth series keeps gaps null and never zero-fills", () => {
+  const series = buildContextGrowthSeries([
+    redactedRequest({
+      id: "c-3",
+      timestamp: DAY_ONE + 3000,
+      usage: redactedUsage(50, 10, 60),
+    }),
+    redactedRequest({
+      id: "c-1",
+      timestamp: DAY_ONE + 1000,
+      usage: redactedUsage(100, 10, 110),
+    }),
+    redactedRequest({ id: "c-2", timestamp: DAY_ONE + 2000, usage: null }),
+    redactedRequest({
+      id: "c-4",
+      timestamp: DAY_ONE + 4000,
+      usage: redactedUsage(200, null, null),
+    }),
+  ]);
+
+  assert.deepEqual(series, [
+    { index: 1, modelId: "model-a", promptTokens: 100, cumulativePromptTokens: 100 },
+    { index: 2, modelId: "model-a", promptTokens: null, cumulativePromptTokens: null },
+    { index: 3, modelId: "model-a", promptTokens: 50, cumulativePromptTokens: 150 },
+    { index: 4, modelId: "model-a", promptTokens: 200, cumulativePromptTokens: 350 },
+  ]);
+});
+
+test("token-distribution series exposes each counter and keeps missing counters null", () => {
+  const series = buildTokenDistributionSeries([
+    redactedRequest({
+      id: "t-1",
+      timestamp: DAY_ONE,
+      usage: redactedUsage(100, 50, 150, { cachedTokens: 10, reasoningTokens: 5 }),
+    }),
+    redactedRequest({ id: "t-2", timestamp: DAY_ONE + 1000, usage: null }),
+    redactedRequest({
+      id: "t-3",
+      timestamp: DAY_ONE + 2000,
+      usage: redactedUsage(7, null, null, { cachedTokens: 3 }),
+    }),
+  ]);
+
+  assert.deepEqual(series[0], {
+    index: 1,
+    modelId: "model-a",
+    promptTokens: 100,
+    outputTokens: 50,
+    cachedTokens: 10,
+    reasoningTokens: 5,
+  });
+  assert.deepEqual(series[1], {
+    index: 2,
+    modelId: "model-a",
+    promptTokens: null,
+    outputTokens: null,
+    cachedTokens: null,
+    reasoningTokens: null,
+  });
+  assert.deepEqual(series[2], {
+    index: 3,
+    modelId: "model-a",
+    promptTokens: 7,
+    outputTokens: null,
+    cachedTokens: 3,
+    reasoningTokens: null,
+  });
+});
+
+test("exports carry project paths, child ids and token totals in all three formats", () => {
+  const originalSecret = getRedactionRunSecret();
+  try {
+    const base = linkScan();
+    const scan: AdapterScanResult = {
+      ...base,
+      requests: [
+        ...base.requests,
+        rawRequest({
+          workspaceHash: "parent",
+          relativePath: "workspaceStorage/parent/chatSessions/parent.json",
+          sessionId: LINK_PARENT,
+          requestId: "link-2",
+          timestamp: DAY_ONE + 1000,
+          modelId: "link-model",
+          result: usageMetadata(60, 40, 100),
+        }),
+      ],
+      projectMappings: [
+        {
+          source: "session-store",
+          sessionId: LINK_PARENT,
+          projectPath: "C:/work/PHASE3-PROJECT",
+        },
+      ],
+    };
+
+    configureRedaction({ runSecret: "phase3-export-test", showProjectPaths: true });
+    const view = buildViewData(normalizeScan(scan), { generatedAt: FIXED_GENERATED_AT });
+    const json = exportJson(view);
+    const markdown = exportMarkdown(view);
+    const html = exportHtml(view);
+
+    for (const output of [json, markdown, html]) {
+      assert.ok(output.includes("C:/work/PHASE3-PROJECT"), "each format shows the path");
+      assert.ok(output.includes(LINK_CHILD), "each format shows the child id");
+    }
+    assert.ok(json.includes(`"parentId": "${LINK_PARENT}"`));
+    assert.ok(json.includes(`"childIds"`));
+    assert.ok(json.includes(`"tokenTotal": 100`));
+    assert.ok(markdown.includes("| 100 |"), "Markdown carries the numeric token total");
+    assert.ok(html.includes("<td>100</td>"), "HTML carries the numeric token total");
+
+    configureRedaction({ runSecret: "phase3-export-test", showProjectPaths: false });
+    const hidden = buildViewData(normalizeScan(scan), { generatedAt: FIXED_GENERATED_AT });
+    for (const output of [exportJson(hidden), exportMarkdown(hidden), exportHtml(hidden)]) {
+      assert.equal(output.includes("C:/work/PHASE3-PROJECT"), false);
+      assert.ok(output.includes(LINK_CHILD), "child ids stay structural when paths are hidden");
+    }
+    assert.match(exportJson(hidden), /"projectPath": "location [0-9a-f]{8}"/);
+  } finally {
+    configureRedaction({ runSecret: originalSecret, showProjectPaths: false });
+  }
+});
+
+test("Markdown export leaves Windows project paths unescaped", () => {
+  const originalSecret = getRedactionRunSecret();
+  try {
+    configureRedaction({ runSecret: "phase3-windows-path", showProjectPaths: true });
+    const normalized = normalizeScan({
+      ...scanResult(
+        [
+          rawSession({
+            workspaceHash: "win",
+            relativePath: "workspaceStorage/win/chatSessions/w.json",
+            sessionId: "77777777-8888-4999-8aaa-bbbbbbbbbbbb",
+          }),
+        ],
+        [],
+      ),
+      projectMappings: [
+        {
+          source: "workspace-json",
+          workspaceHash: "win",
+          projectPath: "C:\\work\\windows-project",
+        },
+      ],
+    });
+    const markdown = exportMarkdown(
+      buildViewData(normalized, { generatedAt: FIXED_GENERATED_AT }),
+    );
+    assert.ok(markdown.includes("C:\\work\\windows-project"));
+    assert.equal(markdown.includes("C:\\\\work"), false, "backslashes must not double");
+  } finally {
+    configureRedaction({ runSecret: originalSecret, showProjectPaths: false });
   }
 });

@@ -8,8 +8,15 @@
  * No logic lives in this file.
  */
 
-/** Storage classes: Class A `.json` snapshots, Class B `.jsonl` op-logs. */
-export type StorageClass = "class-a" | "class-b";
+/**
+ * Storage classes.
+ *
+ * - `class-a`: VS Code `.json` chat-session snapshots.
+ * - `class-b`: VS Code `.jsonl` chat-session op-logs.
+ * - `store`: a row synthesized from a read-only SQLite session store
+ *   (`agent-host`, `copilot-chat`, `copilot-cli`), not a chat file on disk.
+ */
+export type StorageClass = "class-a" | "class-b" | "store";
 
 /** Usage token details nested under `summaries[].usage.*`. */
 export interface RawTokenUsageDetails {
@@ -31,15 +38,46 @@ export interface RawRequestSummary {
   usage?: RawSummaryUsage;
 }
 
-/** `result.timings` for a request. */
+/**
+ * `result.timings` for a request.
+ *
+ * `waitMs`/`timeSpentWaiting` are tolerant fallbacks only: the structure-only
+ * census (2026-11-26) found every real Class B request row carries the wait at
+ * the request top level (`timeSpentWaiting`), never under `result.timings`.
+ * They are still read so a future/alternate shape degrades gracefully (DR-11).
+ */
 export interface RawRequestTimings {
   firstProgress?: number;
   totalElapsed?: number;
+  waitMs?: number;
+  timeSpentWaiting?: number;
+}
+
+/**
+ * `result.metadata.toolSpecificData` — child-link hint carried by some tool
+ * responses (e.g. a spawned CLI session and its terminal tool session id).
+ */
+export interface RawToolSpecificData {
+  sessionId?: string;
+  terminalToolSessionId?: string;
+}
+
+/** One `response[]` entry; `fromSubAgent` marks a sub-agent turn. */
+export interface RawResponseEntry {
+  kind?: string;
+  value?: string;
+  fromSubAgent?: boolean;
 }
 
 /** `result.metadata` for a request; usage fields appear only in Class B. */
 export interface RawRequestMetadata {
   agentId?: string;
+  /** Parent/child linkage: the session a request belongs to. */
+  sessionId?: string;
+  /** Parent/child linkage: the sub-agent invocation this request belongs to. */
+  subAgentInvocationId?: string;
+  /** Parent/child linkage: spawned session / terminal session hints. */
+  toolSpecificData?: RawToolSpecificData;
   toolCallRounds?: unknown[];
   promptTokens?: number;
   outputTokens?: number;
@@ -49,6 +87,8 @@ export interface RawRequestMetadata {
 /** `result` for a request. */
 export interface RawRequestResult {
   timings?: RawRequestTimings;
+  /** Tolerant wait fallback; the real location is the request top level. */
+  timeSpentWaiting?: number;
   metadata?: RawRequestMetadata;
 }
 
@@ -123,7 +163,7 @@ export interface RawOpLogRootLine {
   v: RawChatSessionSnapshotV3;
 }
 
-/** Class B op-log line with kind 1: positional ops, not consumed in v1. */
+/** Class B op-log line with kind 1: positional request-array writes. */
 export interface RawOpLogPositionalLine {
   kind: 1;
   v: unknown;
@@ -176,9 +216,195 @@ export interface RawRequestRow extends RawFileRef {
   timeSpentWaiting?: number;
   vote?: number;
   inputState?: RawInputState;
+  /**
+   * Class B request patches also write the counters at the request top level.
+   * The census (2026-11-26) found `completionTokens` on 12 rows and
+   * `promptTokens` on 1; `outputTokens` is accepted as the tolerant synonym.
+   */
+  promptTokens?: number;
+  outputTokens?: number;
+  completionTokens?: number;
+  /** `requests[].elapsedMs` — a tolerant total-elapsed fallback. */
+  elapsedMs?: number;
+  /**
+   * `requests[].promptTokenDetails` — captured raw because the census only
+   * proved the field name, not its inner shape. Core does not read it yet
+   * (Phase 2 token semantics stay on `result.metadata`/row counters).
+   */
+  promptTokenDetails?: Record<string, unknown>;
 }
 
-/** Stable diagnostic codes emitted by the adapter. */
+/**
+ * SQLite-backed Copilot stores discovered by the adapter.
+ *
+ * - `agent-host`: `globalStorage/agent-host.db` (VS Code agent sessions; only
+ *   `copilotcli` provider rows are kept, other providers are filtered).
+ * - `copilot-chat`: `globalStorage/github.copilot-chat/session-store.db`
+ *   (CLI sessions spawned from VS Code, schema v3).
+ * - `copilot-cli`: `%USERPROFILE%/.copilot/session-store.db` (schema v10).
+ */
+export type SqliteStoreId = "agent-host" | "copilot-chat" | "copilot-cli";
+
+/** A session row read from one SQLite store (structural columns only). */
+export interface RawStoreSession {
+  store: SqliteStoreId;
+  sessionId?: string;
+  /** Working directory reported by the store; the primary project hint. */
+  cwd?: string;
+  repository?: string;
+  hostType?: string;
+  branch?: string;
+  /** `agent_name` column, present only in the `copilot-chat` store. */
+  agentName?: string;
+  /** `provider` column, present only in `agent-host.sessions_v2`. */
+  provider?: string;
+  createdAt?: string;
+  updatedAt?: string;
+  /** Epoch-ms start time (`agent-host.sessions_v2.start_time`). */
+  startTime?: number;
+  /** Epoch-ms modified time (`agent-host.sessions_v2.modified_time`). */
+  modifiedTime?: number;
+  external?: boolean;
+  /** `is_chat_backing` flag from `agent-host.sessions_v2`. */
+  chatBacking?: boolean;
+}
+
+/** A per-turn usage row from `copilot-cli.assistant_usage_events`. */
+export interface RawStoreUsageEvent {
+  store: SqliteStoreId;
+  sessionId?: string;
+  turnIndex?: number;
+  agentId?: string;
+  /** Parent/child linkage: the parent tool call that spawned this turn. */
+  parentToolCallId?: string;
+  model?: string;
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  reasoningTokens?: number;
+  durationMs?: number;
+  timeToFirstTokenMs?: number;
+  initiator?: string;
+  createdAt?: string;
+  /**
+   * `assistant_usage_events.event_id`; the primary identity of one usage row.
+   * The adapter derives a deterministic `RawRequestRow.requestId` from it.
+   */
+  eventId?: string;
+}
+
+/** A chat row from `agent-host.chats_v2` (parent/child linkage surface). */
+export interface RawStoreChatLink {
+  store: "agent-host";
+  chatUri?: string;
+  ownerSessionUri?: string;
+  /** Parent chat URI; a child chat points at its parent. */
+  parentChat?: string;
+  chatOrder?: number;
+  isRead?: boolean;
+  archived?: boolean;
+}
+
+/** Project state aggregated per agent-host session from the project tables. */
+export interface RawAgentHostProjectState {
+  sessionUri: string;
+  projectUri?: string;
+  projectResolved?: string;
+  projectDisplayName?: string;
+  /** Branch metadata from `session_folder_state` (`git`/`baseBranch` kinds). */
+  branch?: string;
+  baseBranches: string[];
+  folderKeys: string[];
+  workingDirectories: string[];
+}
+
+/** Result of scanning all discovered SQLite stores in one pass. */
+export interface RawStoreScan {
+  sessions: RawStoreSession[];
+  usageEvents: RawStoreUsageEvent[];
+  chatLinks: RawStoreChatLink[];
+  agentHostProjectState: RawAgentHostProjectState[];
+  /** Store ids actually opened (absent stores are not listed). */
+  storesScanned: SqliteStoreId[];
+  /** Provider id -> filtered row count (agent-host only; non-Copilot rows). */
+  filteredProviderCounts: Record<string, number>;
+}
+
+/** Flat `~/.copilot/session-state/<uuid>/workspace.yaml` fields. */
+export interface RawSessionStateWorkspace {
+  id?: string;
+  cwd?: string;
+  gitRoot?: string;
+  branch?: string;
+  repository?: string;
+  clientName?: string;
+  lastClientName?: string;
+  name?: string;
+  userNamed?: boolean;
+  summaryCount?: number;
+  forkCount?: number;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+/** One line of `~/.copilot/session-state/<uuid>/events.jsonl`. */
+export interface RawSessionStateEvent {
+  id?: string;
+  type?: string;
+  timestamp?: string | number;
+  parentId?: string;
+  data?: Record<string, unknown>;
+}
+
+/** A CLI session-state directory: `workspace.yaml` + `events.jsonl`. */
+export interface RawSessionStateSession {
+  /** Directory name (session uuid). */
+  sessionId: string;
+  /** POSIX-style path relative to the Copilot home root. */
+  relativePath: string;
+  workspacePresent: boolean;
+  workspace?: RawSessionStateWorkspace;
+  eventsPresent: boolean;
+  eventCount: number;
+  events: RawSessionStateEvent[];
+}
+
+/** Where a project path mapping was resolved from. */
+export type ProjectMappingSource =
+  | "workspace-json"
+  | "session-store"
+  | "session-workspace-yaml"
+  | "sidebar-sessions-state"
+  | "agent-host-project-state";
+
+/**
+ * A read-only project path mapping. `projectPath` is `undefined` when the
+ * source only names a project (e.g. display name without a folder path).
+ */
+export interface ProjectPathMapping {
+  source: ProjectMappingSource;
+  projectPath?: string;
+  displayName?: string;
+  workspaceHash?: string;
+  sessionId?: string;
+  gitRoot?: string;
+  branch?: string;
+  repository?: string;
+  isMultiRoot?: boolean;
+  folderCount?: number;
+}
+
+/** A parsed `workspaceStorage/<hash>/workspace.json` descriptor. */
+export interface RawWorkspaceDescriptor {
+  workspaceHash: string;
+  /** `folder` = single-root shape, `workspace` = multi-root shape. */
+  source: "folder" | "workspace";
+  folders: string[];
+  isMultiRoot: boolean;
+}
+
+/** Stable diagnostic codes emitted by the adapter (and the core linker). */
 export type AdapterDiagnosticCode =
   | "oversized-file"
   | "read-timeout"
@@ -194,7 +420,38 @@ export type AdapterDiagnosticCode =
   | "jsonl-malformed-line"
   | "jsonl-invalid-line"
   | "jsonl-unknown-kind"
-  | "jsonl-read-error";
+  | "jsonl-read-error"
+  /**
+   * Class B kind-1 positional patch lines that could not be applied to a
+   * reconstructed request row (unknown `k` shape, non-array `k`, negative or
+   * non-integer index, orphan patch before any kind-0 root, …). One aggregate
+   * diagnostic per file carries the skipped count; never fatal (DR-11).
+   */
+  | "oplog-patch-unapplied"
+  | "sqlite-open-error"
+  | "sqlite-query-error"
+  | "provider-filtered"
+  | "project-workspace-invalid"
+  | "project-state-invalid"
+  | "session-state-read-error"
+  | "session-state-event-malformed"
+  /**
+   * Core-emitted (not produced by the adapter scan):
+   * - `orphan-usage`: a request row carried token usage but resolved to no
+   *   scanned session, so the usage cannot be attributed.
+   * - `unresolved-child-session`: an in-request / chat-link child reference does
+   *   not resolve to a scanned session; the id stays in `childIds` verbatim.
+   * - `parent-cycle`: a parent/child edge was ignored because it would close a
+   *   cycle in the session graph.
+   */
+  | "orphan-usage"
+  | "unresolved-child-session"
+  | "parent-cycle"
+  /**
+   * Core-emitted (M4): store session rows from different SQLite stores shared a
+   * raw CLI uuid and were collapsed into one session. Counts only.
+   */
+  | "store-session-deduped";
 
 /**
  * A structural diagnostic. `message` names fields/counts only: it never carries
@@ -217,22 +474,44 @@ export interface AdapterStats {
   jsonlLines: number;
   /** Files skipped by a guard (oversized, read guard, read error). */
   skipped: number;
+  /** SQLite stores opened read-only in this scan (0 when absent). */
+  sqliteStoresScanned?: number;
+  /** Rows returned by the SQLite structural queries. */
+  sqliteRows?: number;
+  /** `session-state/<uuid>/` directories walked. */
+  sessionStateSessions?: number;
 }
 
 /** Options for `scanVsCodeStorage`. */
 export interface ScanVsCodeStorageOptions {
   /** Storage root; defaults to `%APPDATA%/Code/User` resolved at call time. */
   root?: string;
+  /**
+   * Copilot home root (`%USERPROFILE%`) for `.copilot/session-store.db`,
+   * `session-state/` and `sidebar-sessions-state/`. Passed explicitly by tests;
+   * when `root` is also passed explicitly and this is omitted, the home surfaces
+   * are skipped so a fixture scan never touches live user storage (DR-10).
+   */
+  copilotHome?: string;
   /** Class A read cap in bytes; defaults to 50 MB. */
   maxFileBytes?: number;
   /** Class A read guard in milliseconds. */
   readTimeoutMs?: number;
 }
 
-/** Result of a read-only storage scan. */
+/**
+ * Result of a read-only storage scan.
+ *
+ * `stores`, `sessionState` and `projectMappings` are Phase 1 additive fields:
+ * the adapter always populates them, but they are optional on the type so core
+ * consumers can keep constructing the v1 shape until Phase 2 wires them in.
+ */
 export interface AdapterScanResult {
   sessions: RawSession[];
   requests: RawRequestRow[];
   diagnostics: AdapterDiagnostic[];
   stats: AdapterStats;
+  stores?: RawStoreScan;
+  sessionState?: RawSessionStateSession[];
+  projectMappings?: ProjectPathMapping[];
 }

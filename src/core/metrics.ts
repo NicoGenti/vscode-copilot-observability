@@ -15,6 +15,7 @@ import type {
   Request,
   Session,
   SessionMetrics,
+  SessionTokenTotal,
   TimingDistribution,
   TokenTotals,
   TokenUsage,
@@ -42,9 +43,15 @@ export function computeMetrics(
   };
 }
 
-/** Trajectory metrics for one session. `requests` may contain other sessions. */
+/**
+ * Trajectory metrics for one session. `requests` may contain other sessions.
+ *
+ * The session parameter is structural (`id` + `tokenTotal`) so the same
+ * computation accepts both the internal `Session` and the already-redacted
+ * `RedactedSession` used by digest/recommendations (Phase 3).
+ */
 export function computeSessionMetrics(
-  session: Session,
+  session: Pick<Session, "id" | "tokenTotal">,
   requests: readonly Request[],
 ): SessionMetrics {
   const own = requests.filter((request) => request.sessionId === session.id);
@@ -59,6 +66,7 @@ export function computeSessionMetrics(
     modelIds: [...new Set(own.map((request) => request.modelId))].sort(),
     hasTokenUsage: own.some((request) => request.usage !== null),
     usage: sumUsage(own),
+    tokenTotal: session.tokenTotal ?? computeTokenTotal(own),
     timing: computeModelTiming(own),
     models: computeModelUsage(own),
     daily,
@@ -66,6 +74,27 @@ export function computeSessionMetrics(
     firstRequestAt: timestamps.length > 0 ? Math.min(...timestamps) : null,
     lastRequestAt: timestamps.length > 0 ? Math.max(...timestamps) : null,
   };
+}
+
+/**
+ * Per-session token roll-ups for the list column and chart series.
+ *
+ * Sessions are emitted in input order; `tokenTotal` is `null` only when the
+ * session has no request carrying usage at all (`0` is a real zero total).
+ */
+export function computeSessionTokenTotals(
+  sessions: readonly Session[],
+  requests: readonly Request[],
+): SessionTokenTotal[] {
+  return sessions.map((session) => {
+    const own = requests.filter((request) => request.sessionId === session.id);
+    return {
+      sessionId: session.id,
+      requestCount: own.length,
+      hasTokenUsage: own.some((request) => request.usage !== null),
+      tokenTotal: session.tokenTotal ?? computeTokenTotal(own),
+    };
+  });
 }
 
 /** UTC day buckets: epoch-ms -> `YYYY-MM-DD` using `toISOString`. */
@@ -188,6 +217,29 @@ function sumPresent(values: readonly (number | null)[]): number | null {
     seen = true;
   }
   return seen ? total : null;
+}
+
+/**
+ * Sum the per-request token totals. Returns `null` when no request carried
+ * usage (Class A-only data); a request whose usage has no `totalTokens` falls
+ * back to `promptTokens + outputTokens` with a missing counter counted as 0, so
+ * a usage-bearing session always has a numeric total (`0` is meaningful).
+ */
+function computeTokenTotal(requests: readonly Request[]): number | null {
+  let seen = false;
+  let total = 0;
+  for (const request of requests) {
+    const usage = request.usage;
+    if (usage === null) continue;
+    seen = true;
+    total += requestTokenTotal(usage);
+  }
+  return seen ? total : null;
+}
+
+function requestTokenTotal(usage: TokenUsage): number {
+  if (usage.totalTokens !== null) return usage.totalTokens;
+  return (usage.promptTokens ?? 0) + (usage.outputTokens ?? 0);
 }
 
 function utcDay(timestamp: number | null): string | null {

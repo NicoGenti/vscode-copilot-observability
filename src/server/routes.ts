@@ -26,13 +26,25 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { extname, join, resolve, sep } from "node:path";
 
 import {
+  buildReviewPrompt,
+  buildSessionDigest,
   buildViewData,
   computeSessionMetrics,
+  DEFAULT_GUARDRAILS,
+  evaluateGuardrails,
+  evaluateRecommendations,
   exportHtml,
   exportJson,
   exportMarkdown,
+  runScan,
 } from "../core/index.ts";
-import type { ExportPayload, NormalizedScan } from "../core/index.ts";
+import type {
+  ExportPayload,
+  GuardrailRow,
+  GuardrailThresholds,
+  NormalizedScan,
+  RedactedSession,
+} from "../core/index.ts";
 
 /** Cookie name exchanged by `POST /login`. */
 export const SESSION_COOKIE_NAME = "session";
@@ -52,9 +64,61 @@ export interface RouteContext {
   sessionSignature: string;
   /** Built UI directory (`dist/ui`); may not exist yet. */
   uiDir: string;
-  /** One in-process normalized scan; never re-scanned per request. */
+  /**
+   * One in-process normalized scan. `POST /api/rescan` replaces this object
+   * atomically with a freshly scanned snapshot; requests never trigger a scan
+   * of their own.
+   */
   normalized: NormalizedScan;
+  /** Scan-root override used by the boot scan and every rescan. */
+  scanRoot?: string;
+  /**
+   * Rescan serialization flag (single-threaded event loop): `true` while a scan
+   * is in flight, so a concurrent submission is rejected with 409 instead of
+   * queueing an unbounded number of full scans.
+   */
+  rescanInFlight?: boolean;
 }
+
+/** Sort keys accepted by `GET /api/sessions` (`?sort=`). */
+const SESSION_SORT_KEYS = [
+  "lastActivityAt",
+  "createdAt",
+  "requestCount",
+  "title",
+  "tokens",
+  "model",
+] as const;
+type SessionSort = (typeof SESSION_SORT_KEYS)[number];
+type SortDirection = "asc" | "desc";
+
+/** Group key for sessions whose project path could not be resolved. */
+const NO_PROJECT_KEY = "(no project)";
+
+/**
+ * Shared project-group key (card 002 H3): case-folded for grouping/filtering
+ * ONLY, with trailing `\`/`/` stripped. The display path stays the first-seen
+ * spelling of a group, and a stored `projectPath` is never mutated. Used by
+ * both `/api/groups` keys and the `?project=` comparison so a Windows folder
+ * written with a different drive-letter case lands in one group.
+ */
+export function projectGroupKey(projectPath: string): string {
+  return projectPath.trim().replace(/[\\/]+$/, "").toLowerCase();
+}
+
+/** Guardrail budget query parameters (`?gr.<budget>=`). */
+const GUARDRAIL_BUDGETS = ["tokensTotal", "elapsedMinutes", "requestCount", "waitP90"] as const;
+
+/** One project group returned by `GET /api/groups`. */
+interface GroupSummary {
+  key: string;
+  projectPath: string | null;
+  sessionCount: number;
+  firstActivityAt: number | null;
+  lastActivityAt: number | null;
+  sessionIds: string[];
+}
+
 
 /**
  * Sign the session cookie value: HMAC-SHA256 with the one-time token as key over
@@ -205,6 +269,54 @@ async function handleApi(
     return;
   }
 
+  if (pathname === "/api/groups") {
+    if (method !== "GET") {
+      sendMethodNotAllowed(response);
+      return;
+    }
+    handleGroups(context, response);
+    return;
+  }
+
+  if (pathname === "/api/rescan") {
+    if (method !== "POST") {
+      sendMethodNotAllowed(response);
+      return;
+    }
+    await handleRescan(context, response);
+    return;
+  }
+
+  const digest = /^\/api\/sessions\/([^/]+)\/digest$/.exec(pathname);
+  if (digest !== null) {
+    if (method !== "GET") {
+      sendMethodNotAllowed(response);
+      return;
+    }
+    handleSessionDigest(context, digest[1] ?? "", request, response);
+    return;
+  }
+
+  const recommendations = /^\/api\/sessions\/([^/]+)\/recommendations$/.exec(pathname);
+  if (recommendations !== null) {
+    if (method !== "GET") {
+      sendMethodNotAllowed(response);
+      return;
+    }
+    handleSessionRecommendations(context, recommendations[1] ?? "", response);
+    return;
+  }
+
+  const guardrails = /^\/api\/sessions\/([^/]+)\/guardrails$/.exec(pathname);
+  if (guardrails !== null) {
+    if (method !== "GET") {
+      sendMethodNotAllowed(response);
+      return;
+    }
+    handleSessionGuardrails(context, guardrails[1] ?? "", request, response);
+    return;
+  }
+
   const detail = /^\/api\/sessions\/([^/]+)$/.exec(pathname);
   if (detail !== null) {
     if (method !== "GET") {
@@ -220,7 +332,10 @@ async function handleApi(
       sendMethodNotAllowed(response);
       return;
     }
-    sendJson(response, 200, buildViewData(context.normalized).metrics);
+    // The scan-diagnostic summary rides the existing metrics route (DR-6: no
+    // new public surface); it is redacted by `buildViewData` already.
+    const payload = buildViewData(context.normalized);
+    sendJson(response, 200, { ...payload.metrics, scanDiagnostics: payload.scanDiagnostics });
     return;
   }
 
@@ -244,7 +359,52 @@ function handleSessionsList(
   const url = new URL(request.url ?? "/", "http://localhost");
   const page = clampInteger(url.searchParams.get("page"), 1, 1, Number.MAX_SAFE_INTEGER);
   const pageSize = clampInteger(url.searchParams.get("pageSize"), DEFAULT_PAGE_SIZE, 1, MAX_PAGE_SIZE);
-  const sessions = buildViewData(context.normalized).sessions;
+
+  const sortParam = url.searchParams.get("sort");
+  const directionParam = url.searchParams.get("direction");
+  let sort: SessionSort = "lastActivityAt";
+  let direction: SortDirection = "desc";
+  if (sortParam !== null) {
+    if (!isSessionSort(sortParam)) {
+      sendJson(response, 400, { error: "invalid_sort" });
+      return;
+    }
+    sort = sortParam;
+  }
+  if (directionParam !== null) {
+    if (directionParam !== "asc" && directionParam !== "desc") {
+      sendJson(response, 400, { error: "invalid_direction" });
+      return;
+    }
+    direction = directionParam;
+  }
+
+  let sessions = buildViewData(context.normalized).sessions;
+
+  // `project=` selects one group (card 002 Phase 4). The synthetic `(no project)`
+  // key selects sessions with no resolved folder. The incoming value is run
+  // through the same case-fold as the group key (H3), so a path sent with a
+  // different drive-letter case still selects every session of that folder.
+  const projectParam = url.searchParams.get("project");
+  if (projectParam !== null) {
+    if (projectParam === NO_PROJECT_KEY) {
+      sessions = sessions.filter((session) => session.projectPath === null);
+    } else {
+      const wanted = projectGroupKey(projectParam);
+      sessions = sessions.filter(
+        (session) =>
+          session.projectPath !== null && projectGroupKey(session.projectPath) === wanted,
+      );
+    }
+  }
+
+  // v1 compatibility: with neither parameter present the list keeps the
+  // normalized order (id-sorted) exactly as before. Sorting is applied to the
+  // FULL filtered list before `.slice()` so paging is stable across pages.
+  if (sortParam !== null || directionParam !== null) {
+    sessions = [...sessions].sort((left, right) => compareSessions(left, right, sort, direction));
+  }
+
   const start = (page - 1) * pageSize;
   sendJson(response, 200, {
     sessions: sessions.slice(start, start + pageSize),
@@ -252,6 +412,40 @@ function handleSessionsList(
     page,
     pageSize,
   });
+}
+
+function handleGroups(context: RouteContext, response: ServerResponse): void {
+  const groups = buildGroups(buildViewData(context.normalized).sessions);
+  sendJson(response, 200, groups);
+}
+
+async function handleRescan(context: RouteContext, response: ServerResponse): Promise<void> {
+  if (context.rescanInFlight === true) {
+    sendJson(response, 409, { error: "rescan_in_progress" });
+    return;
+  }
+
+  // Single-flight: the flag is set before the first await and cleared in
+  // `finally`, so a concurrent POST is rejected with 409 rather than queued.
+  context.rescanInFlight = true;
+  try {
+    const next = await runScan(
+      context.scanRoot === undefined || context.scanRoot.length === 0
+        ? {}
+        : { root: context.scanRoot },
+    );
+    // Atomic replacement: no await between the scan finishing and this
+    // assignment, so every request after it observes the new snapshot whole.
+    context.normalized = next;
+    const payload = buildViewData(next);
+    sendJson(response, 200, {
+      ok: true,
+      sessions: payload.sessions.length,
+      generatedAt: payload.generatedAt,
+    });
+  } finally {
+    context.rescanInFlight = false;
+  }
 }
 
 function handleSessionDetail(
@@ -275,8 +469,227 @@ function handleSessionDetail(
       ? null
       : computeSessionMetrics(normalizedSession, context.normalized.requests);
 
-  sendJson(response, 200, { session, requests, metrics });
+  // Child/parent summaries come from the same `buildViewData` payload as the
+  // list, so they pass the single redaction gate (DR-3) — no ad-hoc builders.
+  const byId = new Map(payload.sessions.map((candidate) => [candidate.id, candidate]));
+  const parent = session.parentId === null ? null : (byId.get(session.parentId) ?? null);
+  const children: RedactedSession[] = [];
+  const unresolvedChildIds: string[] = [];
+  for (const childId of session.childIds) {
+    const child = byId.get(childId);
+    if (child === undefined) unresolvedChildIds.push(childId);
+    else children.push(child);
+  }
+
+  sendJson(response, 200, {
+    session,
+    requests,
+    metrics,
+    parent,
+    children,
+    unresolvedChildIds,
+    unresolvedChildCount: unresolvedChildIds.length,
+  });
 }
+
+function handleSessionDigest(
+  context: RouteContext,
+  sessionId: string,
+  request: IncomingMessage,
+  response: ServerResponse,
+): void {
+  const payload = buildViewData(context.normalized);
+  const session = payload.sessions.find((candidate) => candidate.id === sessionId);
+  if (session === undefined) {
+    sendJson(response, 404, { error: "not_found" });
+    return;
+  }
+
+  // Digest/review prompt builders are pure over already-redacted data and never
+  // render the session title, so the payload is a pass-through (DR-2, DR-3).
+  const digest = buildSessionDigest(session, payload.requests);
+  const url = new URL(request.url ?? "/", "http://localhost");
+  const wantPrompt = url.searchParams.get("prompt") === "1";
+  sendJson(response, 200, {
+    sessionId,
+    digest,
+    prompt: wantPrompt ? buildReviewPrompt(digest) : null,
+  });
+}
+
+function handleSessionRecommendations(
+  context: RouteContext,
+  sessionId: string,
+  response: ServerResponse,
+): void {
+  const payload = buildViewData(context.normalized);
+  const session = payload.sessions.find((candidate) => candidate.id === sessionId);
+  if (session === undefined) {
+    sendJson(response, 404, { error: "not_found" });
+    return;
+  }
+
+  sendJson(response, 200, {
+    sessionId,
+    recommendations: evaluateRecommendations(session, payload.requests),
+  });
+}
+
+function handleSessionGuardrails(
+  context: RouteContext,
+  sessionId: string,
+  request: IncomingMessage,
+  response: ServerResponse,
+): void {
+  const payload = buildViewData(context.normalized);
+  const session = payload.sessions.find((candidate) => candidate.id === sessionId);
+  if (session === undefined) {
+    sendJson(response, 404, { error: "not_found" });
+    return;
+  }
+
+  const metrics = computeSessionMetrics(session, payload.requests);
+  const url = new URL(request.url ?? "/", "http://localhost");
+  const budgets = parseGuardrailBudgets(url.searchParams);
+  // Core applies the same finite/non-negative fallback; the resolved thresholds
+  // are echoed so the UI can show the effective budget it is being judged on.
+  const thresholds = resolveGuardrailThresholds(budgets);
+  const guardrails: GuardrailRow[] = evaluateGuardrails(metrics, budgets);
+
+  sendJson(response, 200, { sessionId, thresholds, guardrails });
+}
+
+function isSessionSort(value: string): value is SessionSort {
+  return (SESSION_SORT_KEYS as readonly string[]).includes(value);
+}
+
+/**
+ * Full-list comparator. Null-valued keys always sort last regardless of
+ * direction; ties are broken by `session.id` ascending so paging is
+ * deterministic and a page boundary never reorders equal keys.
+ */
+function compareSessions(
+  left: RedactedSession,
+  right: RedactedSession,
+  sort: SessionSort,
+  direction: SortDirection,
+): number {
+  if (sort === "title" || sort === "model") {
+    const leftValue = sort === "title" ? left.title : left.modelIds.join(",");
+    const rightValue = sort === "title" ? right.title : right.modelIds.join(",");
+    const compared = leftValue.localeCompare(rightValue);
+    return compared === 0 ? left.id.localeCompare(right.id) : orient(compared, direction);
+  }
+
+  const leftValue = numericSortValue(left, sort);
+  const rightValue = numericSortValue(right, sort);
+  if (leftValue === null && rightValue === null) return left.id.localeCompare(right.id);
+  if (leftValue === null) return 1;
+  if (rightValue === null) return -1;
+  const compared = leftValue - rightValue;
+  return compared === 0 ? left.id.localeCompare(right.id) : orient(compared, direction);
+}
+
+function numericSortValue(session: RedactedSession, sort: SessionSort): number | null {
+  switch (sort) {
+    case "lastActivityAt":
+      return session.lastActivityAt;
+    case "createdAt":
+      return session.createdAt;
+    case "requestCount":
+      return session.requestCount;
+    case "tokens":
+      return session.tokenTotal;
+    default:
+      return null;
+  }
+}
+
+function orient(value: number, direction: SortDirection): number {
+  return direction === "asc" ? value : -value;
+}
+
+/**
+ * One group per normalized project key; the display path is the first-seen
+ * spelling of that key, so differing drive-letter case collapses into one group
+ * without rewriting any stored path. Null paths form `(no project)` last.
+ */
+function buildGroups(sessions: readonly RedactedSession[]): GroupSummary[] {
+  const groups = new Map<string, GroupSummary>();
+  for (const session of sessions) {
+    const key = session.projectPath === null ? NO_PROJECT_KEY : projectGroupKey(session.projectPath);
+    const existing = groups.get(key);
+    if (existing === undefined) {
+      groups.set(key, {
+        key,
+        projectPath: session.projectPath,
+        sessionCount: 1,
+        firstActivityAt: session.lastActivityAt,
+        lastActivityAt: session.lastActivityAt,
+        sessionIds: [session.id],
+      });
+      continue;
+    }
+    existing.sessionCount += 1;
+    existing.sessionIds.push(session.id);
+    existing.firstActivityAt = minNullable(existing.firstActivityAt, session.lastActivityAt);
+    existing.lastActivityAt = maxNullable(existing.lastActivityAt, session.lastActivityAt);
+  }
+
+  const result = [...groups.values()];
+  for (const group of result) group.sessionIds.sort((left, right) => left.localeCompare(right));
+  result.sort((left, right) => {
+    if (left.projectPath === null && right.projectPath === null) {
+      return left.key.localeCompare(right.key);
+    }
+    if (left.projectPath === null) return 1;
+    if (right.projectPath === null) return -1;
+    return left.projectPath.localeCompare(right.projectPath) || left.key.localeCompare(right.key);
+  });
+  return result;
+}
+
+/**
+ * Parse `?gr.<budget>=` defensively. Empty, non-finite and negative values are
+ * omitted so core's guardrail fallback supplies the default; `0` is a valid
+ * budget and is kept.
+ */
+function parseGuardrailBudgets(params: URLSearchParams): Partial<GuardrailThresholds> {
+  const budgets: Partial<GuardrailThresholds> = {};
+  for (const budget of GUARDRAIL_BUDGETS) {
+    const raw = params.get(`gr.${budget}`);
+    if (raw === null || raw.trim() === "") continue;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed) || parsed < 0) continue;
+    budgets[budget] = parsed;
+  }
+  return budgets;
+}
+
+/** Effective budgets: valid query values, otherwise the core defaults. */
+function resolveGuardrailThresholds(
+  budgets: Partial<GuardrailThresholds>,
+): GuardrailThresholds {
+  return {
+    tokensTotal: budgets.tokensTotal ?? DEFAULT_GUARDRAILS.tokensTotal,
+    elapsedMinutes: budgets.elapsedMinutes ?? DEFAULT_GUARDRAILS.elapsedMinutes,
+    requestCount: budgets.requestCount ?? DEFAULT_GUARDRAILS.requestCount,
+    waitP90: budgets.waitP90 ?? DEFAULT_GUARDRAILS.waitP90,
+  };
+}
+
+function minNullable(left: number | null, right: number | null): number | null {
+  if (left === null) return right;
+  if (right === null) return left;
+  return Math.min(left, right);
+}
+
+function maxNullable(left: number | null, right: number | null): number | null {
+  if (left === null) return right;
+  if (right === null) return left;
+  return Math.max(left, right);
+}
+
 
 async function handleExport(
   context: RouteContext,

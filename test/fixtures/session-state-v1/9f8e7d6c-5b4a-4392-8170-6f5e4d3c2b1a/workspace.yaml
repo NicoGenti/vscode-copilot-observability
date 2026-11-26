@@ -1,0 +1,17 @@
+__schemaVersion: 1
+id: 9f8e7d6c-5b4a-4392-8170-6f5e4d3c2b1a
+cwd: C:/work/synthetic-cli-project
+git_root: C:/work/synthetic-cli-project
+branch: synthetic-branch
+repository: synthetic-org/synthetic-cli-repo
+client_name: synthetic-client
+last_client_name: synthetic-client
+name: synthetic-session-name
+user_named: true
+summary_count: 2
+fork_count: 0
+created_at: 2026-01-02T03:04:05.000Z
+updated_at: 2026-01-02T03:05:06.000Z
+unknown_future_key: ignored
+nested_block:
+  cwd: C:/work/ignored-nested-path

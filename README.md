@@ -33,7 +33,9 @@ npm run build
 npm run start
 ```
 
-The server scans your local VS Code storage read-only, then prints:
+The server scans your local VS Code storage read-only at startup, and can scan
+it again on demand from the dashboard's refresh action (`POST /api/rescan`),
+then prints:
 
 - the loopback URL (default `http://127.0.0.1:4173`),
 - a ready-to-use login URL with the one-time token embedded,

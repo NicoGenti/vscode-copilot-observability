@@ -7,8 +7,11 @@
  *    startup error. `localhost` is mapped to `127.0.0.1`; no DNS lookup is ever
  *    performed. After `listen`, the bound address is re-checked and a
  *    non-loopback socket is closed and refused.
- * 2. Scan VS Code storage read-only and normalize it once, in process, BEFORE
- *    listening. Scan failures abort startup with a structural message only.
+ * 2. Scan VS Code storage read-only and normalize it, in process, AT BOOT
+ *    (before listening) into a mutable in-memory snapshot. The auth-gated
+ *    `POST /api/rescan` rebuilds that snapshot and atomically replaces it
+ *    without a restart; request handlers never scan on their own. Boot scan
+ *    failures abort startup with a structural message only.
  * 3. Mint a 256-bit random token, write it to an OS temporary token file, print
  *    a ready-to-use login URL embedding that token plus the token-file path as
  *    the copy/paste fallback, and use it as the in-process redaction run
@@ -111,8 +114,10 @@ export function parsePort(value: string | undefined): number {
 }
 
 /**
- * Start the server: validate bind, scan once, mint the token file, then listen.
- * Rejects (and cleans the token file) on any startup failure.
+ * Start the server: validate bind, scan at boot, mint the token file, then
+ * listen. The boot snapshot is replaced only by the auth-gated
+ * `POST /api/rescan`; rejects (and cleans the token file) on any startup
+ * failure.
  */
 export async function startServer(options: ServerOptions = {}): Promise<RunningServer> {
   const host = assertLoopbackHost(options.host ?? process.env.HOST ?? DEFAULT_HOST);
@@ -120,7 +125,8 @@ export async function startServer(options: ServerOptions = {}): Promise<RunningS
   const uiDir = options.uiDir ?? resolveUiDir();
   const log = options.log ?? ((line: string) => console.log(line));
 
-  // Scan first: a broken storage root fails startup before any port is bound.
+  // Scan at boot: a broken storage root fails startup before any port is bound.
+  // After startup the snapshot refreshes only through POST /api/rescan.
   const scanRoot = options.root ?? process.env.VSC_OBSERVABILITY_ROOT;
   const normalized = await runScan(
     scanRoot === undefined || scanRoot.length === 0 ? {} : { root: scanRoot },
@@ -130,7 +136,9 @@ export async function startServer(options: ServerOptions = {}): Promise<RunningS
   // H1: key every redaction placeholder with this run's secret. The token is
   // already minted for this single process run; it is never logged and never
   // leaves the machine beyond the 0600 token file.
-  configureRedaction({ runSecret: token });
+  // Card 002 user decision (2026-11-26): full project folder paths are visible
+  // in the UI and exports, while every other redactable string stays keyed.
+  configureRedaction({ runSecret: token, showProjectPaths: true });
   const tokenFilePath = join(options.tokenDir ?? tmpdir(), tokenFileName());
 
   try {
@@ -146,6 +154,7 @@ export async function startServer(options: ServerOptions = {}): Promise<RunningS
       sessionSignature: signSessionToken(token),
       uiDir,
       normalized,
+      scanRoot,
     }),
   );
 

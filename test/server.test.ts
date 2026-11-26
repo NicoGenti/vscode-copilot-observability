@@ -1,19 +1,21 @@
 import assert from "node:assert/strict";
-import { copyFile, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { DEFAULT_GUARDRAILS } from "../src/core/index.ts";
 import { assertLoopbackHost, startServer, type RunningServer } from "../src/server/index.ts";
 
 /**
- * Phase 4 server verification.
+ * Server API verification (card 002 Phase 4 plus the v1 surface).
  *
- * Every scan targets a synthetic tree assembled from committed fixtures under
- * `test/fixtures/`; live VS Code storage is never read (DR-10). The server is
- * started in-process on `127.0.0.1:0` so tests never contend for a fixed port.
+ * Every scan targets a synthetic tree assembled from committed fixtures and
+ * runtime-generated snapshots under a temporary directory; live VS Code storage
+ * is never read (DR-10). The server is started in-process on `127.0.0.1:0` so
+ * tests never contend for a fixed port.
  */
 
 const FIXTURES_ROOT = fileURLToPath(new URL("./fixtures/", import.meta.url));
@@ -43,7 +45,37 @@ const FIXTURE_TREE: ReadonlyArray<{ fixture: string; target: string }> = [
 
 const SESSION_CLASS_A = "11111111-1111-4111-8111-111111111111";
 const SESSION_CLASS_B = "22222222-2222-4222-8222-222222222222";
-const EXPECTED_SESSIONS = FIXTURE_TREE.length;
+
+// Generated synthetic sessions (Phase 4): controlled project paths, dates,
+// token totals and child links so sorting/grouping/rescan are observable.
+const HASH_PROJECT_ALPHA = "generated-alpha";
+const HASH_PROJECT_ALPHA_LOWER = "generated-alpha-lower";
+const HASH_PROJECT_BETA = "generated-beta";
+const HASH_NO_PROJECT = "generated-noproject";
+const PROJECT_ALPHA = "C:\\synthetic\\projects\\alpha";
+/** Same folder, drive letter in the other case (H3: one group, one filter). */
+const PROJECT_ALPHA_LOWER = "c:\\synthetic\\projects\\alpha";
+const PROJECT_BETA = "C:\\synthetic\\projects\\beta space";
+
+const GENERATED_ALPHA_PARENT = "aaaa1111-1111-4111-8111-111111111111";
+const GENERATED_ALPHA_CHILD = "aaaa2222-2222-4222-8222-222222222222";
+const GENERATED_ALPHA_LOWER = "aaaa3333-3333-4333-8333-333333333333";
+const GENERATED_BETA = "bbbb1111-1111-4111-8111-333333333333";
+const GENERATED_NO_PROJECT = "dddd1111-1111-4111-8111-444444444444";
+const GENERATED_TOKEN_LOW = "eeee1111-1111-4111-8111-555555555555";
+const GENERATED_TOKEN_HIGH = "eeee2222-2222-4222-8222-666666666666";
+/** Raw storage child id that is NOT id-shaped: H1 must hash it before egress. */
+const UNRESOLVED_CHILD_ID = "unresolved child id with spaces";
+
+const GENERATED_SESSION_COUNT = 7;
+const EXPECTED_SESSIONS = FIXTURE_TREE.length + GENERATED_SESSION_COUNT;
+
+/** Case-folded group key, mirroring the server's `projectGroupKey` (H3). */
+function groupKeyOf(projectPath: string | null): string {
+  return projectPath === null
+    ? "(no project)"
+    : projectPath.trim().replace(/[\\/]+$/, "").toLowerCase();
+}
 
 /** Strings that exist only inside the synthetic fixtures and must never leak. */
 const RAW_FIXTURE_STRINGS = [
@@ -56,10 +88,52 @@ const RAW_FIXTURE_STRINGS = [
   "<synthetic response",
   "<synthetic future",
   "synthetic-agent",
+  "<generated location>",
+  "<generated requester>",
+  "<generated responder>",
+  "generated alpha parent",
+  "generated alpha child",
+  "generated alpha lower drive",
+  "generated beta",
+  "generated no project",
+  "generated token low",
+  "generated token high",
+  "generated rescanned",
 ];
 
 const TOKEN_PREFIX = "vscode-copilot-observability-token-";
 const TOKEN_PATTERN = /^[0-9a-f]{64}$/;
+
+interface GeneratedRequestSpec {
+  requestId: string;
+  timestamp: number;
+  modelId: string;
+  /** Spawned session hint (`result.metadata.toolSpecificData.sessionId`). */
+  childSessionId?: string;
+}
+
+interface GeneratedSnapshotSpec {
+  sessionId: string;
+  title: string;
+  creationDate: number;
+  lastMessageDate: number;
+  workspaceHash: string;
+  fileName: string;
+  requests: GeneratedRequestSpec[];
+}
+
+interface GeneratedUsageSpec {
+  sessionId: string;
+  title: string;
+  creationDate: number;
+  workspaceHash: string;
+  fileName: string;
+  requestId: string;
+  timestamp: number;
+  modelId: string;
+  promptTokens: number;
+  outputTokens: number;
+}
 
 let tempRoot = "";
 let scanRoot = "";
@@ -82,6 +156,8 @@ before(async () => {
     await copyFile(join(FIXTURES_ROOT, ...entry.fixture.split("/")), destination);
   }
 
+  await writeGeneratedFixtures();
+
   startupLog = [];
   app = await startServer({
     host: "127.0.0.1",
@@ -100,6 +176,202 @@ after(async () => {
     await rm(tempRoot, { recursive: true, force: true });
   }
 });
+
+async function writeGeneratedFixtures(): Promise<void> {
+  await writeWorkspaceDescriptor(HASH_PROJECT_ALPHA, PROJECT_ALPHA);
+  await writeWorkspaceDescriptor(HASH_PROJECT_ALPHA_LOWER, PROJECT_ALPHA_LOWER);
+  await writeWorkspaceDescriptor(HASH_PROJECT_BETA, PROJECT_BETA);
+
+  await writeClassASnapshot({
+    sessionId: GENERATED_ALPHA_PARENT,
+    title: "generated alpha parent",
+    creationDate: 1740000000000,
+    lastMessageDate: 1740000900000,
+    workspaceHash: HASH_PROJECT_ALPHA,
+    fileName: "generated-alpha-parent.json",
+    requests: [
+      {
+        requestId: "gen-alpha-1",
+        timestamp: 1740000000000,
+        modelId: "gen-alpha-model",
+        childSessionId: GENERATED_ALPHA_CHILD,
+      },
+      {
+        requestId: "gen-alpha-2",
+        timestamp: 1740000300000,
+        modelId: "gen-alpha-model",
+        childSessionId: UNRESOLVED_CHILD_ID,
+      },
+      { requestId: "gen-alpha-3", timestamp: 1740000900000, modelId: "gen-alpha-alt" },
+    ],
+  });
+
+  await writeClassASnapshot({
+    sessionId: GENERATED_ALPHA_CHILD,
+    title: "generated alpha child",
+    creationDate: 1740000400000,
+    lastMessageDate: 1740001200000,
+    workspaceHash: HASH_PROJECT_ALPHA,
+    fileName: "generated-alpha-child.json",
+    requests: [
+      { requestId: "gen-child-1", timestamp: 1740001200000, modelId: "gen-alpha-model" },
+    ],
+  });
+
+  await writeClassASnapshot({
+    sessionId: GENERATED_ALPHA_LOWER,
+    title: "generated alpha lower drive",
+    creationDate: 1740000500000,
+    lastMessageDate: 1740001500000,
+    workspaceHash: HASH_PROJECT_ALPHA_LOWER,
+    fileName: "generated-alpha-lower.json",
+    requests: [
+      { requestId: "gen-alpha-lower-1", timestamp: 1740001500000, modelId: "gen-alpha-model" },
+    ],
+  });
+
+  await writeClassASnapshot({
+    sessionId: GENERATED_BETA,
+    title: "generated beta",
+    creationDate: 1740002000000,
+    lastMessageDate: 1740002600000,
+    workspaceHash: HASH_PROJECT_BETA,
+    fileName: "generated-beta.json",
+    requests: [
+      { requestId: "gen-beta-1", timestamp: 1740002000000, modelId: "gen-beta-a" },
+      { requestId: "gen-beta-2", timestamp: 1740002600000, modelId: "gen-beta-b" },
+    ],
+  });
+
+  await writeClassASnapshot({
+    sessionId: GENERATED_NO_PROJECT,
+    title: "generated no project",
+    creationDate: 1740003000000,
+    lastMessageDate: 1740003300000,
+    workspaceHash: HASH_NO_PROJECT,
+    fileName: "generated-no-project.json",
+    requests: [
+      { requestId: "gen-none-1", timestamp: 1740003300000, modelId: "gen-none-model" },
+    ],
+  });
+
+  await writeClassBUsage({
+    sessionId: GENERATED_TOKEN_LOW,
+    title: "generated token low",
+    creationDate: 1740004000000,
+    workspaceHash: HASH_PROJECT_BETA,
+    fileName: "generated-token-low.jsonl",
+    requestId: "gen-token-low-1",
+    timestamp: 1740004100000,
+    modelId: "gen-token-model",
+    promptTokens: 100,
+    outputTokens: 200,
+  });
+
+  await writeClassBUsage({
+    sessionId: GENERATED_TOKEN_HIGH,
+    title: "generated token high",
+    creationDate: 1740005000000,
+    workspaceHash: HASH_PROJECT_ALPHA,
+    fileName: "generated-token-high.jsonl",
+    requestId: "gen-token-high-1",
+    timestamp: 1740005100000,
+    modelId: "gen-token-model",
+    promptTokens: 600,
+    outputTokens: 300,
+  });
+}
+
+async function writeWorkspaceDescriptor(workspaceHash: string, projectPath: string): Promise<void> {
+  const destination = join(scanRoot, "workspaceStorage", workspaceHash, "workspace.json");
+  await mkdir(dirname(destination), { recursive: true });
+  await writeFile(destination, `${JSON.stringify({ folder: projectPath })}\n`, "utf8");
+}
+
+async function writeClassASnapshot(spec: GeneratedSnapshotSpec): Promise<void> {
+  const snapshot = {
+    __schemaVersion: 3,
+    version: 3,
+    sessionId: spec.sessionId,
+    creationDate: spec.creationDate,
+    lastMessageDate: spec.lastMessageDate,
+    customTitle: spec.title,
+    isImported: false,
+    initialLocation: "<generated location>",
+    requesterUsername: "<generated requester>",
+    responderUsername: "<generated responder>",
+    requests: spec.requests.map((request) => ({
+      requestId: request.requestId,
+      timestamp: request.timestamp,
+      modelId: request.modelId,
+      result: {
+        timings: { firstProgress: 10, totalElapsed: 1_000 },
+        metadata:
+          request.childSessionId === undefined
+            ? { toolCallRounds: [] }
+            : { toolCallRounds: [], toolSpecificData: { sessionId: request.childSessionId } },
+      },
+      timeSpentWaiting: 5,
+    })),
+  };
+
+  const destination = join(
+    scanRoot,
+    "workspaceStorage",
+    spec.workspaceHash,
+    "chatSessions",
+    spec.fileName,
+  );
+  await mkdir(dirname(destination), { recursive: true });
+  await writeFile(destination, `${JSON.stringify(snapshot, null, 2)}\n`, "utf8");
+}
+
+async function writeClassBUsage(spec: GeneratedUsageSpec): Promise<void> {
+  const root = {
+    kind: 0,
+    v: {
+      __schemaVersion: 3,
+      version: 3,
+      sessionId: spec.sessionId,
+      creationDate: spec.creationDate,
+      customTitle: spec.title,
+      isImported: false,
+      initialLocation: "<generated location>",
+      requesterUsername: "<generated requester>",
+      responderUsername: "<generated responder>",
+      requests: [],
+    },
+  };
+  const patch = {
+    kind: 2,
+    v: [
+      {
+        requestId: spec.requestId,
+        timestamp: spec.timestamp,
+        modelId: spec.modelId,
+        timeSpentWaiting: 7,
+        result: {
+          timings: { firstProgress: 12, totalElapsed: 1_500 },
+          metadata: {
+            promptTokens: spec.promptTokens,
+            outputTokens: spec.outputTokens,
+            summaries: [],
+          },
+        },
+      },
+    ],
+  };
+
+  const destination = join(
+    scanRoot,
+    "workspaceStorage",
+    spec.workspaceHash,
+    "chatSessions",
+    spec.fileName,
+  );
+  await mkdir(dirname(destination), { recursive: true });
+  await writeFile(destination, `${JSON.stringify(root)}\n${JSON.stringify(patch)}\n`, "utf8");
+}
 
 interface RequestOptions {
   method?: string;
@@ -126,6 +398,114 @@ async function request(path: string, options: RequestOptions = {}) {
 function assertNoRawFixtureStrings(text: string): void {
   for (const raw of RAW_FIXTURE_STRINGS) {
     assert.equal(text.includes(raw), false, `response leaked raw fixture string: ${raw}`);
+  }
+}
+
+interface SessionPayload {
+  id: string;
+  projectPath: string | null;
+  title: string;
+  createdAt: number | null;
+  lastActivityAt: number | null;
+  requestCount: number;
+  modelIds: string[];
+  tokenTotal: number | null;
+  parentId: string | null;
+  childIds: string[];
+}
+
+type SortKey = "lastActivityAt" | "createdAt" | "requestCount" | "title" | "tokens" | "model";
+type Direction = "asc" | "desc";
+
+const SORT_KEYS: readonly SortKey[] = [
+  "lastActivityAt",
+  "createdAt",
+  "requestCount",
+  "title",
+  "tokens",
+  "model",
+];
+
+interface SessionsBody {
+  sessions: SessionPayload[];
+  total: number;
+  page: number;
+  pageSize: number;
+}
+
+async function fetchSessions(query: string): Promise<SessionsBody> {
+  const { response, text } = await request(`/api/sessions?pageSize=500${query}`, {
+    cookie: sessionCookie,
+  });
+  assert.equal(response.status, 200);
+  return JSON.parse(text) as SessionsBody;
+}
+
+async function fetchPage(
+  sort: SortKey,
+  direction: Direction,
+  page: number,
+  pageSize: number,
+): Promise<SessionsBody> {
+  const { response, text } = await request(
+    `/api/sessions?sort=${sort}&direction=${direction}&page=${page}&pageSize=${pageSize}`,
+    { cookie: sessionCookie },
+  );
+  assert.equal(response.status, 200);
+  return JSON.parse(text) as SessionsBody;
+}
+
+function sortValue(session: SessionPayload, sort: SortKey): number | string | null {
+  switch (sort) {
+    case "lastActivityAt":
+      return session.lastActivityAt;
+    case "createdAt":
+      return session.createdAt;
+    case "requestCount":
+      return session.requestCount;
+    case "title":
+      return session.title;
+    case "tokens":
+      return session.tokenTotal;
+    case "model":
+      return session.modelIds.join(",");
+  }
+}
+
+/** Asserts null keys are last and non-null keys follow `direction`, id tie-break. */
+function assertOrdered(sessions: readonly SessionPayload[], sort: SortKey, direction: Direction): void {
+  let nullSeen = false;
+  for (let index = 0; index < sessions.length; index += 1) {
+    const current = sessions[index];
+    assert.ok(current !== undefined);
+    const value = sortValue(current, sort);
+    if (value === null) {
+      nullSeen = true;
+      continue;
+    }
+    assert.equal(nullSeen, false, `${sort} ${direction}: a non-null key follows a null key`);
+    if (index === 0) continue;
+
+    const previous = sessions[index - 1];
+    assert.ok(previous !== undefined);
+    const previousValue = sortValue(previous, sort);
+    assert.notEqual(previousValue, null, `${sort} ${direction}: null key was not last`);
+
+    const compared =
+      typeof previousValue === "string" && typeof value === "string"
+        ? previousValue.localeCompare(value)
+        : (previousValue as number) - (value as number);
+    if (compared === 0) {
+      assert.ok(
+        previous.id.localeCompare(current.id) < 0,
+        `${sort} ${direction}: ties must be broken by id ascending`,
+      );
+      continue;
+    }
+    assert.ok(
+      direction === "asc" ? compared < 0 : compared > 0,
+      `${sort} ${direction}: ${previous.id} -> ${current.id} is out of order`,
+    );
   }
 }
 
@@ -293,12 +673,268 @@ test("lists redacted sessions with page/pageSize paging", async () => {
 
   const second = await request("/api/sessions?page=2&pageSize=3", { cookie: sessionCookie });
   const secondBody = JSON.parse(second.text) as { sessions: unknown[]; total: number };
-  assert.equal(secondBody.sessions.length, 1);
+  assert.equal(secondBody.sessions.length, Math.min(3, EXPECTED_SESSIONS - 3));
   assert.equal(secondBody.total, EXPECTED_SESSIONS);
 
   const capped = await request("/api/sessions?pageSize=9999", { cookie: sessionCookie });
   const cappedBody = JSON.parse(capped.text) as { pageSize: number };
   assert.equal(cappedBody.pageSize, 500);
+});
+
+test("keeps the v1 id order when neither sort nor direction is supplied", async () => {
+  const full = await fetchSessions("");
+  assert.equal(full.total, EXPECTED_SESSIONS);
+  const ids = full.sessions.map((session) => session.id);
+  assert.deepEqual(ids, [...ids].sort((left, right) => left.localeCompare(right)));
+});
+
+test("sorts the full list before slicing for every sort key and direction", async () => {
+  const pageSize = 3;
+  for (const sort of SORT_KEYS) {
+    for (const direction of ["asc", "desc"] as const) {
+      const full = await fetchSessions(`&sort=${sort}&direction=${direction}`);
+      assert.equal(full.total, EXPECTED_SESSIONS);
+      assert.equal(full.sessions.length, EXPECTED_SESSIONS);
+      assertOrdered(full.sessions, sort, direction);
+
+      // Walk every page and prove the concatenation equals the full sorted list.
+      const pageCount = Math.ceil(full.total / pageSize);
+      const paged: SessionPayload[] = [];
+      for (let page = 1; page <= pageCount; page += 1) {
+        const body = await fetchPage(sort, direction, page, pageSize);
+        assert.equal(body.total, full.total);
+        assert.equal(body.page, page);
+        assert.equal(body.pageSize, pageSize);
+        const expectedSlice = full.sessions.slice((page - 1) * pageSize, page * pageSize);
+        assert.deepEqual(
+          body.sessions.map((session) => session.id),
+          expectedSlice.map((session) => session.id),
+          `${sort} ${direction} page ${page} must equal the corresponding full-list slice`,
+        );
+        paged.push(...body.sessions);
+      }
+      assert.deepEqual(
+        paged.map((session) => session.id),
+        full.sessions.map((session) => session.id),
+      );
+    }
+  }
+
+  // Spot-check the token order: usage-bearing sessions first, nulls last.
+  const tokensDesc = await fetchSessions("&sort=tokens&direction=desc");
+  assert.deepEqual(tokensDesc.sessions.slice(0, 3).map((session) => session.id), [
+    SESSION_CLASS_B,
+    GENERATED_TOKEN_HIGH,
+    GENERATED_TOKEN_LOW,
+  ]);
+});
+
+test("null-valued sort keys always sort last in both directions", async () => {
+  for (const sort of ["lastActivityAt", "createdAt", "tokens"] as const) {
+    for (const direction of ["asc", "desc"] as const) {
+      const full = await fetchSessions(`&sort=${sort}&direction=${direction}`);
+      const values = full.sessions.map((session) => sortValue(session, sort));
+      const firstNull = values.indexOf(null);
+      assert.ok(firstNull > 0, `${sort}: expected at least one non-null key before the nulls`);
+      assert.ok(
+        values.slice(firstNull).every((value) => value === null),
+        `${sort} ${direction}: null keys must be contiguous at the end`,
+      );
+      const nullIds = full.sessions.slice(firstNull).map((session) => session.id);
+      assert.deepEqual(nullIds, [...nullIds].sort((left, right) => left.localeCompare(right)));
+    }
+  }
+});
+
+test("ascending and descending mirror each other for unique numeric keys", async () => {
+  for (const sort of ["lastActivityAt", "createdAt"] as const) {
+    const asc = await fetchSessions(`&sort=${sort}&direction=asc`);
+    const desc = await fetchSessions(`&sort=${sort}&direction=desc`);
+    const ascNonNull = asc.sessions
+      .filter((session) => sortValue(session, sort) !== null)
+      .map((session) => session.id);
+    const descNonNull = desc.sessions
+      .filter((session) => sortValue(session, sort) !== null)
+      .map((session) => session.id);
+    assert.deepEqual(ascNonNull, [...descNonNull].reverse());
+  }
+});
+
+test("rejects unknown sort and direction values with a structural 400", async () => {
+  const cases: ReadonlyArray<readonly [string, string]> = [
+    ["sort=bogus", "invalid_sort"],
+    ["sort=TokenTotals", "invalid_sort"],
+    ["sort=", "invalid_sort"],
+    ["direction=up", "invalid_direction"],
+    ["direction=", "invalid_direction"],
+  ];
+  for (const [query, code] of cases) {
+    const { response, text } = await request(`/api/sessions?${query}`, { cookie: sessionCookie });
+    assert.equal(response.status, 400, `${query} must be rejected`);
+    assert.deepEqual(JSON.parse(text), { error: code });
+  }
+});
+
+test("groups sessions by project path with accurate counts and (no project) last", async () => {
+  const [groupsResponse, sessionsResponse] = await Promise.all([
+    request("/api/groups", { cookie: sessionCookie }),
+    request("/api/sessions?pageSize=500", { cookie: sessionCookie }),
+  ]);
+  assert.equal(groupsResponse.response.status, 200);
+  const groups = JSON.parse(groupsResponse.text) as Array<{
+    key: string;
+    projectPath: string | null;
+    sessionCount: number;
+    firstActivityAt: number | null;
+    lastActivityAt: number | null;
+    sessionIds: string[];
+  }>;
+  const sessions = (JSON.parse(sessionsResponse.text) as SessionsBody).sessions;
+
+  assert.equal(
+    groups.reduce((total, group) => total + group.sessionCount, 0),
+    EXPECTED_SESSIONS,
+  );
+
+  const last = groups[groups.length - 1];
+  assert.ok(last !== undefined);
+  assert.equal(last.key, "(no project)");
+  assert.equal(last.projectPath, null);
+
+  const paths = groups
+    .map((group) => group.projectPath)
+    .filter((path): path is string => path !== null);
+  assert.deepEqual(paths, [...paths].sort((left, right) => left.localeCompare(right)));
+
+  for (const group of groups) {
+    const expected = sessions.filter(
+      (session) => groupKeyOf(session.projectPath) === group.key,
+    );
+    assert.equal(group.sessionCount, expected.length, `${group.key}: count mismatch`);
+    assert.equal(group.sessionIds.length, expected.length);
+    assert.deepEqual(
+      group.sessionIds,
+      expected.map((session) => session.id).sort((left, right) => left.localeCompare(right)),
+    );
+    const activities = expected
+      .map((session) => session.lastActivityAt)
+      .filter((value): value is number => value !== null);
+    assert.equal(group.firstActivityAt, activities.length === 0 ? null : Math.min(...activities));
+    assert.equal(group.lastActivityAt, activities.length === 0 ? null : Math.max(...activities));
+  }
+
+  const alpha = groups.find((group) => group.projectPath === PROJECT_ALPHA);
+  const beta = groups.find((group) => group.projectPath === PROJECT_BETA);
+  assert.ok(alpha !== undefined);
+  assert.equal(alpha.sessionCount, 4);
+  assert.equal(alpha.key, groupKeyOf(PROJECT_ALPHA));
+  assert.equal(
+    alpha.sessionIds.includes(GENERATED_ALPHA_LOWER),
+    true,
+    "the drive-letter variant collapses into the alpha group",
+  );
+  assert.equal(
+    groups.filter((group) => group.key === groupKeyOf(PROJECT_ALPHA)).length,
+    1,
+    "one group for one folder",
+  );
+  assert.equal(alpha.projectPath, PROJECT_ALPHA, "display keeps the first-seen spelling");
+  assert.ok(beta !== undefined);
+  assert.equal(beta.sessionCount, 2);
+  assert.equal(beta.key, groupKeyOf(PROJECT_BETA));
+});
+
+test("filters /api/sessions by exact project group and returns an empty page for unknown paths", async () => {
+  const expectedCounts: ReadonlyArray<readonly [string, number]> = [
+    [PROJECT_ALPHA, 4],
+    [PROJECT_ALPHA_LOWER, 4],
+    [PROJECT_BETA, 2],
+    ["(no project)", 5],
+  ];
+
+  for (const [project, expectedCount] of expectedCounts) {
+    const { response, text } = await request(
+      `/api/sessions?pageSize=500&project=${encodeURIComponent(project)}`,
+      { cookie: sessionCookie },
+    );
+    assert.equal(response.status, 200);
+    const body = JSON.parse(text) as SessionsBody;
+    assert.equal(body.total, expectedCount, `${project}: total mismatch`);
+    assert.equal(body.sessions.length, expectedCount);
+    for (const session of body.sessions) {
+      assert.equal(groupKeyOf(session.projectPath), groupKeyOf(project === "(no project)" ? null : project));
+    }
+    assertNoRawFixtureStrings(text);
+  }
+
+  // H3: a drive-letter variant selects every session of the folder, and both
+  // stored spellings survive into the display payload.
+  const lowerCaseDrive = await request(
+    `/api/sessions?pageSize=500&project=${encodeURIComponent(PROJECT_ALPHA_LOWER)}`,
+    { cookie: sessionCookie },
+  );
+  const lowerCaseBody = JSON.parse(lowerCaseDrive.text) as SessionsBody;
+  assert.equal(lowerCaseBody.total, 4);
+  assert.deepEqual(
+    [...new Set(lowerCaseBody.sessions.map((session) => session.projectPath))].sort(),
+    [PROJECT_ALPHA, PROJECT_ALPHA_LOWER].sort(),
+  );
+
+  const unknown = await request(
+    `/api/sessions?pageSize=500&project=${encodeURIComponent("C:\\synthetic\\projects\\missing")}`,
+    { cookie: sessionCookie },
+  );
+  assert.equal(unknown.response.status, 200);
+  assert.deepEqual(JSON.parse(unknown.text), {
+    sessions: [],
+    total: 0,
+    page: 1,
+    pageSize: 500,
+  });
+});
+
+test("returns redacted parent/children summaries and separates unresolved child ids", async () => {
+  const parentResponse = await request(`/api/sessions/${GENERATED_ALPHA_PARENT}`, {
+    cookie: sessionCookie,
+  });
+  assert.equal(parentResponse.response.status, 200);
+  const parentBody = JSON.parse(parentResponse.text) as {
+    parent: SessionPayload | null;
+    children: SessionPayload[];
+    unresolvedChildIds: string[];
+    unresolvedChildCount: number;
+  };
+  assert.equal(parentBody.parent, null);
+  assert.equal(parentBody.children.length, 1);
+  assert.equal(parentBody.children[0]?.id, GENERATED_ALPHA_CHILD);
+  assert.match(parentBody.children[0]?.title ?? "", /^(title|untitled) [0-9a-f]{8}$/);
+  assert.equal(parentBody.children[0]?.projectPath, PROJECT_ALPHA);
+  // H1: the raw child id is not id-shaped, so it is replaced by a deterministic
+  // id-hash before egress; the TRUE count is preserved.
+  assert.equal(parentBody.unresolvedChildIds.length, 1);
+  assert.match(parentBody.unresolvedChildIds[0] ?? "", /^child-[0-9a-f]{8}$/);
+  assert.equal(parentBody.unresolvedChildIds.includes(UNRESOLVED_CHILD_ID), false);
+  assert.equal(parentBody.unresolvedChildCount, 1);
+  assert.equal(parentResponse.text.includes(UNRESOLVED_CHILD_ID), false);
+  assertNoRawFixtureStrings(parentResponse.text);
+
+  const childResponse = await request(`/api/sessions/${GENERATED_ALPHA_CHILD}`, {
+    cookie: sessionCookie,
+  });
+  assert.equal(childResponse.response.status, 200);
+  const childBody = JSON.parse(childResponse.text) as {
+    parent: SessionPayload | null;
+    children: SessionPayload[];
+    unresolvedChildIds: string[];
+    unresolvedChildCount: number;
+  };
+  assert.equal(childBody.parent?.id, GENERATED_ALPHA_PARENT);
+  assert.equal(childBody.parent?.projectPath, PROJECT_ALPHA);
+  assert.match(childBody.parent?.title ?? "", /^(title|untitled) [0-9a-f]{8}$/);
+  assert.deepEqual(childBody.children, []);
+  assert.deepEqual(childBody.unresolvedChildIds, []);
+  assert.equal(childBody.unresolvedChildCount, 0);
+  assertNoRawFixtureStrings(childResponse.text);
 });
 
 test("returns a redacted session trajectory with metrics, or 404", async () => {
@@ -328,12 +964,23 @@ test("returns numeric aggregate metrics", async () => {
     totals: { sessions: number; requests: number; activeDays: number };
     models: unknown[];
     daily: unknown[];
+    scanDiagnostics: Array<{ code: string; count: number; file: string }>;
   };
   assert.equal(metrics.totals.sessions, EXPECTED_SESSIONS);
   assert.equal(typeof metrics.totals.requests, "number");
   assert.equal(typeof metrics.totals.activeDays, "number");
   assert.ok(Array.isArray(metrics.models));
   assert.ok(Array.isArray(metrics.daily));
+
+  // H2: global scan notices ride the existing metrics route, aggregated and
+  // masked; no raw storage path is ever serialized.
+  assert.ok(Array.isArray(metrics.scanDiagnostics));
+  assert.ok(metrics.scanDiagnostics.length > 0);
+  for (const summary of metrics.scanDiagnostics) {
+    assert.equal(typeof summary.code, "string");
+    assert.ok(Number.isInteger(summary.count) && summary.count >= 1);
+    assert.match(summary.file, /^location [0-9a-f]{8}$/);
+  }
   assertNoRawFixtureStrings(text);
 });
 
@@ -367,7 +1014,7 @@ test("exports redacted HTML, Markdown and JSON through the core exporters", asyn
         formatVersion: number;
         sessions: unknown[];
       };
-      assert.equal(payload.formatVersion, 1);
+      assert.equal(payload.formatVersion, 2);
       assert.equal(payload.sessions.length, EXPECTED_SESSIONS);
     }
   }
@@ -383,6 +1030,141 @@ test("exports redacted HTML, Markdown and JSON through the core exporters", asyn
   const scopedPayload = JSON.parse(scopedEnvelope.body) as { sessions: Array<{ id: string }> };
   assert.equal(scopedPayload.sessions.length, 1);
   assert.equal(scopedPayload.sessions[0]?.id, SESSION_CLASS_B);
+});
+
+test("serves digest, recommendations, guardrails and groups only behind the session cookie", async () => {
+  const paths = [
+    `/api/sessions/${GENERATED_ALPHA_PARENT}/digest`,
+    `/api/sessions/${GENERATED_ALPHA_PARENT}/recommendations`,
+    `/api/sessions/${GENERATED_ALPHA_PARENT}/guardrails`,
+    "/api/groups",
+  ];
+  for (const path of paths) {
+    const anonymous = await request(path);
+    assert.equal(anonymous.response.status, 401, `${path} must be gated`);
+    assert.deepEqual(JSON.parse(anonymous.text), { error: "unauthorized" });
+  }
+});
+
+test("returns a deterministic redacted digest with an optional review prompt", async () => {
+  const plain = await request(`/api/sessions/${GENERATED_ALPHA_PARENT}/digest`, {
+    cookie: sessionCookie,
+  });
+  assert.equal(plain.response.status, 200);
+  const body = JSON.parse(plain.text) as { sessionId: string; digest: string; prompt: string | null };
+  assert.equal(body.sessionId, GENERATED_ALPHA_PARENT);
+  assert.equal(body.prompt, null);
+  assert.match(body.digest, /^# Session digest/);
+  assert.ok(body.digest.includes(`- Session: \`${GENERATED_ALPHA_PARENT}\``));
+  assert.ok(body.digest.includes(PROJECT_ALPHA), "project path is visible in the digest");
+  assert.equal(body.digest.includes("generated alpha parent"), false, "digest must omit the title");
+  assertNoRawFixtureStrings(plain.text);
+
+  const repeat = await request(`/api/sessions/${GENERATED_ALPHA_PARENT}/digest`, {
+    cookie: sessionCookie,
+  });
+  assert.equal((JSON.parse(repeat.text) as { digest: string }).digest, body.digest);
+
+  const prompted = await request(`/api/sessions/${GENERATED_ALPHA_PARENT}/digest?prompt=1`, {
+    cookie: sessionCookie,
+  });
+  assert.equal(prompted.response.status, 200);
+  const promptedBody = JSON.parse(prompted.text) as { digest: string; prompt: string | null };
+  assert.ok(promptedBody.prompt !== null);
+  assert.ok(promptedBody.prompt.startsWith("You are reviewing one VS Code Copilot chat session"));
+  assert.ok(promptedBody.prompt.endsWith(body.digest));
+  assertNoRawFixtureStrings(prompted.text);
+
+  const missing = await request("/api/sessions/does-not-exist/digest", { cookie: sessionCookie });
+  assert.equal(missing.response.status, 404);
+  assert.deepEqual(JSON.parse(missing.text), { error: "not_found" });
+});
+
+test("returns deterministic recommendations for a session", async () => {
+  const { response, text } = await request(
+    `/api/sessions/${GENERATED_ALPHA_PARENT}/recommendations`,
+    { cookie: sessionCookie },
+  );
+  assert.equal(response.status, 200);
+  const body = JSON.parse(text) as {
+    sessionId: string;
+    recommendations: Array<{ kind: string; label: string; detail: string; evidence: string }>;
+  };
+  assert.equal(body.sessionId, GENERATED_ALPHA_PARENT);
+  assert.ok(Array.isArray(body.recommendations));
+  // This session has requests but no token usage, so the zero-usage fact+
+  // hypothesis pair must be present.
+  assert.ok(body.recommendations.some((row) => row.kind === "fact"));
+  assert.ok(body.recommendations.some((row) => row.kind === "hypothesis"));
+  for (const row of body.recommendations) {
+    assert.equal(typeof row.label, "string");
+    assert.equal(typeof row.detail, "string");
+    assert.equal(typeof row.evidence, "string");
+  }
+  assertNoRawFixtureStrings(text);
+
+  const missing = await request("/api/sessions/does-not-exist/recommendations", {
+    cookie: sessionCookie,
+  });
+  assert.equal(missing.response.status, 404);
+});
+
+test("parses guardrail budgets defensively and evaluates them from session metrics", async () => {
+  const query = new URLSearchParams({
+    "gr.requestCount": "2",
+    "gr.tokensTotal": "abc",
+    "gr.elapsedMinutes": "-1",
+    "gr.waitP90": "",
+  });
+  const { response, text } = await request(
+    `/api/sessions/${GENERATED_ALPHA_PARENT}/guardrails?${query.toString()}`,
+    { cookie: sessionCookie },
+  );
+  assert.equal(response.status, 200);
+  const body = JSON.parse(text) as {
+    sessionId: string;
+    thresholds: {
+      tokensTotal: number;
+      elapsedMinutes: number;
+      requestCount: number;
+      waitP90: number;
+    };
+    guardrails: Array<{ budget: string; value: number | null; state: string; detail: string }>;
+  };
+  assert.equal(body.sessionId, GENERATED_ALPHA_PARENT);
+  assert.equal(body.thresholds.requestCount, 2);
+  assert.equal(body.thresholds.tokensTotal, DEFAULT_GUARDRAILS.tokensTotal);
+  assert.equal(body.thresholds.elapsedMinutes, DEFAULT_GUARDRAILS.elapsedMinutes);
+  assert.equal(body.thresholds.waitP90, DEFAULT_GUARDRAILS.waitP90);
+
+  const byBudget = new Map(body.guardrails.map((row) => [row.budget, row]));
+  assert.equal(byBudget.get("requestCount")?.value, 3);
+  assert.equal(byBudget.get("requestCount")?.state, "exceeded");
+  assert.equal(byBudget.get("tokensTotal")?.value, null);
+  assert.equal(byBudget.get("tokensTotal")?.state, "ok");
+  assert.equal(byBudget.get("elapsedMinutes")?.value, 15);
+  assert.equal(byBudget.get("elapsedMinutes")?.state, "ok");
+  assertNoRawFixtureStrings(text);
+
+  // `0` is a valid budget and must not be mistaken for a missing value.
+  const zero = await request(
+    `/api/sessions/${GENERATED_ALPHA_PARENT}/guardrails?gr.requestCount=0`,
+    { cookie: sessionCookie },
+  );
+  const zeroBody = JSON.parse(zero.text) as {
+    thresholds: { requestCount: number };
+    guardrails: Array<{ budget: string; state: string }>;
+  };
+  assert.equal(zeroBody.thresholds.requestCount, 0);
+  assert.equal(
+    zeroBody.guardrails.find((row) => row.budget === "requestCount")?.state,
+    "exceeded",
+  );
+
+  const missing = await request("/api/sessions/does-not-exist/guardrails", {
+    cookie: sessionCookie,
+  });
+  assert.equal(missing.response.status, 404);
 });
 
 test("boots the static shell unauthenticated and keeps every data route gated", async () => {
@@ -430,6 +1212,60 @@ test("rejects request bodies over 1 MB with 413", async () => {
   });
   assert.equal(response.status, 413);
   assert.deepEqual(JSON.parse(text), { error: "payload_too_large" });
+});
+
+test("rescans in-process behind the cookie and preserves the project-path posture", async () => {
+  const anonymous = await request("/api/rescan", { method: "POST" });
+  assert.equal(anonymous.response.status, 401);
+  assert.deepEqual(JSON.parse(anonymous.text), { error: "unauthorized" });
+
+  const before = await request("/api/health", { cookie: sessionCookie });
+  const beforeCount = (JSON.parse(before.text) as { sessions: number }).sessions;
+  assert.equal(beforeCount, EXPECTED_SESSIONS);
+
+  const rescannedSession = "ffff1111-1111-4111-8111-999999999999";
+  await writeClassASnapshot({
+    sessionId: rescannedSession,
+    title: "generated rescanned",
+    creationDate: 1740006000000,
+    lastMessageDate: 1740006600000,
+    workspaceHash: HASH_PROJECT_ALPHA,
+    fileName: "generated-rescanned.json",
+    requests: [
+      { requestId: "gen-rescan-1", timestamp: 1740006600000, modelId: "gen-rescan-model" },
+    ],
+  });
+
+  const rescan = await request("/api/rescan", { method: "POST", cookie: sessionCookie });
+  assert.equal(rescan.response.status, 200);
+  const rescanBody = JSON.parse(rescan.text) as {
+    ok: boolean;
+    sessions: number;
+    generatedAt: string;
+  };
+  assert.equal(rescanBody.ok, true);
+  assert.equal(rescanBody.sessions, beforeCount + 1);
+  assert.match(rescanBody.generatedAt, /^\d{4}-\d{2}-\d{2}T/);
+  assert.equal(Number.isNaN(Date.parse(rescanBody.generatedAt)), false);
+
+  // No restart: the same server now reports the refreshed snapshot.
+  const after = await request("/api/health", { cookie: sessionCookie });
+  assert.equal((JSON.parse(after.text) as { sessions: number }).sessions, beforeCount + 1);
+  const metrics = await request("/api/metrics", { cookie: sessionCookie });
+  assert.equal(
+    (JSON.parse(metrics.text) as { totals: { sessions: number } }).totals.sessions,
+    beforeCount + 1,
+  );
+
+  const alpha = await request(
+    `/api/sessions?pageSize=500&project=${encodeURIComponent(PROJECT_ALPHA)}`,
+    { cookie: sessionCookie },
+  );
+  const alphaBody = JSON.parse(alpha.text) as SessionsBody;
+  assert.equal(alphaBody.total, 5);
+  const newSession = alphaBody.sessions.find((session) => session.id === rescannedSession);
+  assert.ok(newSession !== undefined, "the rescanned session must be listable");
+  assert.equal(newSession.projectPath, PROJECT_ALPHA, "showProjectPaths must still hold after rescan");
 });
 
 test("shutdown closes the server and deletes the token file", async () => {

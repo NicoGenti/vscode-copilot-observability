@@ -1,0 +1,9 @@
+{"kind":0,"v":{"__schemaVersion":3,"version":3,"sessionId":"88888888-8888-4888-8888-888888888888","creationDate":1730004000000,"isImported":false,"initialLocation":"<synthetic kind1 location>","requesterUsername":"<synthetic kind1 requester>","responderUsername":"<synthetic kind1 responder>","requests":[{"requestId":"req-snapshot-1","timestamp":1730004000500,"modelId":"synthetic-model-snapshot","timeSpentWaiting":3}]}}
+{"kind":1,"k":["requests",0,"requestId"],"v":"req-kind1-overridden"}
+{"kind":1,"k":["requests",0,"timeSpentWaiting"],"v":999}
+{"kind":1,"k":["requests",0,"completionTokens"],"v":90}
+{"kind":1,"k":["requests",0,"elapsedMs"],"v":640}
+{"kind":1,"k":["requests",0,"promptTokenDetails"],"v":{"cached_tokens":25}}
+{"kind":1,"v":[{"k":["requests",1,"requestId"],"v":"req-kind1-2"},{"k":["requests",1,"timestamp"],"v":1730004001000},{"k":["requests",1,"modelId"],"v":"synthetic-model-kind1"},{"k":["requests",1,"timeSpentWaiting"],"v":12},{"k":["requests",1,"result"],"v":{"timings":{"firstProgress":80,"totalElapsed":1500},"metadata":{"agentId":"synthetic-agent-kind1","promptTokens":300,"outputTokens":70}}}]}
+{"kind":1,"v":[{"k":["requests",1,"result","metadata","summaries"],"v":[{"usage":{"total_tokens":370,"prompt_tokens":300,"completion_tokens":70}}]}]}
+{"kind":1,"v":[{"k":["requests",-1,"requestId"],"v":"req-out-of-range"},{"k":"not-an-array","v":1}]}

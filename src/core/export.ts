@@ -18,6 +18,7 @@ export function exportJson(payload: ExportPayload): string {
     sessions: safe.sessions,
     requests: safe.requests,
     metrics: safe.metrics,
+    scanDiagnostics: safe.scanDiagnostics,
   };
   return `${JSON.stringify(ordered, null, 2)}\n`;
 }
@@ -107,13 +108,28 @@ export function exportMarkdown(payload: ExportPayload): string {
     "## Sessions",
     "",
     table(
-      ["Session", "Title", "Workspace", "Requests", "Models", "Last activity"],
+      [
+        "Session",
+        "Title",
+        "Project",
+        "Workspace",
+        "Requests",
+        "Models",
+        "Tokens",
+        "Parent",
+        "Children",
+        "Last activity",
+      ],
       safe.sessions.map((session) => [
         session.id,
         session.title,
+        formatOptional(session.projectPath),
         session.workspaceHash,
         String(session.requestCount),
-        session.modelIds.join(", "),
+        formatList(session.modelIds),
+        formatNumberValue(session.tokenTotal),
+        formatOptional(session.parentId),
+        formatList(session.childIds),
         formatTimestamp(session.lastActivityAt),
       ]),
       false,
@@ -127,6 +143,18 @@ export function exportMarkdown(payload: ExportPayload): string {
         top.sessionId,
         sessionLabels.get(top.sessionId) ?? "untitled",
         String(top.requestCount),
+      ]),
+      true,
+    ),
+    "",
+    "## Scan diagnostics",
+    "",
+    table(
+      ["Code", "Count", "File (masked)"],
+      safe.scanDiagnostics.map((summary) => [
+        summary.code,
+        String(summary.count),
+        summary.file,
       ]),
       true,
     ),
@@ -189,13 +217,28 @@ export function exportHtml(payload: ExportPayload): string {
   );
 
   const sessions = htmlTable(
-    ["Session", "Title", "Workspace", "Requests", "Models", "Last activity"],
+    [
+      "Session",
+      "Title",
+      "Project",
+      "Workspace",
+      "Requests",
+      "Models",
+      "Tokens",
+      "Parent",
+      "Children",
+      "Last activity",
+    ],
     safe.sessions.map((session) => [
       session.id,
       session.title,
+      formatOptional(session.projectPath),
       session.workspaceHash,
       String(session.requestCount),
-      session.modelIds.join(", "),
+      formatList(session.modelIds),
+      formatNumberValue(session.tokenTotal),
+      formatOptional(session.parentId),
+      formatList(session.childIds),
       formatTimestamp(session.lastActivityAt),
     ]),
   );
@@ -206,6 +249,15 @@ export function exportHtml(payload: ExportPayload): string {
       top.sessionId,
       sessionLabels.get(top.sessionId) ?? "untitled",
       String(top.requestCount),
+    ]),
+  );
+
+  const scanDiagnostics = htmlTable(
+    ["Code", "Count", "File (masked)"],
+    safe.scanDiagnostics.map((summary) => [
+      summary.code,
+      String(summary.count),
+      summary.file,
     ]),
   );
 
@@ -231,6 +283,7 @@ export function exportHtml(payload: ExportPayload): string {
     section("Timing", timing),
     section("Sessions", sessions),
     section("Top sessions", topSessions),
+    section("Scan diagnostics", scanDiagnostics),
     '<p class="meta">Generated locally; no network access was used.</p>',
     "</main>",
     "</body>",
@@ -294,11 +347,26 @@ function table(
 }
 
 function markdownCell(value: string): string {
-  return value.replace(/\\/g, "\\\\").replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
+  // Only table delimiters and line breaks are unsafe; backslashes are kept so a
+  // Windows project path renders exactly as resolved (card 002 Phase 3).
+  return value.replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
 }
 
 function formatToken(totals: TokenTotals | null, key: keyof TokenTotals): string {
   return totals === null ? "n/a" : String(totals[key]);
+}
+
+/** `null` means the counter was not recorded: render an em dash, not `0`. */
+function formatNumberValue(value: number | null): string {
+  return value === null ? "—" : String(value);
+}
+
+function formatOptional(value: string | null): string {
+  return value === null || value.length === 0 ? "—" : value;
+}
+
+function formatList(values: readonly string[]): string {
+  return values.length === 0 ? "—" : values.join(", ");
 }
 
 function formatMs(value: number | null): string {

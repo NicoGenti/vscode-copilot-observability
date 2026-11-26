@@ -10,7 +10,32 @@ export * from "./types.ts";
 export { normalizeScan } from "./normalize.ts";
 export { runScan } from "./scan.ts";
 export type { RunScanOptions } from "./scan.ts";
-export { computeMetrics, computeSessionMetrics } from "./metrics.ts";
+export { computeMetrics, computeSessionMetrics, computeSessionTokenTotals } from "./metrics.ts";
+export {
+  buildContextGrowthSeries,
+  buildTokenDistributionSeries,
+  orderRequestsForTrajectory,
+} from "./charts.ts";
+export type { ChartPoint } from "./charts.ts";
+export {
+  DIGEST_MAX_CHARS,
+  REVIEW_PROMPT_INSTRUCTIONS,
+  buildReviewPrompt,
+  buildSessionDigest,
+} from "./digest.ts";
+export { evaluateRecommendations } from "./recommendations.ts";
+export type { RecommendationKind, RecommendationRow } from "./recommendations.ts";
+export {
+  DEFAULT_GUARDRAILS,
+  GUARDRAIL_WARN_RATIO,
+  evaluateGuardrails,
+} from "./guardrails.ts";
+export type {
+  GuardrailBudget,
+  GuardrailRow,
+  GuardrailState,
+  GuardrailThresholds,
+} from "./guardrails.ts";
 export {
   buildViewData,
   configureRedaction,
@@ -20,5 +45,5 @@ export {
   redactText,
   sanitizeExportPayload,
 } from "./redact.ts";
-export type { RedactKind } from "./redact.ts";
+export type { RedactKind, RedactionConfig } from "./redact.ts";
 export { exportHtml, exportJson, exportMarkdown } from "./export.ts";

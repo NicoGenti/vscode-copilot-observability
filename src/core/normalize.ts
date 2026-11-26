@@ -19,8 +19,12 @@ import { createHash } from "node:crypto";
 import type {
   AdapterDiagnostic,
   AdapterScanResult,
+  ProjectPathMapping,
   RawRequestRow,
   RawSession,
+  RawSessionStateSession,
+  RawStoreSession,
+  RawStoreUsageEvent,
   RawSummaryUsage,
   StorageClass,
 } from "../adapter/types.ts";
@@ -38,10 +42,26 @@ import type {
 
 const UNKNOWN_MODEL = "unknown-model";
 
+/**
+ * DR-3 amended: structural ids are emitted verbatim only while id-shaped. A
+ * non-conforming storage id is replaced by a deterministic id-hash inside
+ * normalization, so it can never reach `redactSession`, an export or the API.
+ */
+const STRUCTURAL_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
+
+/** Store-qualified prefix for a session row read from a SQLite store. */
+const STORE_SESSION_PREFIX = "cli-";
+
 interface SessionAccumulator {
   key: string;
   workspaceHash: string;
   sessionId: string | null;
+  /**
+   * Store-qualified emitted id (`cli-<uuid>`). Store rows keep the bare uuid in
+   * `sessionId` for alias/project resolution and surface under this id so a
+   * store session is disjoint from an editor chat session of the same uuid.
+   */
+  qualifiedId: string | null;
   title: Redactable | null;
   titleSource: StorageClass | null;
   creationDate: number | null;
@@ -74,7 +94,6 @@ export function normalizeScan(
   result: AdapterScanResult,
   diagsFromAdapter: readonly AdapterDiagnostic[] = [],
 ): NormalizedScan {
-  const diagnostics = dedupeDiagnostics([...result.diagnostics, ...diagsFromAdapter]);
   const sessions = new Map<string, SessionAccumulator>();
   const fileToSessionKey = new Map<string, string>();
 
@@ -87,10 +106,57 @@ export function normalizeScan(
     fileToSessionKey.set(raw.relativePath, key);
   }
 
+  // M4: rows from the three read-only SQLite stores are real sessions, not just
+  // project mappings. Dedupe rule: the raw CLI uuid is the identity
+  // (agent-host writes `agent://copilot/<uuid>`, the session stores the bare
+  // uuid), so overlapping rows collapse into ONE `cli-<uuid>` session. The
+  // agent-host `chats_v2` parent/child structure stays a link surface. Store
+  // sessions are intentionally disjoint from editor chat sessions (qualified
+  // ids), so a chat request and a store usage event can never double-count.
+  const storeRows = result.stores?.sessions ?? [];
+  const mergedStoreSessions = mergeStoreSessions(storeRows);
+  for (const { rawId, record } of mergedStoreSessions) {
+    const raw = storeSessionAsRawSession(record, rawId);
+    const qualifiedId = `${STORE_SESSION_PREFIX}${rawId}`;
+    // Keyed by the qualified id so store usage rows (which carry it) resolve
+    // here, while `sessionId` stays the bare uuid for alias/project resolution.
+    const key = `id:${qualifiedId}`;
+    const accumulator = sessions.get(key) ?? createSessionAccumulator(key, raw);
+    mergeSessionAccumulator(accumulator, raw);
+    accumulator.qualifiedId = qualifiedId;
+    sessions.set(key, accumulator);
+  }
+
+  const extraDiagnostics: CoreDiagnostic[] = [];
+  if (storeRows.length > mergedStoreSessions.length) {
+    // Non-trivial collapse is surfaced as a count-only structural notice; the
+    // rule itself is by design, so it never becomes an error and carries no
+    // storage string (DR-2).
+    extraDiagnostics.push({
+      code: "store-session-deduped",
+      file: ".copilot/session-store.db",
+      message: `${storeRows.length - mergedStoreSessions.length} store session row(s) collapsed into ${mergedStoreSessions.length} session(s) by raw session id`,
+    });
+  }
+
+  const orphanUsageFiles = new Set<string>();
   const requests = new Map<string, RequestAccumulator>();
   let anonymousIndex = 0;
   for (const row of result.requests) {
     const sessionKey = resolveSessionKey(row, sessions, fileToSessionKey);
+    const rowUsage = extractUsage(row);
+
+    // Robustness from the other side (census 2026-11-26): a usage-bearing row
+    // that resolves to no scanned session is never silently swallowed.
+    if (rowUsage !== null && !sessions.has(sessionKey) && !orphanUsageFiles.has(row.relativePath)) {
+      orphanUsageFiles.add(row.relativePath);
+      extraDiagnostics.push({
+        code: "orphan-usage",
+        file: row.relativePath,
+        message: "request token usage could not be attached to a scanned session",
+      });
+    }
+
     const hasRequestId = typeof row.requestId === "string" && row.requestId.length > 0;
     const groupKey = hasRequestId
       ? `${sessionKey}|request:${row.requestId}`
@@ -98,16 +164,26 @@ export function normalizeScan(
 
     const existing = requests.get(groupKey);
     if (existing === undefined) {
-      requests.set(groupKey, createRequestAccumulator(groupKey, sessionKey, row));
+      requests.set(groupKey, createRequestAccumulator(groupKey, sessionKey, row, rowUsage));
     } else {
-      mergeRequestAccumulator(existing, row);
+      mergeRequestAccumulator(existing, row, rowUsage);
     }
   }
 
   const sessionIds = new Map<string, string>();
   for (const [key, accumulator] of sessions) {
-    sessionIds.set(key, accumulator.sessionId ?? `session-${hash8(key)}`);
+    sessionIds.set(key, sessionIdFor(accumulator, key));
   }
+
+  const projectPaths = resolveProjectPaths(sessions, result.projectMappings ?? []);
+  const links = computeSessionLinks(result, sessions, sessionIds);
+  extraDiagnostics.push(...links.diagnostics);
+
+  const diagnostics = dedupeDiagnostics([
+    ...result.diagnostics,
+    ...diagsFromAdapter,
+    ...extraDiagnostics,
+  ]);
 
   const materializedRequests: Request[] = [];
   const requestsBySessionKey = new Map<string, Request[]>();
@@ -126,7 +202,16 @@ export function normalizeScan(
   for (const [key, accumulator] of sessions) {
     const sessionRequests = requestsBySessionKey.get(key) ?? [];
     const sessionId = sessionIds.get(key) ?? `session-${hash8(key)}`;
-    normalizedSessions.push(materializeSession(accumulator, sessionId, sessionRequests, diagnostics));
+    normalizedSessions.push(
+      materializeSession(
+        accumulator,
+        sessionId,
+        sessionRequests,
+        diagnostics,
+        projectPaths.get(key) ?? null,
+        links,
+      ),
+    );
   }
   normalizedSessions.sort((left, right) => left.id.localeCompare(right.id));
 
@@ -144,6 +229,102 @@ function sessionKeyFor(raw: RawSession): string {
     : `file:${raw.relativePath}`;
 }
 
+/**
+ * Final session id. A storage id that is not id-shaped is replaced by the same
+ * deterministic `session-<hash>` fallback used for unidentified sessions, so
+ * `parentId`/`childIds` and the HTTP detail route only ever see valid ids.
+ */
+function sessionIdFor(accumulator: SessionAccumulator, key: string): string {
+  const candidate =
+    accumulator.qualifiedId ?? accumulator.sessionId ?? `session-${hash8(key)}`;
+  return STRUCTURAL_ID_PATTERN.test(candidate) ? candidate : `session-${hash8(key)}`;
+}
+
+/** Final request id, gated to the structural-id shape. */
+function requestIdFor(accumulator: RequestAccumulator): string {
+  if (accumulator.requestId !== null && STRUCTURAL_ID_PATTERN.test(accumulator.requestId)) {
+    return accumulator.requestId;
+  }
+  return `request-${hash8(accumulator.groupKey)}`;
+}
+
+/** One store session after cross-store dedupe, keyed by raw CLI uuid. */
+interface MergedStoreSession {
+  rawId: string;
+  record: RawStoreSession;
+}
+
+/**
+ * Merge store rows by raw CLI uuid (see the M4 rule in `normalizeScan`).
+ * The first store to contribute a field wins; timestamps widen to the earliest
+ * creation and the latest activity so the result is scan-order independent.
+ */
+function mergeStoreSessions(sessions: readonly RawStoreSession[]): MergedStoreSession[] {
+  const byRawId = new Map<string, RawStoreSession>();
+  for (const session of sessions) {
+    const rawId = storeRawSessionId(session.sessionId);
+    if (rawId === undefined) continue;
+    const existing = byRawId.get(rawId);
+    byRawId.set(
+      rawId,
+      existing === undefined ? { ...session } : mergeStoreSessionRecords(existing, session),
+    );
+  }
+  return [...byRawId.entries()]
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([rawId, record]) => ({ rawId, record }));
+}
+
+function mergeStoreSessionRecords(base: RawStoreSession, incoming: RawStoreSession): RawStoreSession {
+  return {
+    ...incoming,
+    ...base,
+    cwd: base.cwd ?? incoming.cwd,
+    repository: base.repository ?? incoming.repository,
+    hostType: base.hostType ?? incoming.hostType,
+    branch: base.branch ?? incoming.branch,
+    agentName: base.agentName ?? incoming.agentName,
+    createdAt: minIso(base.createdAt, incoming.createdAt),
+    updatedAt: maxIso(base.updatedAt, incoming.updatedAt),
+    startTime: minNullableNumber(base.startTime, incoming.startTime),
+    modifiedTime: maxNullableNumber(base.modifiedTime, incoming.modifiedTime),
+  };
+}
+
+/** Last URI/path segment of a store session identity (`agent://copilot/<uuid>`). */
+function storeRawSessionId(value: string | undefined): string | undefined {
+  if (value === undefined || value.length === 0) return undefined;
+  const segments = value.trim().split(/[\\/:]/).filter((segment) => segment.length > 0);
+  const tail = segments[segments.length - 1];
+  return tail !== undefined && tail.length > 0 ? tail : undefined;
+}
+
+/** Synthetic raw session so a store row flows through the normal merge path. */
+function storeSessionAsRawSession(record: RawStoreSession, rawId: string): RawSession {
+  return {
+    source: "store",
+    workspaceHash: record.store,
+    relativePath: storeRelativePath(record.store),
+    sizeBytes: 0,
+    // Bare uuid: aliases and project mappings resolve on it; the emitted id is
+    // the store-qualified `cli-<uuid>` assigned by the caller.
+    sessionId: rawId,
+    creationDate: minNullableNumber(record.startTime, parseIsoTimestamp(record.createdAt)),
+    lastMessageDate: maxNullableNumber(record.modifiedTime, parseIsoTimestamp(record.updatedAt)),
+  };
+}
+
+function storeRelativePath(store: RawStoreSession["store"]): string {
+  switch (store) {
+    case "agent-host":
+      return "globalStorage/agent-host.db";
+    case "copilot-chat":
+      return "globalStorage/github.copilot-chat/session-store.db";
+    case "copilot-cli":
+      return ".copilot/session-store.db";
+  }
+}
+
 function resolveSessionKey(
   row: RawRequestRow,
   sessions: ReadonlyMap<string, SessionAccumulator>,
@@ -153,9 +334,20 @@ function resolveSessionKey(
     const byId = `id:${row.sessionId}`;
     if (sessions.has(byId)) return byId;
   }
+  // In-request metadata can name the owning session when the op-log root is
+  // partial (census 2026-11-26: 3 real usage rows carry `metadata.sessionId`;
+  // all match their file root, so this only rescues a missing root).
+  const metadataSessionId = row.result?.metadata?.sessionId;
+  if (typeof metadataSessionId === "string" && metadataSessionId.length > 0) {
+    const byMetadata = `id:${metadataSessionId}`;
+    if (sessions.has(byMetadata)) return byMetadata;
+  }
   const byFile = fileToSessionKey.get(row.relativePath);
   if (byFile !== undefined) return byFile;
   if (typeof row.sessionId === "string" && row.sessionId.length > 0) return `id:${row.sessionId}`;
+  if (typeof metadataSessionId === "string" && metadataSessionId.length > 0) {
+    return `id:${metadataSessionId}`;
+  }
   return `file:${row.relativePath}`;
 }
 
@@ -164,6 +356,7 @@ function createSessionAccumulator(key: string, raw: RawSession): SessionAccumula
     key,
     workspaceHash: raw.workspaceHash,
     sessionId: nonEmpty(raw.sessionId),
+    qualifiedId: null,
     title: null,
     titleSource: null,
     creationDate: finiteOrNull(raw.creationDate),
@@ -213,6 +406,7 @@ function createRequestAccumulator(
   groupKey: string,
   sessionKey: string,
   row: RawRequestRow,
+  usage: TokenUsage | null,
 ): RequestAccumulator {
   return {
     sessionKey,
@@ -222,15 +416,19 @@ function createRequestAccumulator(
     modelId: nonEmpty(row.modelId),
     timing: {
       firstProgressMs: finiteOrNull(row.result?.timings?.firstProgress),
-      totalElapsedMs: finiteOrNull(row.result?.timings?.totalElapsed),
+      totalElapsedMs: totalElapsed(row),
     },
     waitMs: finiteOrNull(row.timeSpentWaiting),
-    usage: extractUsage(row),
+    usage,
     vote: finiteOrNull(row.vote),
   };
 }
 
-function mergeRequestAccumulator(accumulator: RequestAccumulator, row: RawRequestRow): void {
+function mergeRequestAccumulator(
+  accumulator: RequestAccumulator,
+  row: RawRequestRow,
+  usage: TokenUsage | null,
+): void {
   if (accumulator.timestamp === null) accumulator.timestamp = finiteOrNull(row.timestamp);
   if (accumulator.modelId === null) accumulator.modelId = nonEmpty(row.modelId);
 
@@ -238,17 +436,22 @@ function mergeRequestAccumulator(accumulator: RequestAccumulator, row: RawReques
     accumulator.timing.firstProgressMs = finiteOrNull(row.result?.timings?.firstProgress);
   }
   if (accumulator.timing.totalElapsedMs === null) {
-    accumulator.timing.totalElapsedMs = finiteOrNull(row.result?.timings?.totalElapsed);
+    accumulator.timing.totalElapsedMs = totalElapsed(row);
   }
   if (accumulator.waitMs === null) accumulator.waitMs = finiteOrNull(row.timeSpentWaiting);
   if (accumulator.vote === null) accumulator.vote = finiteOrNull(row.vote);
 
-  accumulator.usage = mergeUsage(accumulator.usage, extractUsage(row));
+  accumulator.usage = mergeUsage(accumulator.usage, usage);
+}
+
+/** `result.timings.totalElapsed` wins; the top-level `elapsedMs` is the fallback. */
+function totalElapsed(row: RawRequestRow): number | null {
+  return finiteOrNull(row.result?.timings?.totalElapsed) ?? finiteOrNull(row.elapsedMs);
 }
 
 function materializeRequest(accumulator: RequestAccumulator, sessionId: string): Request {
   return {
-    id: accumulator.requestId ?? `request-${hash8(accumulator.groupKey)}`,
+    id: requestIdFor(accumulator),
     sessionId,
     timestamp: accumulator.timestamp,
     modelId: accumulator.modelId ?? UNKNOWN_MODEL,
@@ -267,14 +470,22 @@ function materializeSession(
   id: string,
   sessionRequests: readonly Request[],
   diagnostics: readonly CoreDiagnostic[],
+  projectPath: string | null,
+  links: SessionLinks,
 ): Session {
   const requestTimestamps = sessionRequests
     .map((request) => request.timestamp)
     .filter(isFiniteNumber);
+  const resolvedChildren = links.childrenOf.get(id);
+  const unresolvedChildren = links.unresolvedOf.get(id);
+  const childIds = [
+    ...new Set([...(resolvedChildren ?? []), ...(unresolvedChildren ?? [])]),
+  ].sort();
 
   return {
     id,
     workspaceHash: accumulator.workspaceHash,
+    projectPath,
     title: accumulator.title,
     createdAt:
       accumulator.creationDate === null
@@ -293,6 +504,9 @@ function materializeSession(
       .filter((modelId) => modelId !== UNKNOWN_MODEL)
       .sort(),
     hasTokenUsage: sessionRequests.some((request) => request.usage !== null),
+    tokenTotal: computeTokenTotal(sessionRequests),
+    parentId: links.parentOf.get(id) ?? null,
+    childIds,
     diagnostics: diagnostics.filter((diagnostic) => accumulator.files.has(diagnostic.file)),
   };
 }
@@ -306,9 +520,10 @@ function compareRequests(left: Request, right: Request): number {
 }
 
 /**
- * Token usage exists only in Class B request metadata. The direct
- * `promptTokens`/`outputTokens` fields win over `summaries[]`, which are summed
- * only for the counters they carry.
+ * Token usage exists only in Class B request metadata and, per the 2026-11-26
+ * census, also directly on the request row (`promptTokens`/`completionTokens`).
+ * The direct fields win over `summaries[]`, which are summed only for the
+ * counters they carry.
  */
 function extractUsage(row: RawRequestRow): TokenUsage | null {
   const metadata = row.result?.metadata;
@@ -319,9 +534,15 @@ function extractUsage(row: RawRequestRow): TokenUsage | null {
 
   const promptFromMetadata = finiteOrNull(metadata?.promptTokens);
   const outputFromMetadata = finiteOrNull(metadata?.outputTokens);
+  const promptFromRow = finiteOrNull(row.promptTokens);
+  const outputFromRow = finiteOrNull(row.outputTokens) ?? finiteOrNull(row.completionTokens);
 
-  const prompt = promptFromMetadata ?? sumPresent(usageBlocks.map((u) => finiteOrNull(u.prompt_tokens)));
-  const output = outputFromMetadata ?? sumPresent(usageBlocks.map((u) => finiteOrNull(u.completion_tokens)));
+  const prompt =
+    promptFromMetadata ?? promptFromRow ?? sumPresent(usageBlocks.map((u) => finiteOrNull(u.prompt_tokens)));
+  const output =
+    outputFromMetadata ??
+    outputFromRow ??
+    sumPresent(usageBlocks.map((u) => finiteOrNull(u.completion_tokens)));
   const cached = sumPresent(
     usageBlocks.map((u) => finiteOrNull(u.prompt_tokens_details?.cached_tokens)),
   );
@@ -356,6 +577,360 @@ function mergeUsage(existing: TokenUsage | null, incoming: TokenUsage | null): T
     reasoningTokens: existing.reasoningTokens ?? incoming.reasoningTokens,
   };
   return merged;
+}
+
+/** Resolved parent/child graph over final normalized session ids. */
+interface SessionLinks {
+  parentOf: Map<string, string>;
+  childrenOf: Map<string, Set<string>>;
+  /** Child ids kept verbatim because they resolve to no scanned session. */
+  unresolvedOf: Map<string, Set<string>>;
+  diagnostics: CoreDiagnostic[];
+}
+
+const AGENT_HOST_LINK_FILE = "globalStorage/agent-host.db";
+const CLI_STORE_LINK_FILE = ".copilot/session-store.db";
+
+/**
+ * Resolve one project folder path per session from the adapter mappings.
+ *
+ * A `sessionId` mapping (agent-host project state, store `cwd`, CLI
+ * `workspace.yaml`, sidebar state) is more specific than a `workspaceHash`
+ * mapping (`workspace.json`), so it wins; the adapter already orders mappings
+ * deterministically so the first match is stable. Sessions with no mapping keep
+ * `null` (rendered as the synthetic "(no project)" group in later phases).
+ */
+function resolveProjectPaths(
+  sessions: ReadonlyMap<string, SessionAccumulator>,
+  mappings: readonly ProjectPathMapping[],
+): Map<string, string> {
+  const bySessionId = new Map<string, string>();
+  const byWorkspaceHash = new Map<string, string>();
+
+  for (const mapping of mappings) {
+    const projectPath = nonEmpty(mapping.projectPath);
+    if (projectPath === null) continue;
+    if (mapping.sessionId !== undefined && mapping.sessionId.length > 0) {
+      for (const alias of idAliases(mapping.sessionId)) {
+        if (!bySessionId.has(alias)) bySessionId.set(alias, projectPath);
+      }
+    }
+    if (mapping.workspaceHash !== undefined && mapping.workspaceHash.length > 0) {
+      if (!byWorkspaceHash.has(mapping.workspaceHash)) {
+        byWorkspaceHash.set(mapping.workspaceHash, projectPath);
+      }
+    }
+  }
+
+  const resolved = new Map<string, string>();
+  for (const [key, accumulator] of sessions) {
+    let projectPath: string | undefined;
+    if (accumulator.sessionId !== null) {
+      for (const alias of idAliases(accumulator.sessionId)) {
+        projectPath = bySessionId.get(alias);
+        if (projectPath !== undefined) break;
+      }
+    }
+    projectPath ??= byWorkspaceHash.get(accumulator.workspaceHash);
+    if (projectPath !== undefined) resolved.set(key, projectPath);
+  }
+  return resolved;
+}
+
+/**
+ * Build the parent/child graph from every linkage surface the adapter exposes.
+ *
+ * Sources (card 002 Phase 2):
+ * - editor-chat in-request metadata (`result.metadata.sessionId`,
+ *   `toolSpecificData.sessionId`, `toolSpecificData.terminalToolSessionId`;
+ *   `subAgentInvocationId`/`agentId` only when they resolve to a session),
+ * - agent-host `chats_v2.parent_chat`,
+ * - CLI `assistant_usage_events.parent_tool_call_id` resolved through
+ *   `session-state` event/tool-call aliases,
+ * - CLI `events.jsonl.parentId`.
+ *
+ * The 2026-11-26 census narrowed the editor hints: `metadata.sessionId` is a
+ * service-side id (142/145 real values match no scanned root) and
+ * `terminalToolSessionId` a terminal id space (90/90 unknown), so they only
+ * create an edge when they resolve. `toolSpecificData.sessionId` is a real
+ * spawned-session hint (74/74 real values equal their file root).
+ *
+ * Only ids that resolve to a scanned session become graph edges; a session-id
+ * hint that does not resolve stays in `childIds` with a diagnostic, and an edge
+ * that would close a cycle is dropped with a diagnostic. Nothing is invented.
+ */
+function computeSessionLinks(
+  result: AdapterScanResult,
+  sessions: ReadonlyMap<string, SessionAccumulator>,
+  sessionIds: ReadonlyMap<string, string>,
+): SessionLinks {
+  const links: SessionLinks = {
+    parentOf: new Map(),
+    childrenOf: new Map(),
+    unresolvedOf: new Map(),
+    diagnostics: [],
+  };
+
+  const alias = buildSessionAliasMap(sessions, sessionIds);
+  const resolve = (value: string | undefined): string | undefined => {
+    if (value === undefined || value.length === 0) return undefined;
+    for (const candidate of idAliases(value)) {
+      const id = alias.get(candidate);
+      if (id !== undefined) return id;
+    }
+    return undefined;
+  };
+
+  const addEdge = (parentId: string, childId: string, file: string): void => {
+    if (parentId === childId) return;
+    if (links.parentOf.has(childId)) return;
+    if (wouldCreateCycle(parentId, childId, links.parentOf)) {
+      links.diagnostics.push({
+        code: "parent-cycle",
+        file,
+        message: "child link would create a cycle; edge ignored",
+      });
+      return;
+    }
+    links.parentOf.set(childId, parentId);
+    const children = links.childrenOf.get(parentId) ?? new Set<string>();
+    children.add(childId);
+    links.childrenOf.set(parentId, children);
+  };
+
+  const addUnresolved = (parentId: string, childId: string, file: string): void => {
+    if (parentId === childId) return;
+    // DR-3 amended: an unresolved reference is kept only when id-shaped; a
+    // non-conforming storage string becomes a deterministic id-hash, so no
+    // arbitrary string can pass the redaction gate verbatim.
+    const safeChildId = STRUCTURAL_ID_PATTERN.test(childId) ? childId : `child-${hash8(childId)}`;
+    const children = links.unresolvedOf.get(parentId) ?? new Set<string>();
+    if (children.has(safeChildId)) return;
+    children.add(safeChildId);
+    links.unresolvedOf.set(parentId, children);
+    links.diagnostics.push({
+      code: "unresolved-child-session",
+      file,
+      message: "child session reference does not resolve to a scanned session",
+    });
+  };
+
+  addEditorChatLinks(result, resolve, addEdge, addUnresolved);
+  addAgentHostChatLinks(result, resolve, addEdge, addUnresolved);
+
+  const toolAlias = collectToolCallAliases(result.sessionState ?? [], resolve);
+  addCliUsageLinks(result.stores?.usageEvents ?? [], resolve, toolAlias, addEdge);
+  addSessionStateParentLinks(result.sessionState ?? [], resolve, toolAlias, addEdge);
+
+  return links;
+}
+
+function addEditorChatLinks(
+  result: AdapterScanResult,
+  resolve: (value: string | undefined) => string | undefined,
+  addEdge: (parentId: string, childId: string, file: string) => void,
+  addUnresolved: (parentId: string, childId: string, file: string) => void,
+): void {
+  for (const row of result.requests) {
+    const metadata = row.result?.metadata;
+    if (metadata === undefined) continue;
+    const ownerRaw = row.sessionId ?? metadata.sessionId;
+    const owner = resolve(ownerRaw);
+    if (owner === undefined) continue;
+
+    // Census 2026-11-26: `result.metadata.sessionId` is the chat service's
+    // per-request id, not the owning session (142/145 real values match no
+    // scanned root), and `terminalToolSessionId` is a terminal id space
+    // (90/90 unknown). Both are only used when they resolve to a scanned
+    // session; keeping their unknown values as child ids would invent links.
+    for (const hint of [metadata.sessionId, metadata.toolSpecificData?.terminalToolSessionId]) {
+      if (hint === undefined || hint.length === 0 || hint === ownerRaw) continue;
+      const child = resolve(hint);
+      if (child !== undefined && child !== owner) addEdge(owner, child, row.relativePath);
+    }
+
+    // A spawned-session hint is a session id: if it differs and does not
+    // resolve, keep it verbatim with a diagnostic (census: 74/74 real values
+    // equal their file root, so this is a future/other-workspace shape).
+    const spawned = metadata.toolSpecificData?.sessionId;
+    if (spawned !== undefined && spawned.length > 0 && spawned !== ownerRaw) {
+      const child = resolve(spawned);
+      if (child !== undefined) {
+        if (child !== owner) addEdge(owner, child, row.relativePath);
+      } else {
+        addUnresolved(owner, normaliseChildId(spawned), row.relativePath);
+      }
+    }
+
+    // Not session ids: only an existing session makes them a link.
+    for (const hint of [metadata.subAgentInvocationId, metadata.agentId]) {
+      if (hint === undefined || hint.length === 0) continue;
+      const child = resolve(hint);
+      if (child !== undefined && child !== owner) addEdge(owner, child, row.relativePath);
+    }
+  }
+}
+
+function addAgentHostChatLinks(
+  result: AdapterScanResult,
+  resolve: (value: string | undefined) => string | undefined,
+  addEdge: (parentId: string, childId: string, file: string) => void,
+  addUnresolved: (parentId: string, childId: string, file: string) => void,
+): void {
+  const chatLinks = result.stores?.chatLinks ?? [];
+  const ownerByChat = new Map<string, string>();
+  for (const link of chatLinks) {
+    if (link.chatUri === undefined) continue;
+    const owner = resolve(link.ownerSessionUri);
+    if (owner !== undefined) ownerByChat.set(link.chatUri, owner);
+  }
+
+  for (const link of chatLinks) {
+    const parentChat = link.parentChat;
+    if (parentChat === undefined || parentChat.length === 0) continue;
+    const parentOwner = ownerByChat.get(parentChat) ?? resolve(parentChat);
+    if (parentOwner === undefined) continue;
+    const childOwner = resolve(link.ownerSessionUri);
+    if (childOwner !== undefined) {
+      addEdge(parentOwner, childOwner, AGENT_HOST_LINK_FILE);
+    } else if (link.ownerSessionUri !== undefined) {
+      addUnresolved(parentOwner, normaliseChildId(link.ownerSessionUri), AGENT_HOST_LINK_FILE);
+    }
+  }
+}
+
+/**
+ * Map event ids and tool-call ids from `session-state` to their session id so a
+ * CLI `parent_tool_call_id`/`events.jsonl.parentId` can be resolved.
+ */
+function collectToolCallAliases(
+  sessionState: readonly RawSessionStateSession[],
+  resolve: (value: string | undefined) => string | undefined,
+): Map<string, string> {
+  const alias = new Map<string, string>();
+  const add = (value: unknown, sessionId: string): void => {
+    if (typeof value !== "string" || value.length === 0) return;
+    for (const candidate of idAliases(value)) {
+      if (!alias.has(candidate)) alias.set(candidate, sessionId);
+    }
+  };
+
+  for (const session of sessionState) {
+    const sessionId = resolve(session.sessionId);
+    if (sessionId === undefined) continue;
+    for (const event of session.events) {
+      add(event.id, sessionId);
+      const data = event.data;
+      if (data === undefined) continue;
+      for (const key of ["toolCallId", "tool_call_id", "callId", "parentToolCallId"]) {
+        add(data[key], sessionId);
+      }
+    }
+  }
+  return alias;
+}
+
+function addCliUsageLinks(
+  usageEvents: readonly RawStoreUsageEvent[],
+  resolve: (value: string | undefined) => string | undefined,
+  toolAlias: ReadonlyMap<string, string>,
+  addEdge: (parentId: string, childId: string, file: string) => void,
+): void {
+  for (const usage of usageEvents) {
+    const child = resolve(usage.sessionId);
+    const parentRef = usage.parentToolCallId;
+    if (child === undefined || parentRef === undefined) continue;
+    const parent = toolAlias.get(parentRef) ?? resolve(parentRef);
+    if (parent !== undefined) addEdge(parent, child, CLI_STORE_LINK_FILE);
+  }
+}
+
+function addSessionStateParentLinks(
+  sessionState: readonly RawSessionStateSession[],
+  resolve: (value: string | undefined) => string | undefined,
+  toolAlias: ReadonlyMap<string, string>,
+  addEdge: (parentId: string, childId: string, file: string) => void,
+): void {
+  for (const session of sessionState) {
+    const child = resolve(session.sessionId);
+    if (child === undefined) continue;
+    for (const event of session.events) {
+      const parentRef = event.parentId;
+      if (parentRef === undefined || parentRef.length === 0) continue;
+      const parent = toolAlias.get(parentRef) ?? resolve(parentRef);
+      if (parent !== undefined) {
+        addEdge(parent, child, `${session.relativePath}/events.jsonl`);
+      }
+    }
+  }
+}
+
+function buildSessionAliasMap(
+  sessions: ReadonlyMap<string, SessionAccumulator>,
+  sessionIds: ReadonlyMap<string, string>,
+): Map<string, string> {
+  const alias = new Map<string, string>();
+  for (const [key, accumulator] of sessions) {
+    const id = sessionIds.get(key) ?? `session-${hash8(key)}`;
+    for (const value of [id, accumulator.qualifiedId ?? "", accumulator.sessionId ?? ""]) {
+      for (const candidate of idAliases(value)) {
+        if (!alias.has(candidate)) alias.set(candidate, id);
+      }
+    }
+  }
+  return alias;
+}
+
+function wouldCreateCycle(
+  parentId: string,
+  childId: string,
+  parentOf: ReadonlyMap<string, string>,
+): boolean {
+  let cursor: string | undefined = parentId;
+  const seen = new Set<string>();
+  while (cursor !== undefined && !seen.has(cursor)) {
+    if (cursor === childId) return true;
+    seen.add(cursor);
+    cursor = parentOf.get(cursor);
+  }
+  return false;
+}
+
+/** Exact id, lowercase id and the last URI segment (`agent://copilot/<id>`). */
+function idAliases(value: string): string[] {
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return [];
+  const aliases = new Set<string>([trimmed, trimmed.toLowerCase()]);
+  const segments = trimmed.split(/[\\/:]/).filter((segment) => segment.length > 0);
+  const tail = segments[segments.length - 1];
+  if (tail !== undefined && tail.length > 0) {
+    aliases.add(tail);
+    aliases.add(tail.toLowerCase());
+  }
+  return [...aliases];
+}
+
+function normaliseChildId(value: string): string {
+  const trimmed = value.trim();
+  const segments = trimmed.split(/[\\/:]/).filter((segment) => segment.length > 0);
+  return segments[segments.length - 1] ?? trimmed;
+}
+
+/**
+ * Sum of per-request token totals; `null` only when no request has usage.
+ * A usage block without `totalTokens` falls back to `promptTokens + outputTokens`
+ * (a missing counter counts as 0), so `0` is a real zero total.
+ */
+function computeTokenTotal(requests: readonly Request[]): number | null {
+  let seen = false;
+  let total = 0;
+  for (const request of requests) {
+    const usage = request.usage;
+    if (usage === null) continue;
+    seen = true;
+    total += usage.totalTokens ?? (usage.promptTokens ?? 0) + (usage.outputTokens ?? 0);
+  }
+  return seen ? total : null;
 }
 
 function dedupeDiagnostics(diagnostics: readonly AdapterDiagnostic[]): CoreDiagnostic[] {
@@ -401,6 +976,36 @@ function minNullable(...values: readonly (number | null)[]): number | null {
 function maxNullable(...values: readonly (number | null)[]): number | null {
   const present = values.filter(isFiniteNumber);
   return present.length > 0 ? Math.max(...present) : null;
+}
+
+function minNullableNumber(left: number | undefined, right: number | undefined): number | undefined {
+  if (left === undefined) return right;
+  if (right === undefined) return left;
+  return Math.min(left, right);
+}
+
+function maxNullableNumber(left: number | undefined, right: number | undefined): number | undefined {
+  if (left === undefined) return right;
+  if (right === undefined) return left;
+  return Math.max(left, right);
+}
+
+function parseIsoTimestamp(value: string | undefined): number | undefined {
+  if (value === undefined || value.length === 0) return undefined;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function minIso(left: string | undefined, right: string | undefined): string | undefined {
+  if (left === undefined) return right;
+  if (right === undefined) return left;
+  return left <= right ? left : right;
+}
+
+function maxIso(left: string | undefined, right: string | undefined): string | undefined {
+  if (left === undefined) return right;
+  if (right === undefined) return left;
+  return left >= right ? left : right;
 }
 
 function hash8(value: string): string {

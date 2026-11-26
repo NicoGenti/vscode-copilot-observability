@@ -1,0 +1,3 @@
+{"__schemaVersion":1,"id":"evt-1","type":"session.start","timestamp":"2026-01-02T03:04:05.000Z","parentId":null,"data":{"sessionId":"9f8e7d6c-5b4a-4392-8170-6f5e4d3c2b1a","version":1,"producer":"synthetic-producer"}}
+{"id":"evt-2","type":"user.message","timestamp":"2026-01-02T03:04:30.000Z","parentId":"evt-1","data":{"messageId":"synthetic-message-1"}}
+{"id":"evt-3","type":"assistant.turn","timestamp":"2026-01-02T03:05:06.000Z","parentId":"evt-2","data":{"turnId":"synthetic-turn-1"}}
