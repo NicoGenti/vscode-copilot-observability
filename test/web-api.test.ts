@@ -4,12 +4,21 @@ import { test } from "node:test";
 import {
   ApiError,
   createApiClient,
+  digestPath,
+  guardrailsPath,
   LOGIN_PATH,
+  recommendationsPath,
   sessionPath,
   sessionsPath,
   type FetchLike,
 } from "../src/web/lib/api.ts";
-import type { AggregateMetrics, SessionsPage } from "../src/web/lib/apiTypes.ts";
+import type {
+  AggregateMetrics,
+  DigestResponse,
+  GuardrailsResponse,
+  RecommendationsResponse,
+  SessionsPage,
+} from "../src/web/lib/apiTypes.ts";
 
 interface RecordedCall {
   input: string;
@@ -52,7 +61,7 @@ test("sessions() requests the paged API with page and pageSize", async () => {
     navigate: (path) => testHarness.navigations.push(path),
   });
 
-  const page = await client.sessions(2, 50);
+  const page = await client.sessions({ page: 2, pageSize: 50 });
 
   assert.equal(testHarness.calls.length, 1);
   assert.equal(testHarness.calls[0]?.input, "/api/sessions?page=2&pageSize=50");
@@ -63,8 +72,11 @@ test("sessions() requests the paged API with page and pageSize", async () => {
 });
 
 test("sessionsPath clamps nonsensical paging values", () => {
-  assert.equal(sessionsPath(0, 0), "/api/sessions?page=1&pageSize=1");
-  assert.equal(sessionsPath(Number.NaN, 50), "/api/sessions?page=1&pageSize=50");
+  assert.equal(sessionsPath({ page: 0, pageSize: 0 }), "/api/sessions?page=1&pageSize=1");
+  assert.equal(
+    sessionsPath({ page: Number.NaN, pageSize: 50 }),
+    "/api/sessions?page=1&pageSize=50",
+  );
 });
 
 test("session() encodes the id and hits the detail route", async () => {
@@ -78,6 +90,77 @@ test("session() encodes the id and hits the detail route", async () => {
   assert.equal(sessionPath("a/b c"), "/api/sessions/a%2Fb%20c");
   assert.equal(testHarness.calls[0]?.input, "/api/sessions/a%2Fb%20c");
   assert.equal(detail.requests.length, 0);
+});
+
+test("recommendations() hits the session recommendations route", async () => {
+  const payload: RecommendationsResponse = {
+    sessionId: "a/b c",
+    recommendations: [
+      { kind: "fact", label: "Fact", detail: "detail", evidence: "evidence" },
+    ],
+  };
+  const testHarness = harness(() => json(payload));
+  const client = createApiClient({ fetch: testHarness.fetch, navigate: () => undefined });
+
+  const result = await client.recommendations("a/b c");
+
+  assert.equal(recommendationsPath("a/b c"), "/api/sessions/a%2Fb%20c/recommendations");
+  assert.equal(testHarness.calls[0]?.input, "/api/sessions/a%2Fb%20c/recommendations");
+  assert.equal(testHarness.calls[0]?.init?.method, "GET");
+  assert.equal(result.recommendations.length, 1);
+});
+
+test("guardrails() encodes every finite non-negative budget and keeps zero", async () => {
+  const payload: GuardrailsResponse = {
+    sessionId: "s1",
+    thresholds: {
+      tokensTotal: 1_000,
+      elapsedMinutes: 12.5,
+      requestCount: 0,
+      waitP90: 30_000,
+    },
+    guardrails: [],
+  };
+  const testHarness = harness(() => json(payload));
+  const client = createApiClient({ fetch: testHarness.fetch, navigate: () => undefined });
+
+  await client.guardrails("s1", {
+    tokensTotal: 1_000,
+    elapsedMinutes: 12.5,
+    requestCount: 0,
+    waitP90: 30_000,
+  });
+
+  assert.equal(
+    testHarness.calls[0]?.input,
+    "/api/sessions/s1/guardrails?gr.tokensTotal=1000&gr.elapsedMinutes=12.5&gr.requestCount=0&gr.waitP90=30000",
+  );
+});
+
+test("guardrails() omits invalid budgets and the bare path has no query", async () => {
+  assert.equal(guardrailsPath("s1"), "/api/sessions/s1/guardrails");
+  assert.equal(
+    guardrailsPath("s1", {
+      tokensTotal: Number.NaN,
+      elapsedMinutes: -1,
+      requestCount: Number.POSITIVE_INFINITY,
+    }),
+    "/api/sessions/s1/guardrails",
+  );
+});
+
+test("digest() asks for the review prompt only when requested", async () => {
+  const payload: DigestResponse = { sessionId: "s1", digest: "# Session digest", prompt: "Review" };
+  const testHarness = harness(() => json(payload));
+  const client = createApiClient({ fetch: testHarness.fetch, navigate: () => undefined });
+
+  await client.digest("s1");
+  assert.equal(digestPath("s1"), "/api/sessions/s1/digest");
+  assert.equal(testHarness.calls[0]?.input, "/api/sessions/s1/digest");
+
+  await client.digest("s1", { prompt: true });
+  assert.equal(digestPath("s1", true), "/api/sessions/s1/digest?prompt=1");
+  assert.equal(testHarness.calls[1]?.input, "/api/sessions/s1/digest?prompt=1");
 });
 
 test("metrics() returns the typed aggregate payload", async () => {

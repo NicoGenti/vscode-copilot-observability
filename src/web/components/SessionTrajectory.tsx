@@ -1,7 +1,15 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useState, type FormEvent } from "react";
 
 import type { ApiClient } from "../lib/api.ts";
-import type { SessionDetail } from "../lib/apiTypes.ts";
+import type {
+  DigestResponse,
+  GuardrailBudget,
+  GuardrailRow,
+  GuardrailsResponse,
+  RecommendationRow,
+  RedactedSession,
+  SessionDetail,
+} from "../lib/apiTypes.ts";
 import {
   errorMessage,
   formatCount,
@@ -12,8 +20,10 @@ import {
   shortModel,
   timestampIso,
 } from "../lib/format.ts";
+import { getSettings } from "../lib/settings.ts";
 import { buildTrajectory, requestTokenSum, summarizeVotes, type TrajectoryRow } from "../lib/trajectory.ts";
 import { ExportBar } from "./ExportBar.tsx";
+import { SessionCharts } from "./SessionCharts.tsx";
 import { Toast } from "./Toast.tsx";
 
 interface DetailState {
@@ -78,16 +88,572 @@ function TrajectoryItem({ row }: { row: TrajectoryRow }) {
   );
 }
 
+function sessionTitle(session: RedactedSession): string {
+  const title = session.title.trim();
+  return title.length > 0 ? title : "Untitled session";
+}
+
+/**
+ * One child-session row: the same summary fields the list uses (title, request
+ * count, last activity), never a body, and it navigates through the existing
+ * selection handler.
+ */
+function ChildSessionSummary({
+  session,
+  onSelect,
+}: {
+  session: RedactedSession;
+  onSelect: (sessionId: string) => void;
+}) {
+  return (
+    <li>
+      <button
+        type="button"
+        className="flex w-full flex-wrap items-center justify-between gap-2 border border-hairline px-3 py-2 text-left transition-colors hover:bg-glass-raised"
+        title={sessionTitle(session)}
+        onClick={() => onSelect(session.id)}
+      >
+        <span className="min-w-0 truncate text-sm font-medium text-ink">
+          {sessionTitle(session)}
+        </span>
+        <span className="text-xs text-ink-muted">
+          {formatCount(session.requestCount)} requests · {formatTimestamp(session.lastActivityAt)}
+        </span>
+      </button>
+    </li>
+  );
+}
+
+/* ------------------------------------------------------------ recommendations */
+
+interface RecommendationsState {
+  status: "loading" | "ready" | "error";
+  rows: RecommendationRow[];
+  error: string | null;
+}
+
+function RecommendationsPanel({
+  client,
+  sessionId,
+}: {
+  client: ApiClient;
+  sessionId: string;
+}) {
+  const [reloadKey, setReloadKey] = useState(0);
+  const [state, setState] = useState<RecommendationsState>({
+    status: "loading",
+    rows: [],
+    error: null,
+  });
+
+  useEffect(() => {
+    let cancelled = false;
+    setState({ status: "loading", rows: [], error: null });
+    client
+      .recommendations(sessionId)
+      .then((payload) => {
+        if (!cancelled) {
+          setState({ status: "ready", rows: payload.recommendations, error: null });
+        }
+      })
+      .catch((error: unknown) => {
+        if (!cancelled) {
+          setState({ status: "error", rows: [], error: errorMessage(error) });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [client, sessionId, reloadKey]);
+
+  return (
+    <section className="glass-panel p-4" aria-labelledby="recommendations-title">
+      <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
+        <h3 id="recommendations-title" className="text-sm font-semibold text-ink">
+          Recommendations
+        </h3>
+        <span className="text-xs text-ink-muted">
+          {state.status === "ready"
+            ? `${state.rows.length} row(s) · facts and hypotheses`
+            : "advisory"}
+        </span>
+      </div>
+
+      {state.status === "loading" ? (
+        <p className="text-sm text-ink-soft" role="status">
+          Loading recommendations…
+        </p>
+      ) : null}
+
+      {state.status === "error" ? (
+        <div className="space-y-2">
+          <p className="text-sm text-ink-soft" role="alert">
+            Could not load recommendations: {state.error ?? "request failed"}.
+          </p>
+          <button
+            type="button"
+            className="glass-button"
+            data-size="sm"
+            onClick={() => setReloadKey((key) => key + 1)}
+          >
+            Retry
+          </button>
+        </div>
+      ) : null}
+
+      {state.status === "ready" && state.rows.length === 0 ? (
+        <p className="text-sm text-ink-muted">No recommendations for this session.</p>
+      ) : null}
+
+      {state.status === "ready" && state.rows.length > 0 ? (
+        <ul className="space-y-2">
+          {state.rows.map((row, index) => (
+            <li
+              key={`${row.kind}-${row.label}-${index}`}
+              className="glass-raised p-3"
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="badge" data-tone={row.kind === "fact" ? "accent" : "warn"}>
+                  {row.kind}
+                </span>
+                <span className="text-sm font-medium text-ink">{row.label}</span>
+              </div>
+              <p className="mt-1 text-sm text-ink-soft">{row.detail}</p>
+              <p className="mt-1 font-mono text-xs text-ink-muted">Evidence: {row.evidence}</p>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </section>
+  );
+}
+
+/* ---------------------------------------------------------------- guardrails */
+
+const GUARDRAIL_LABELS: Readonly<Record<GuardrailBudget, string>> = {
+  tokensTotal: "Total tokens",
+  elapsedMinutes: "Elapsed minutes",
+  requestCount: "Request count",
+  waitP90: "p90 wait (ms)",
+};
+
+const GUARDRAIL_BUDGETS: readonly GuardrailBudget[] = [
+  "tokensTotal",
+  "elapsedMinutes",
+  "requestCount",
+  "waitP90",
+];
+
+type BudgetDraft = Record<GuardrailBudget, string>;
+
+function thresholdsToDraft(thresholds: Record<GuardrailBudget, number>): BudgetDraft {
+  return {
+    tokensTotal: String(thresholds.tokensTotal),
+    elapsedMinutes: String(thresholds.elapsedMinutes),
+    requestCount: String(thresholds.requestCount),
+    waitP90: String(thresholds.waitP90),
+  };
+}
+
+function parseBudgetDraft(draft: BudgetDraft): Record<GuardrailBudget, number> | null {
+  const parsed = {} as Record<GuardrailBudget, number>;
+  for (const budget of GUARDRAIL_BUDGETS) {
+    const raw = draft[budget].trim();
+    if (raw.length === 0) return null;
+    const value = Number(raw);
+    if (!Number.isFinite(value) || value < 0) return null;
+    parsed[budget] = value;
+  }
+  return parsed;
+}
+
+function formatGuardrailValue(budget: GuardrailBudget, value: number | null): string {
+  if (value === null) return "—";
+  switch (budget) {
+    case "tokensTotal":
+      return formatTokens(value);
+    case "elapsedMinutes":
+      return `${value.toFixed(1)} min`;
+    case "requestCount":
+      return `${formatCount(value)} requests`;
+    case "waitP90":
+      return formatDuration(value);
+    default:
+      return String(value);
+  }
+}
+
+function formatGuardrailBudget(budget: GuardrailBudget, value: number): string {
+  switch (budget) {
+    case "tokensTotal":
+      return `${formatTokens(value)} tokens`;
+    case "elapsedMinutes":
+      return `${value.toFixed(1)} min`;
+    case "requestCount":
+      return `${formatCount(value)} requests`;
+    case "waitP90":
+      return formatDuration(value);
+    default:
+      return String(value);
+  }
+}
+
+interface GuardrailsState {
+  status: "loading" | "ready" | "error";
+  response: GuardrailsResponse | null;
+  error: string | null;
+}
+
+/**
+ * Advisory guardrail panel. Inputs start from the persisted settings, and the
+ * Apply action sends `?gr.*=` so the server evaluates the exact values the user
+ * sees. Nothing here can block a session; a failed evaluation is only a banner.
+ */
+function GuardrailsPanel({ client, sessionId }: { client: ApiClient; sessionId: string }) {
+  const inputPrefix = useId();
+  const [draft, setDraft] = useState<BudgetDraft>(() =>
+    thresholdsToDraft(getSettings().guardrails),
+  );
+  const [applied, setApplied] = useState<Record<GuardrailBudget, number>>(
+    () => getSettings().guardrails,
+  );
+  const [draftError, setDraftError] = useState<string | null>(null);
+  const [reloadKey, setReloadKey] = useState(0);
+  const [state, setState] = useState<GuardrailsState>({
+    status: "loading",
+    response: null,
+    error: null,
+  });
+
+  useEffect(() => {
+    let cancelled = false;
+    setState({ status: "loading", response: null, error: null });
+    client
+      .guardrails(sessionId, applied)
+      .then((payload) => {
+        if (!cancelled) setState({ status: "ready", response: payload, error: null });
+      })
+      .catch((error: unknown) => {
+        if (!cancelled) {
+          setState({ status: "error", response: null, error: errorMessage(error) });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [client, sessionId, applied, reloadKey]);
+
+  function apply(event: FormEvent<HTMLFormElement>): void {
+    event.preventDefault();
+    const parsed = parseBudgetDraft(draft);
+    if (parsed === null) {
+      setDraftError("Each budget must be a non-negative number.");
+      return;
+    }
+    setDraftError(null);
+    setApplied(parsed);
+  }
+
+  return (
+    <section className="glass-panel p-4" aria-labelledby="guardrails-title">
+      <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
+        <h3 id="guardrails-title" className="text-sm font-semibold text-ink">
+          Guardrails
+        </h3>
+        <span className="text-xs text-ink-muted">Advisory budgets · never blocking</span>
+      </div>
+
+      <form className="mb-4" onSubmit={apply}>
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          {GUARDRAIL_BUDGETS.map((budget) => {
+            const inputId = `${inputPrefix}-${budget}`;
+            return (
+              <div key={budget} className="space-y-1">
+                <label
+                  htmlFor={inputId}
+                  className="block text-xs font-medium text-ink-muted"
+                >
+                  {GUARDRAIL_LABELS[budget]}
+                </label>
+                <input
+                  id={inputId}
+                  name={budget}
+                  type="number"
+                  inputMode={budget === "elapsedMinutes" ? "decimal" : "numeric"}
+                  min={0}
+                  step={budget === "elapsedMinutes" ? "0.1" : "1"}
+                  className="glass-input w-full px-2.5 py-1.5 text-sm"
+                  value={draft[budget]}
+                  aria-invalid={draftError === null ? undefined : true}
+                  aria-describedby={draftError === null ? undefined : `${inputPrefix}-budget-error`}
+                  onChange={(event) =>
+                    setDraft((current) => ({ ...current, [budget]: event.target.value }))
+                  }
+                />
+              </div>
+            );
+          })}
+        </div>
+        <div className="mt-2 flex flex-wrap items-center gap-2">
+          <button type="submit" className="glass-button" data-size="sm">
+            Apply budgets
+          </button>
+          <button
+            type="button"
+            className="glass-button"
+            data-size="sm"
+            onClick={() => setReloadKey((key) => key + 1)}
+            disabled={state.status === "loading"}
+          >
+            Re-evaluate
+          </button>
+        </div>
+        {draftError !== null ? (
+          <p id={`${inputPrefix}-budget-error`} role="alert" className="mt-2 text-xs text-danger">
+            {draftError}
+          </p>
+        ) : null}
+      </form>
+
+      {state.status === "loading" ? (
+        <p className="text-sm text-ink-soft" role="status">
+          Evaluating guardrails…
+        </p>
+      ) : null}
+
+      {state.status === "error" ? (
+        <p className="text-sm text-ink-soft" role="alert">
+          Could not evaluate guardrails: {state.error ?? "request failed"}.
+        </p>
+      ) : null}
+
+      {state.status === "ready" && state.response !== null ? (
+        <>
+          <p className="mb-2 text-xs text-ink-muted">
+            Effective budgets:{" "}
+            {GUARDRAIL_BUDGETS.map((budget) =>
+              formatGuardrailBudget(budget, state.response!.thresholds[budget]),
+            ).join(" · ")}
+          </p>
+          <ul className="space-y-2">
+            {state.response.guardrails.map((row) => (
+              <GuardrailStateRow key={row.budget} row={row} />
+            ))}
+          </ul>
+        </>
+      ) : null}
+    </section>
+  );
+}
+
+function GuardrailStateRow({ row }: { row: GuardrailRow }) {
+  return (
+    <li className="flex flex-wrap items-start justify-between gap-2 border border-hairline px-3 py-2">
+      <div className="min-w-0">
+        <p className="text-sm font-medium text-ink">{GUARDRAIL_LABELS[row.budget]}</p>
+        <p className="mt-0.5 text-xs text-ink-muted">{row.detail}</p>
+      </div>
+      <div className="flex shrink-0 items-center gap-2">
+        <span className="text-xs tabular-nums text-ink-soft">
+          {formatGuardrailValue(row.budget, row.value)}
+        </span>
+        <span className="badge" data-tone={row.state}>
+          {row.state}
+        </span>
+      </div>
+    </li>
+  );
+}
+
+/* ------------------------------------------------------------------- digest */
+
+interface DigestState {
+  status: "loading" | "ready" | "error";
+  digest: string | null;
+  prompt: string | null;
+  error: string | null;
+}
+
+/**
+ * Copy `text` to the clipboard.
+ *
+ * The Clipboard API needs a secure context; a loopback origin counts as one,
+ * but a non-secure LAN address or a denied permission does not. The
+ * `execCommand` fallback keeps the action usable there. This helper never logs
+ * the text and never puts it into an error message.
+ */
+async function writeClipboard(text: string): Promise<boolean> {
+  if (typeof navigator !== "undefined" && navigator.clipboard !== undefined) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to the selection-based fallback.
+    }
+  }
+
+  if (typeof document === "undefined") return false;
+  try {
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.top = "-1000px";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    try {
+      area.select();
+      return document.execCommand("copy");
+    } finally {
+      area.remove();
+    }
+  } catch {
+    return false;
+  }
+}
+
+function DigestPanel({ client, sessionId }: { client: ApiClient; sessionId: string }) {
+  const [reloadKey, setReloadKey] = useState(0);
+  const [copyStatus, setCopyStatus] = useState<string | null>(null);
+  const [state, setState] = useState<DigestState>({
+    status: "loading",
+    digest: null,
+    prompt: null,
+    error: null,
+  });
+
+  useEffect(() => {
+    let cancelled = false;
+    setState({ status: "loading", digest: null, prompt: null, error: null });
+    setCopyStatus(null);
+    client
+      .digest(sessionId, { prompt: true })
+      .then((payload: DigestResponse) => {
+        if (!cancelled) {
+          setState({
+            status: "ready",
+            digest: payload.digest,
+            prompt: payload.prompt,
+            error: null,
+          });
+        }
+      })
+      .catch((error: unknown) => {
+        if (!cancelled) {
+          setState({ status: "error", digest: null, prompt: null, error: errorMessage(error) });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [client, sessionId, reloadKey]);
+
+  async function copy(label: string, text: string | null): Promise<void> {
+    if (text === null) return;
+    const ok = await writeClipboard(text);
+    setCopyStatus(
+      ok
+        ? `Copied ${label} to the clipboard.`
+        : `Could not copy ${label}. Select the text and copy it manually.`,
+    );
+  }
+
+  return (
+    <section className="glass-panel p-4" aria-labelledby="digest-title">
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h3 id="digest-title" className="text-sm font-semibold text-ink">
+            Review digest
+          </h3>
+          <p className="text-xs text-ink-muted">
+            Markdown built from redacted metrics; no prompt or response text.
+          </p>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            className="glass-button"
+            data-size="sm"
+            disabled={state.status !== "ready" || state.digest === null}
+            onClick={() => void copy("digest", state.digest)}
+          >
+            Copy digest
+          </button>
+          <button
+            type="button"
+            className="glass-button"
+            data-size="sm"
+            disabled={state.status !== "ready" || state.prompt === null}
+            onClick={() => void copy("review prompt", state.prompt)}
+          >
+            Copy review prompt
+          </button>
+        </div>
+      </div>
+
+      {state.status === "loading" ? (
+        <p className="text-sm text-ink-soft" role="status">
+          Loading digest…
+        </p>
+      ) : null}
+
+      {state.status === "error" ? (
+        <div className="space-y-2">
+          <p className="text-sm text-ink-soft" role="alert">
+            Could not load the digest: {state.error ?? "request failed"}.
+          </p>
+          <button
+            type="button"
+            className="glass-button"
+            data-size="sm"
+            onClick={() => setReloadKey((key) => key + 1)}
+          >
+            Retry
+          </button>
+        </div>
+      ) : null}
+
+      {state.status === "ready" && state.digest !== null ? (
+        <pre
+          tabIndex={0}
+          aria-label="Session digest text"
+          className="max-h-96 overflow-auto whitespace-pre-wrap break-words rounded-[12px] border border-hairline bg-glass-input p-3 font-mono text-xs leading-relaxed text-ink-soft"
+        >
+          {state.digest}
+        </pre>
+      ) : null}
+
+      {copyStatus !== null ? (
+        <p className="mt-2 text-xs text-ink-muted" role="status">
+          {copyStatus}
+        </p>
+      ) : null}
+    </section>
+  );
+}
+
+/* -------------------------------------------------------------------- view */
+
 export interface SessionTrajectoryProps {
   client: ApiClient;
   sessionId: string;
   onBack: () => void;
+  /** Existing selection handler: used by the child-sessions accordion. */
+  onSelect: (sessionId: string) => void;
   onError: (message: string) => void;
 }
 
 /** Single-session view: summary metrics plus the redacted request timeline. */
-export function SessionTrajectory({ client, sessionId, onBack, onError }: SessionTrajectoryProps) {
+export function SessionTrajectory({
+  client,
+  sessionId,
+  onBack,
+  onSelect,
+  onError,
+}: SessionTrajectoryProps) {
+  const childrenPrefix = useId();
   const [reloadKey, setReloadKey] = useState(0);
+  const [childrenOpen, setChildrenOpen] = useState(false);
   const [state, setState] = useState<DetailState>({
     status: "loading",
     detail: null,
@@ -151,17 +717,27 @@ export function SessionTrajectory({ client, sessionId, onBack, onError }: Sessio
   const session = detail.session;
   const metrics = detail.metrics;
   const diagnostics = session.diagnostics;
+  const hasChildren = detail.children.length > 0 || detail.unresolvedChildCount > 0;
+  const childrenPanelId = `${childrenPrefix}-children-panel`;
+  const childrenTitleId = `${childrenPrefix}-children-title`;
 
   return (
     <article className="space-y-4" aria-labelledby="trajectory-title">
       <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
+        <div className="min-w-0">
           <button type="button" className="glass-button" data-size="sm" onClick={onBack}>
             ← Back to sessions
           </button>
           <h2 id="trajectory-title" className="mt-3 text-lg font-semibold text-ink">
-            {session.title.trim().length > 0 ? session.title : "Untitled session"}
+            {sessionTitle(session)}
           </h2>
+          <p
+            className="mt-1 max-w-full truncate font-mono text-xs text-ink-soft"
+            title={session.projectPath ?? undefined}
+          >
+            <span className="text-ink-muted">project </span>
+            {session.projectPath ?? "—"}
+          </p>
           <p className="font-mono text-xs text-ink-muted">
             session {session.id} · workspace {session.workspaceHash}
           </p>
@@ -205,6 +781,75 @@ export function SessionTrajectory({ client, sessionId, onBack, onError }: Sessio
           <span className="badge">Models {session.modelIds.map(shortModel).join(", ")}</span>
         ) : null}
       </div>
+
+      {hasChildren ? (
+        <section className="glass-panel overflow-hidden" aria-labelledby={childrenTitleId}>
+          <button
+            type="button"
+            className="flex w-full flex-wrap items-center justify-between gap-2 px-4 py-3 text-left transition-colors hover:bg-glass-raised"
+            aria-expanded={childrenOpen}
+            aria-controls={childrenPanelId}
+            onClick={() => setChildrenOpen((open) => !open)}
+          >
+            <span className="flex min-w-0 items-center gap-2">
+              <span aria-hidden="true" className="text-ink-muted">
+                {childrenOpen ? "▾" : "▸"}
+              </span>
+              <span id={childrenTitleId} className="text-sm font-semibold text-ink">
+                Child sessions
+              </span>
+            </span>
+            <span className="text-xs text-ink-muted">
+              {detail.children.length} resolved · {detail.unresolvedChildCount} unresolved
+            </span>
+          </button>
+
+          {childrenOpen ? (
+            <div
+              id={childrenPanelId}
+              role="region"
+              aria-label="Child sessions"
+              className="space-y-2 border-t border-hairline px-4 py-3"
+            >
+              {detail.children.length === 0 ? (
+                <p className="text-sm text-ink-muted">No child session resolves to a scanned session.</p>
+              ) : (
+                <ul className="space-y-2">
+                  {detail.children.map((child) => (
+                    <ChildSessionSummary key={child.id} session={child} onSelect={onSelect} />
+                  ))}
+                </ul>
+              )}
+              {detail.unresolvedChildCount > 0 ? (
+                <p className="text-xs text-ink-muted">
+                  {detail.unresolvedChildCount} unresolved agent link
+                  {detail.unresolvedChildCount === 1 ? "" : "s"}
+                </p>
+              ) : null}
+            </div>
+          ) : null}
+        </section>
+      ) : null}
+
+      <SessionCharts requests={detail.requests} />
+
+      <RecommendationsPanel
+        key={`recommendations-${session.id}-${reloadKey}`}
+        client={client}
+        sessionId={session.id}
+      />
+
+      <GuardrailsPanel
+        key={`guardrails-${session.id}-${reloadKey}`}
+        client={client}
+        sessionId={session.id}
+      />
+
+      <DigestPanel
+        key={`digest-${session.id}-${reloadKey}`}
+        client={client}
+        sessionId={session.id}
+      />
 
       {diagnostics.length > 0 ? (
         <section className="glass-panel p-4" aria-labelledby="diagnostics-title">

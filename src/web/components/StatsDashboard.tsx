@@ -12,13 +12,18 @@ import {
 } from "recharts";
 
 import type { ApiClient } from "../lib/api.ts";
-import type { AggregateMetrics, DailyRequestCount, ModelUsage } from "../lib/apiTypes.ts";
+import type {
+  DailyRequestCount,
+  MetricsResponse,
+  ModelUsage,
+  ScanDiagnosticSummary,
+} from "../lib/apiTypes.ts";
 import { errorMessage, formatCount, formatDuration, formatTokens, shortModel } from "../lib/format.ts";
 import { Toast } from "./Toast.tsx";
 
 interface DashboardState {
   status: "loading" | "ready" | "error";
-  metrics: AggregateMetrics | null;
+  metrics: MetricsResponse | null;
   error: string | null;
 }
 
@@ -85,6 +90,7 @@ export function StatsDashboard({ client }: StatsDashboardProps) {
   const metrics = state.metrics;
   const modelRows = useMemo(() => modelChartRows(metrics?.models ?? []), [metrics]);
   const dailyRows = useMemo(() => dailyChartRows(metrics?.daily ?? []), [metrics]);
+  const scanDiagnostics = metrics?.scanDiagnostics ?? [];
   const tokenTotal = useMemo(
     () =>
       (metrics?.models ?? []).reduce(
@@ -136,6 +142,28 @@ export function StatsDashboard({ client }: StatsDashboardProps) {
           hint={`p90 ${formatDuration(metrics.timing.totalElapsed.p90Ms)} · tokens ${formatTokens(tokenTotal)}`}
         />
       </section>
+
+      {scanDiagnostics.length > 0 ? (
+        <section className="glass-panel p-4" aria-labelledby="scan-diagnostics-title">
+          <h2 id="scan-diagnostics-title" className="text-sm font-semibold text-ink">
+            Scan diagnostics
+          </h2>
+          <p className="mb-3 text-xs text-ink-muted">
+            Store and link notices from the read-only scan; file paths are masked.
+          </p>
+          <ul className="space-y-1 text-xs text-ink-soft">
+            {scanDiagnostics.map((summary: ScanDiagnosticSummary) => (
+              <li key={`${summary.code}-${summary.file}`}>
+                <span className="badge" data-tone="accent">
+                  {summary.code}
+                </span>{" "}
+                <span className="font-mono text-ink-muted">{summary.file}</span> —{" "}
+                {formatCount(summary.count)}
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
 
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <section className="glass-panel p-4" aria-labelledby="model-chart-title">

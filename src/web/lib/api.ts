@@ -18,13 +18,21 @@
  */
 
 import type {
-  AggregateMetrics,
+  DigestResponse,
   ExportRequest,
   ExportResponse,
+  GroupSummary,
+  GuardrailThresholds,
+  GuardrailsResponse,
   HealthResponse,
   LoginResponse,
+  MetricsResponse,
+  RecommendationsResponse,
+  RescanResponse,
   SessionDetail,
   SessionsPage,
+  SessionSort,
+  SortDirection,
 } from "./apiTypes.ts";
 
 /** Path the client sends a user to when a request is unauthenticated. */
@@ -48,12 +56,25 @@ export interface ApiClientConfig {
 export interface ApiClient {
   /** Boot-time auth probe; `401` means "render the login page". */
   health(): Promise<HealthResponse>;
-  /** One page of redacted sessions. */
-  sessions(page: number, pageSize: number): Promise<SessionsPage>;
+  /** One page of redacted sessions (server-side sorting/filtering). */
+  sessions(query?: SessionsQuery): Promise<SessionsPage>;
   /** One redacted session plus its redacted requests and metrics. */
   session(id: string): Promise<SessionDetail>;
-  /** Aggregate dashboard metrics. */
-  metrics(): Promise<AggregateMetrics>;
+  /** Advisory recommendations derived from one session's metrics. */
+  recommendations(id: string): Promise<RecommendationsResponse>;
+  /** Advisory guardrail evaluation for one session and supplied budgets. */
+  guardrails(
+    id: string,
+    budgets?: Partial<GuardrailThresholds>,
+  ): Promise<GuardrailsResponse>;
+  /** Session digest; `{ prompt: true }` also returns the review prompt. */
+  digest(id: string, options?: DigestQuery): Promise<DigestResponse>;
+  /** Aggregate dashboard metrics plus the masked scan-diagnostic summary. */
+  metrics(): Promise<MetricsResponse>;
+  /** Project groups for the list accordion (`GET /api/groups`). */
+  groups(): Promise<GroupSummary[]>;
+  /** Ask the server to re-scan storage (`POST /api/rescan`, single-flight). */
+  rescan(): Promise<RescanResponse>;
   /** Ask the server to render an export document (returned as text). */
   exportReport(request: ExportRequest): Promise<ExportResponse>;
   /** Exchange the token-file contents for the session cookie. */
@@ -87,19 +108,88 @@ export async function responseError(response: Response, fallback: string): Promi
   return new ApiError(response.status, code, fallback);
 }
 
+/** Query for one sessions page (mirrors the server's `GET /api/sessions`). */
+export interface SessionsQuery {
+  page?: number;
+  pageSize?: number;
+  /** Server sort key; omitted means the v1 normalized order. */
+  sort?: SessionSort;
+  /** Only meaningful with `sort`; defaults to `desc` server-side. */
+  direction?: SortDirection;
+  /** Exact project path, or `(no project)` for the synthetic group. */
+  project?: string;
+}
+
 /**
- * Serialise `{ page, pageSize }` without pulling in a router. Values are
- * integers the caller already controls, so plain string concatenation is exact.
+ * Serialise a sessions query without pulling in a router. Paging values are
+ * integers the caller already controls; the sort/direction/project params are
+ * encoded so a Windows path or the `(no project)` key round-trips exactly.
+ * An empty `project` is omitted (it would match nothing).
  */
-export function sessionsPath(page: number, pageSize: number): string {
-  const safePage = Number.isFinite(page) ? Math.max(1, Math.trunc(page)) : 1;
-  const safeSize = Number.isFinite(pageSize) ? Math.max(1, Math.trunc(pageSize)) : 50;
-  return `/api/sessions?page=${safePage}&pageSize=${safeSize}`;
+export function sessionsPath(query: SessionsQuery = {}): string {
+  const page = query.page;
+  const pageSize = query.pageSize;
+  const safePage = page !== undefined && Number.isFinite(page) ? Math.max(1, Math.trunc(page)) : 1;
+  const safeSize =
+    pageSize !== undefined && Number.isFinite(pageSize)
+      ? Math.max(1, Math.trunc(pageSize))
+      : 50;
+  const params = [`page=${safePage}`, `pageSize=${safeSize}`];
+  if (query.sort !== undefined) params.push(`sort=${encodeURIComponent(query.sort)}`);
+  if (query.direction !== undefined) {
+    params.push(`direction=${encodeURIComponent(query.direction)}`);
+  }
+  if (query.project !== undefined && query.project.length > 0) {
+    params.push(`project=${encodeURIComponent(query.project)}`);
+  }
+  return `/api/sessions?${params.join("&")}`;
 }
 
 /** Encode one session id into its detail path. */
 export function sessionPath(id: string): string {
   return `/api/sessions/${encodeURIComponent(id)}`;
+}
+
+/** `DigestQuery` options: `prompt` asks the server for the review prompt too. */
+export interface DigestQuery {
+  prompt?: boolean;
+}
+
+/** `GET /api/sessions/:id/recommendations`. */
+export function recommendationsPath(id: string): string {
+  return `${sessionPath(id)}/recommendations`;
+}
+
+/** Budget keys accepted as `?gr.<key>=` (mirrors the server contract). */
+const GUARDRAIL_BUDGET_KEYS = [
+  "tokensTotal",
+  "elapsedMinutes",
+  "requestCount",
+  "waitP90",
+] as const;
+
+/**
+ * `GET /api/sessions/:id/guardrails?gr.<budget>=…`.
+ *
+ * Only finite, non-negative numbers are encoded; `0` is a valid budget and is
+ * kept. Invalid/absent values are omitted so the server applies its own
+ * defaults instead of the UI guessing.
+ */
+export function guardrailsPath(id: string, budgets: Partial<GuardrailThresholds> = {}): string {
+  const params: string[] = [];
+  for (const budget of GUARDRAIL_BUDGET_KEYS) {
+    const value = budgets[budget];
+    if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+      params.push(`gr.${budget}=${encodeURIComponent(String(value))}`);
+    }
+  }
+  const base = `${sessionPath(id)}/guardrails`;
+  return params.length === 0 ? base : `${base}?${params.join("&")}`;
+}
+
+/** `GET /api/sessions/:id/digest` (with `?prompt=1` when requested). */
+export function digestPath(id: string, prompt = false): string {
+  return `${sessionPath(id)}/digest${prompt ? "?prompt=1" : ""}`;
 }
 
 function defaultNavigate(path: string): void {
@@ -146,18 +236,42 @@ export function createApiClient(config: ApiClientConfig = {}): ApiClient {
     });
   }
 
+  /** POST with no body (`/api/rescan` takes none). */
+  function postEmpty<T>(path: string): Promise<T> {
+    return send<T>(path, {
+      method: "POST",
+      headers: { Accept: "application/json" },
+      cache: "no-store",
+    });
+  }
+
   return {
     health() {
       return get<HealthResponse>("/api/health");
     },
-    sessions(page: number, pageSize: number) {
-      return get<SessionsPage>(sessionsPath(page, pageSize));
+    sessions(query: SessionsQuery = {}) {
+      return get<SessionsPage>(sessionsPath(query));
     },
     session(id: string) {
       return get<SessionDetail>(sessionPath(id));
     },
+    recommendations(id: string) {
+      return get<RecommendationsResponse>(recommendationsPath(id));
+    },
+    guardrails(id: string, budgets: Partial<GuardrailThresholds> = {}) {
+      return get<GuardrailsResponse>(guardrailsPath(id, budgets));
+    },
+    digest(id: string, options: DigestQuery = {}) {
+      return get<DigestResponse>(digestPath(id, options.prompt === true));
+    },
     metrics() {
-      return get<AggregateMetrics>("/api/metrics");
+      return get<MetricsResponse>("/api/metrics");
+    },
+    groups() {
+      return get<GroupSummary[]>("/api/groups");
+    },
+    rescan() {
+      return postEmpty<RescanResponse>("/api/rescan");
     },
     exportReport(body: ExportRequest) {
       return post<ExportResponse>("/api/export", body);

@@ -7,20 +7,41 @@ import {
 } from "@radix-ui/react-tabs";
 
 import { ApiError, createApiClient, LOGIN_PATH } from "./lib/api.ts";
-import { errorMessage } from "./lib/format.ts";
+import { errorMessage, formatCount } from "./lib/format.ts";
 import { loginWithUrlToken } from "./lib/login.ts";
+import { decideShortcut } from "./lib/shortcuts.ts";
 import { ExportBar } from "./components/ExportBar.tsx";
 import { LoginPage } from "./components/LoginPage.tsx";
 import { SessionList } from "./components/SessionList.tsx";
 import { SessionTrajectory } from "./components/SessionTrajectory.tsx";
+import { SettingsDialog } from "./components/SettingsDialog.tsx";
+import { ShortcutsDialog } from "./components/ShortcutsDialog.tsx";
 import { StatsDashboard } from "./components/StatsDashboard.tsx";
 import { Toast, type ToastTone } from "./components/Toast.tsx";
 
 type Phase = "booting" | "login" | "dashboard" | "error";
 
+/** Dashboard tabs reachable from the `1`/`2` shortcuts. */
+type DashboardTab = "overview" | "sessions";
+
+/** Which Radix dialog is open, if any (only one at a time). */
+type DialogKind = "shortcuts" | "settings" | null;
+
 /** Shown when the token embedded in the startup URL is refused. */
 const TOKEN_REJECTED_MESSAGE =
   "That login URL token was not accepted. It may belong to an earlier server run: use the URL or token file printed by the server that is running now.";
+
+/** True when a keyboard event target is a text-entry control. */
+function isTextEntryTarget(target: EventTarget | null): boolean {
+  if (target === null || typeof target !== "object") return false;
+  const element = target as {
+    tagName?: unknown;
+    isContentEditable?: unknown;
+  };
+  const tag = typeof element.tagName === "string" ? element.tagName.toUpperCase() : "";
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  return element.isContentEditable === true;
+}
 
 interface ToastState {
   tone: ToastTone;
@@ -44,6 +65,14 @@ export function App() {
   const [loginMessage, setLoginMessage] = useState<string | null>(null);
   const [toast, setToast] = useState<ToastState | null>(null);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
+  const [tab, setTab] = useState<DashboardTab>("overview");
+  const [dialog, setDialog] = useState<DialogKind>(null);
+  const [rescanConfirm, setRescanConfirm] = useState(false);
+  const [rescanPending, setRescanPending] = useState(false);
+  /** Bumped after a successful rescan; keys the mounted views so they refetch. */
+  const [refreshToken, setRefreshToken] = useState(0);
+  /** Bumped after a settings save; remounts views so new defaults apply. */
+  const [settingsVersion, setSettingsVersion] = useState(0);
 
   /** Client-side "navigate to /login": renders the login screen in place. */
   const handleNavigate = useCallback((path: string) => {
@@ -99,6 +128,80 @@ export function App() {
     };
   }, [client, bootAttempt, replaceUrl]);
 
+  // Global shortcuts: the listener stays tiny; the whole matrix is the pure
+  // `decideShortcut` function. Nothing fires while a dialog or text field owns
+  // the keyboard, and `r` only opens the rescan confirmation.
+  useEffect(() => {
+    if (phase !== "dashboard" || typeof window === "undefined") return;
+    function onKeyDown(event: KeyboardEvent): void {
+      const action = decideShortcut({
+        key: event.key,
+        dialogOpen: dialog !== null,
+        confirmOpen: rescanConfirm,
+        inInput: isTextEntryTarget(event.target),
+        hasModifier: event.ctrlKey || event.metaKey || event.altKey,
+        rescanPending,
+      });
+      if (action.type === "none") return;
+      event.preventDefault();
+      switch (action.type) {
+        case "open-shortcuts":
+          setDialog("shortcuts");
+          break;
+        case "close-dialog":
+          setDialog(null);
+          break;
+        case "focus-search": {
+          const search =
+            typeof document === "undefined"
+              ? null
+              : document.querySelector<HTMLInputElement>("[data-session-search]");
+          search?.focus();
+          break;
+        }
+        case "request-rescan":
+          if (!rescanPending) setRescanConfirm(true);
+          break;
+        case "cancel-rescan":
+          setRescanConfirm(false);
+          break;
+        case "switch-tab":
+          setTab(action.tab);
+          break;
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [phase, dialog, rescanConfirm, rescanPending]);
+
+  async function runRescan(): Promise<void> {
+    if (rescanPending) return;
+    setRescanPending(true);
+    setToast(null);
+    try {
+      const result = await client.rescan();
+      setRescanConfirm(false);
+      setRefreshToken((token) => token + 1);
+      setToast({
+        tone: "success",
+        message: `Rescan complete: ${formatCount(result.sessions)} sessions.`,
+      });
+    } catch (error) {
+      setRescanConfirm(false);
+      if (error instanceof ApiError && error.status === 409) {
+        // Polite, non-error banner: a concurrent scan is expected, not a fault.
+        setToast({
+          tone: "info",
+          message: "A rescan is already running on the server. Try again when it finishes.",
+        });
+      } else {
+        setToast({ tone: "error", message: `Rescan failed: ${errorMessage(error)}.` });
+      }
+    } finally {
+      setRescanPending(false);
+    }
+  }
+
   function retryBoot(): void {
     setPhase("booting");
     setBootAttempt((attempt) => attempt + 1);
@@ -148,11 +251,77 @@ export function App() {
               Redacted session statistics and trajectories from this machine.
             </p>
           </div>
-          <ExportBar
-            client={client}
-            onError={(message) => setToast({ tone: "error", message })}
-          />
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              className="glass-button"
+              data-size="sm"
+              onClick={() => setRescanConfirm(true)}
+              disabled={rescanPending}
+              aria-busy={rescanPending}
+              title="Re-scan local storage (r)"
+            >
+              {rescanPending ? "Rescanning…" : "Rescan"}
+            </button>
+            <button
+              type="button"
+              className="glass-button"
+              data-size="sm"
+              onClick={() => setDialog("shortcuts")}
+              aria-haspopup="dialog"
+              title="Keyboard shortcuts (?)"
+            >
+              Shortcuts
+            </button>
+            <button
+              type="button"
+              className="glass-button"
+              data-size="sm"
+              onClick={() => setDialog("settings")}
+              aria-haspopup="dialog"
+            >
+              Settings
+            </button>
+            <ExportBar
+              client={client}
+              onError={(message) => setToast({ tone: "error", message })}
+            />
+          </div>
         </header>
+
+        {rescanConfirm ? (
+          <div
+            className="glass-raised flex flex-wrap items-center justify-between gap-2 px-4 py-3"
+            role="group"
+            aria-label="Confirm rescan"
+          >
+            <p className="text-sm text-ink-soft">
+              Rescan storage now? The dashboard reloads when the scan finishes.
+            </p>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                className="glass-button"
+                data-size="sm"
+                data-variant="accent"
+                onClick={() => void runRescan()}
+                disabled={rescanPending}
+                aria-busy={rescanPending}
+              >
+                {rescanPending ? "Rescanning…" : "Rescan now"}
+              </button>
+              <button
+                type="button"
+                className="glass-button"
+                data-size="sm"
+                onClick={() => setRescanConfirm(false)}
+                disabled={rescanPending}
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        ) : null}
 
         {toast !== null ? (
           <Toast tone={toast.tone} onDismiss={() => setToast(null)}>
@@ -160,7 +329,11 @@ export function App() {
           </Toast>
         ) : null}
 
-        <TabsRoot defaultValue="overview" className="space-y-4">
+        <TabsRoot
+          value={tab}
+          onValueChange={(value) => setTab(value === "sessions" ? "sessions" : "overview")}
+          className="space-y-4"
+        >
           <TabsList
             className="glass-panel inline-flex max-w-full flex-wrap gap-1 p-1"
             aria-label="Dashboard sections"
@@ -174,22 +347,44 @@ export function App() {
           </TabsList>
 
           <TabsContent value="overview" className="focus-visible:outline-none">
-            <StatsDashboard client={client} />
+            <StatsDashboard
+              key={`overview-${refreshToken}-${settingsVersion}`}
+              client={client}
+            />
           </TabsContent>
 
           <TabsContent value="sessions" className="focus-visible:outline-none">
             {selectedSessionId === null ? (
-              <SessionList client={client} onSelect={setSelectedSessionId} />
+              <SessionList
+                key={`sessions-${refreshToken}-${settingsVersion}`}
+                client={client}
+                onSelect={setSelectedSessionId}
+              />
             ) : (
               <SessionTrajectory
+                key={`detail-${selectedSessionId}-${refreshToken}-${settingsVersion}`}
                 client={client}
                 sessionId={selectedSessionId}
                 onBack={() => setSelectedSessionId(null)}
+                onSelect={setSelectedSessionId}
                 onError={(message) => setToast({ tone: "error", message })}
               />
             )}
           </TabsContent>
         </TabsRoot>
+
+        <ShortcutsDialog
+          open={dialog === "shortcuts"}
+          onOpenChange={(open) => setDialog(open ? "shortcuts" : null)}
+        />
+        <SettingsDialog
+          open={dialog === "settings"}
+          onOpenChange={(open) => setDialog(open ? "settings" : null)}
+          onSaved={() => {
+            setSettingsVersion((version) => version + 1);
+            setToast({ tone: "success", message: "Settings saved." });
+          }}
+        />
 
         <footer className="px-1 pb-2 text-xs text-ink-muted">
           No telemetry, no outbound requests. Data never leaves this machine.

@@ -266,6 +266,45 @@ body {
   color: var(--glass-accent-text);
 }
 
+/* Guardrail state pills: color plus the state word are both rendered. */
+.badge[data-tone="ok"] {
+  border-color: rgba(136, 223, 176, 0.5);
+  color: var(--glass-success);
+}
+
+.badge[data-tone="warn"] {
+  border-color: rgba(255, 209, 137, 0.5);
+  color: var(--glass-warning);
+}
+
+.badge[data-tone="exceeded"] {
+  border-color: rgba(255, 159, 168, 0.5);
+  color: var(--glass-danger);
+}
+
+/* --------------------------------------------------------------- dialogs */
+
+.dialog-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  background-color: rgba(4, 6, 11, 0.72);
+  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(6px);
+}
+
+.dialog-content {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  z-index: 51;
+  width: min(680px, calc(100vw - 2rem));
+  max-height: calc(100vh - 2rem);
+  overflow-y: auto;
+  padding: 1.5rem;
+  transform: translate(-50%, -50%);
+}
+
 /* Radix Tabs triggers. */
 .tabs-trigger {
   display: inline-flex;

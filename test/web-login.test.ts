@@ -165,14 +165,44 @@ test("the default URL stripper calls window.history.replaceState", async () => {
   }
 });
 
-test("the SPA never persists the token in browser storage", async () => {
+test("browser storage is confined to the disclosure helpers and never holds the token", async () => {
   const entries = await readdir(WEB_ROOT, { recursive: true });
   const sources = entries.filter((entry) => entry.endsWith(".ts") || entry.endsWith(".tsx"));
   assert.ok(sources.length > 0, "expected web sources under src/web");
 
+  // Card 002 Phase 5 adds localStorage-backed disclosure sets; Phase 6 adds the
+  // settings document. Persistence stays in exactly two helper modules; every
+  // other source (including the auth files) must remain storage-free, and no
+  // storage line may mention the token.
+  const STORAGE_HELPERS = new Set(["lib/sessions.ts", "lib/settings.ts"]);
+
   for (const relative of sources) {
+    const normalized = relative.replace(/\\/g, "/");
     const source = await readFile(join(WEB_ROOT, relative), "utf8");
-    assert.equal(source.includes("localStorage"), false, `${relative} must not use localStorage`);
-    assert.equal(source.includes("sessionStorage"), false, `${relative} must not use sessionStorage`);
+    const usesStorage = /localStorage|sessionStorage/.test(source);
+    if (usesStorage) {
+      assert.equal(
+        STORAGE_HELPERS.has(normalized),
+        true,
+        `${normalized} must not use browser storage; only ${[...STORAGE_HELPERS].join(", ")} own it`,
+      );
+    }
+    for (const line of source.split("\n")) {
+      if (!/localStorage|sessionStorage/.test(line)) continue;
+      assert.equal(
+        /token/i.test(line),
+        false,
+        `${normalized} couples browser storage to the login token`,
+      );
+    }
+  }
+
+  for (const authFile of ["lib/api.ts", "lib/login.ts", "components/LoginPage.tsx", "App.tsx"]) {
+    const source = await readFile(join(WEB_ROOT, authFile), "utf8");
+    assert.equal(
+      /localStorage|sessionStorage/.test(source),
+      false,
+      `${authFile} must not use browser storage`,
+    );
   }
 });

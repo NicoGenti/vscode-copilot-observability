@@ -9,7 +9,10 @@
  *   `RequestTiming`, `TokenTotals`, `TimingDistribution`, `ModelTiming`,
  *   `ModelUsage`, `DailyRequestCount`, `TopSession`, `AggregateMetrics`,
  *   `SessionMetrics`, and the diagnostic record from `src/adapter/types.ts`.
- * - `src/server/routes.ts` → the list/detail/export/login/health envelopes.
+ * - `src/core/recommendations.ts`/`guardrails.ts` → `RecommendationRow`,
+ *   `GuardrailThresholds`, `GuardrailBudget`, `GuardrailState`, `GuardrailRow`.
+ * - `src/server/routes.ts` → the list/detail/groups/digest/recommendations/
+ *   guardrails/rescan/export/login/health envelopes.
  *
  * Any change to those core shapes must be mirrored here in the same change.
  * This module carries types only; it performs no I/O and imports nothing.
@@ -31,7 +34,19 @@ export type CoreDiagnosticCode =
   | "jsonl-malformed-line"
   | "jsonl-invalid-line"
   | "jsonl-unknown-kind"
-  | "jsonl-read-error";
+  | "jsonl-read-error"
+  | "oplog-patch-unapplied"
+  | "sqlite-open-error"
+  | "sqlite-query-error"
+  | "provider-filtered"
+  | "project-workspace-invalid"
+  | "project-state-invalid"
+  | "session-state-read-error"
+  | "session-state-event-malformed"
+  | "orphan-usage"
+  | "unresolved-child-session"
+  | "parent-cycle"
+  | "store-session-deduped";
 
 /** Redacted, structural diagnostic (never carries storage string content). */
 export interface CoreDiagnostic {
@@ -41,6 +56,17 @@ export interface CoreDiagnostic {
   message: string;
   /** 1-based line number for `.jsonl` diagnostics. */
   line?: number;
+}
+
+/**
+ * One masked, aggregated scan-diagnostic bucket (`GET /api/metrics`).
+ * Mirrors `ScanDiagnosticSummary` in `src/core/types.ts`.
+ */
+export interface ScanDiagnosticSummary {
+  code: CoreDiagnosticCode;
+  count: number;
+  /** Masked file reference (`location <hash>`); never a raw path. */
+  file: string;
 }
 
 /** Timing anchors for one request, in milliseconds. */
@@ -62,6 +88,8 @@ export interface TokenUsage {
 export interface RedactedSession {
   id: string;
   workspaceHash: string;
+  /** Verbatim project folder path (redaction posture ON) or a placeholder/null. */
+  projectPath: string | null;
   title: string;
   createdAt: number | null;
   lastActivityAt: number | null;
@@ -71,6 +99,10 @@ export interface RedactedSession {
   requestCount: number;
   modelIds: string[];
   hasTokenUsage: boolean;
+  /** Sum of per-request token totals; `null` when no request has usage. */
+  tokenTotal: number | null;
+  parentId: string | null;
+  childIds: string[];
   diagnostics: CoreDiagnostic[];
 }
 
@@ -142,6 +174,14 @@ export interface AggregateMetrics {
   topSessions: TopSession[];
 }
 
+/**
+ * Aggregate dashboard response (`GET /api/metrics`): `AggregateMetrics` plus
+ * the masked scan-diagnostic summary that rides the same route.
+ */
+export interface MetricsResponse extends AggregateMetrics {
+  scanDiagnostics: ScanDiagnosticSummary[];
+}
+
 /** Per-session metrics (`GET /api/sessions/:id` → `metrics`). */
 export interface SessionMetrics {
   sessionId: string;
@@ -149,6 +189,8 @@ export interface SessionMetrics {
   modelIds: string[];
   hasTokenUsage: boolean;
   usage: TokenTotals | null;
+  /** Sum of per-request token totals; mirrors `RedactedSession.tokenTotal`. */
+  tokenTotal: number | null;
   timing: ModelTiming;
   models: ModelUsage[];
   daily: DailyRequestCount[];
@@ -157,7 +199,7 @@ export interface SessionMetrics {
   lastRequestAt: number | null;
 }
 
-/** `GET /api/sessions?page&pageSize` envelope. */
+/** `GET /api/sessions?page&pageSize&sort&direction&project` envelope. */
 export interface SessionsPage {
   sessions: RedactedSession[];
   total: number;
@@ -165,11 +207,99 @@ export interface SessionsPage {
   pageSize: number;
 }
 
+/** Sort keys accepted by `GET /api/sessions` (`?sort=`). */
+export type SessionSort =
+  | "lastActivityAt"
+  | "createdAt"
+  | "requestCount"
+  | "title"
+  | "tokens"
+  | "model";
+
+/** Sort direction accepted by `GET /api/sessions` (`?direction=`). */
+export type SortDirection = "asc" | "desc";
+
+/** One project group from `GET /api/groups`. */
+export interface GroupSummary {
+  /** Case-folded group key (`projectGroupKey`), or `(no project)`. */
+  key: string;
+  /** First-seen display spelling of the project path, `null` for no project. */
+  projectPath: string | null;
+  sessionCount: number;
+  firstActivityAt: number | null;
+  lastActivityAt: number | null;
+  sessionIds: string[];
+}
+
+/** Recommendation row (`GET /api/sessions/:id/recommendations`). */
+export interface RecommendationRow {
+  kind: "fact" | "hypothesis";
+  label: string;
+  detail: string;
+  evidence: string;
+}
+
+/** Advisor budgets evaluated by `GET /api/sessions/:id/guardrails`. */
+export interface GuardrailThresholds {
+  tokensTotal: number;
+  elapsedMinutes: number;
+  requestCount: number;
+  waitP90: number;
+}
+
+/** Budget keys accepted as `?gr.<key>=`. */
+export type GuardrailBudget = keyof GuardrailThresholds;
+
+/** Guardrail evaluation state. */
+export type GuardrailState = "ok" | "warn" | "exceeded";
+
+/** One evaluated budget. */
+export interface GuardrailRow {
+  budget: GuardrailBudget;
+  value: number | null;
+  state: GuardrailState;
+  detail: string;
+}
+
 /** `GET /api/sessions/:id` envelope. */
 export interface SessionDetail {
   session: RedactedSession;
   requests: RedactedRequest[];
   metrics: SessionMetrics | null;
+  /** Redacted parent summary, `null` when the session has no resolved parent. */
+  parent: RedactedSession | null;
+  /** Redacted summaries for child ids that resolve to scanned sessions. */
+  children: RedactedSession[];
+  /** Child ids that resolve to no scanned session (kept verbatim). */
+  unresolvedChildIds: string[];
+  unresolvedChildCount: number;
+}
+
+/** `GET /api/sessions/:id/digest` response; `prompt` is `?prompt=1` only. */
+export interface DigestResponse {
+  sessionId: string;
+  digest: string;
+  prompt: string | null;
+}
+
+/** `GET /api/sessions/:id/recommendations` response. */
+export interface RecommendationsResponse {
+  sessionId: string;
+  recommendations: RecommendationRow[];
+}
+
+/** `GET /api/sessions/:id/guardrails` response. */
+export interface GuardrailsResponse {
+  sessionId: string;
+  thresholds: GuardrailThresholds;
+  guardrails: GuardrailRow[];
+}
+
+/** `POST /api/rescan` response body. */
+export interface RescanResponse {
+  ok: boolean;
+  sessions: number;
+  generatedAt: string;
 }
 
 /** Export formats understood by `POST /api/export`. */
