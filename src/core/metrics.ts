@@ -1,0 +1,202 @@
+/**
+ * Numeric metrics over normalized sessions and requests.
+ *
+ * Everything here is passed through unchanged by redaction: only strings are
+ * redacted. Requests without timestamps are counted in totals but omitted from
+ * day buckets; sessions may legitimately have zero requests and no metric may
+ * become NaN/Infinity.
+ */
+
+import type {
+  AggregateMetrics,
+  DailyRequestCount,
+  ModelTiming,
+  ModelUsage,
+  Request,
+  Session,
+  SessionMetrics,
+  TimingDistribution,
+  TokenTotals,
+  TokenUsage,
+  TopSession,
+} from "./types.ts";
+
+const TOP_SESSION_LIMIT = 5;
+
+/** Aggregate dashboard metrics. */
+export function computeMetrics(
+  sessions: readonly Session[],
+  requests: readonly Request[],
+): AggregateMetrics {
+  const daily = computeDaily(requests);
+  return {
+    totals: {
+      sessions: sessions.length,
+      requests: requests.length,
+      activeDays: daily.length,
+    },
+    daily,
+    models: computeModelUsage(requests),
+    timing: computeModelTiming(requests),
+    topSessions: computeTopSessions(requests),
+  };
+}
+
+/** Trajectory metrics for one session. `requests` may contain other sessions. */
+export function computeSessionMetrics(
+  session: Session,
+  requests: readonly Request[],
+): SessionMetrics {
+  const own = requests.filter((request) => request.sessionId === session.id);
+  const daily = computeDaily(own);
+  const timestamps = own
+    .map((request) => request.timestamp)
+    .filter(isFiniteNumber);
+
+  return {
+    sessionId: session.id,
+    requestCount: own.length,
+    modelIds: [...new Set(own.map((request) => request.modelId))].sort(),
+    hasTokenUsage: own.some((request) => request.usage !== null),
+    usage: sumUsage(own),
+    timing: computeModelTiming(own),
+    models: computeModelUsage(own),
+    daily,
+    activeDays: daily.length,
+    firstRequestAt: timestamps.length > 0 ? Math.min(...timestamps) : null,
+    lastRequestAt: timestamps.length > 0 ? Math.max(...timestamps) : null,
+  };
+}
+
+/** UTC day buckets: epoch-ms -> `YYYY-MM-DD` using `toISOString`. */
+function computeDaily(requests: readonly Request[]): DailyRequestCount[] {
+  const counts = new Map<string, number>();
+  for (const request of requests) {
+    const day = utcDay(request.timestamp);
+    if (day === null) continue;
+    counts.set(day, (counts.get(day) ?? 0) + 1);
+  }
+  return [...counts.entries()]
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([date, requestsInDay]) => ({ date, requests: requestsInDay }));
+}
+
+function computeModelUsage(requests: readonly Request[]): ModelUsage[] {
+  const groups = new Map<string, Request[]>();
+  for (const request of requests) {
+    const bucket = groups.get(request.modelId);
+    if (bucket === undefined) groups.set(request.modelId, [request]);
+    else bucket.push(request);
+  }
+
+  return [...groups.entries()]
+    .map(([modelId, rows]) => ({
+      modelId,
+      requestCount: rows.length,
+      requestsWithUsage: rows.filter((row) => row.usage !== null).length,
+      tokenUsage: sumUsage(rows),
+      timing: computeModelTiming(rows),
+    }))
+    .sort(
+      (left, right) =>
+        right.requestCount - left.requestCount || left.modelId.localeCompare(right.modelId),
+    );
+}
+
+function computeModelTiming(requests: readonly Request[]): ModelTiming {
+  return {
+    totalElapsed: distribution(requests.map((request) => request.timing.totalElapsedMs)),
+    waitMs: distribution(requests.map((request) => request.waitMs)),
+  };
+}
+
+function computeTopSessions(requests: readonly Request[]): TopSession[] {
+  const counts = new Map<string, number>();
+  for (const request of requests) {
+    counts.set(request.sessionId, (counts.get(request.sessionId) ?? 0) + 1);
+  }
+  return [...counts.entries()]
+    .sort(([leftId, leftCount], [rightId, rightCount]) => {
+      const byCount = rightCount - leftCount;
+      return byCount !== 0 ? byCount : leftId.localeCompare(rightId);
+    })
+    .slice(0, TOP_SESSION_LIMIT)
+    .map(([sessionId, requestCount]) => ({ sessionId, requestCount }));
+}
+
+/**
+ * Timing distribution. `medianMs` is the conventional median (the mean of the
+ * two middle samples for an even count). `p90Ms` is nearest-rank: sort
+ * ascending and take index `ceil(0.9 * n) - 1`, which is defined and stable for
+ * any sample count, including fewer than ten samples.
+ */
+function distribution(values: readonly (number | null)[]): TimingDistribution {
+  const samples = values.filter(isFiniteNumber).sort((left, right) => left - right);
+  const count = samples.length;
+  if (count === 0) return { count: 0, medianMs: null, p90Ms: null };
+
+  return {
+    count,
+    medianMs: medianOfSorted(samples),
+    p90Ms: samples[Math.min(count - 1, Math.ceil(0.9 * count) - 1)] ?? null,
+  };
+}
+
+function medianOfSorted(samples: readonly number[]): number {
+  const middle = Math.floor(samples.length / 2);
+  if (samples.length % 2 === 0) {
+    const left = samples[middle - 1] ?? 0;
+    const right = samples[middle] ?? 0;
+    return (left + right) / 2;
+  }
+  return samples[middle] ?? 0;
+}
+
+/**
+ * Sum token counters across requests that reported them. Returns `null` when no
+ * request in the group carried usage at all (Class A-only data). A counter that
+ * no request reported contributes `0`.
+ */
+function sumUsage(requests: readonly Request[]): TokenTotals | null {
+  const usages = requests
+    .map((request) => request.usage)
+    .filter((usage): usage is TokenUsage => usage !== null);
+  if (usages.length === 0) return null;
+
+  const promptTokens = sumPresent(usages.map((usage) => usage.promptTokens));
+  const outputTokens = sumPresent(usages.map((usage) => usage.outputTokens));
+  let totalTokens = sumPresent(usages.map((usage) => usage.totalTokens));
+  if (totalTokens === null && promptTokens !== null && outputTokens !== null) {
+    totalTokens = promptTokens + outputTokens;
+  }
+
+  return {
+    promptTokens: promptTokens ?? 0,
+    outputTokens: outputTokens ?? 0,
+    totalTokens: totalTokens ?? 0,
+    cachedTokens: sumPresent(usages.map((usage) => usage.cachedTokens)) ?? 0,
+    reasoningTokens: sumPresent(usages.map((usage) => usage.reasoningTokens)) ?? 0,
+  };
+}
+
+function sumPresent(values: readonly (number | null)[]): number | null {
+  let total = 0;
+  let seen = false;
+  for (const value of values) {
+    if (value === null) continue;
+    total += value;
+    seen = true;
+  }
+  return seen ? total : null;
+}
+
+function utcDay(timestamp: number | null): string | null {
+  if (!isFiniteNumber(timestamp)) return null;
+  const date = new Date(timestamp);
+  if (Number.isNaN(date.getTime())) return null;
+  return date.toISOString().slice(0, 10);
+}
+
+function isFiniteNumber(value: number | null): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}

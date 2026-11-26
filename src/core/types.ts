@@ -1,0 +1,205 @@
+/**
+ * Normalized domain models for the core pipeline.
+ *
+ * Raw storage records (`src/adapter`) are normalized here, but any string that
+ * carries user-authored content stays branded as `Redactable`. Values of that
+ * type are internal to `src/core`; every outbound shape (API payload or export)
+ * is produced by `redact.ts` (DR-2, DR-3).
+ *
+ * No chat message bodies are retained at all: normalization deliberately drops
+ * `message`/`response` so there is nothing to leak downstream.
+ */
+
+import type { AdapterDiagnostic, AdapterStats } from "../adapter/types.ts";
+
+/** Current shape version for every exported payload. */
+export const CORE_FORMAT_VERSION = 1 as const;
+
+/**
+ * Free-form string carrying user content (session title, username, storage
+ * location, ...). It is intentionally branded so a plain string cannot be
+ * assigned to it by accident.
+ */
+export type Redactable = string & { readonly __redactable: unique symbol };
+
+/** Internal helper: re-tag a raw storage string as redactable content. */
+export function asRedactable(value: string): Redactable {
+  return value as Redactable;
+}
+
+/** Adapter diagnostics survive normalization unchanged inside sessions. */
+export type CoreDiagnostic = AdapterDiagnostic;
+
+/** Timing anchors captured for one request, in milliseconds. */
+export interface RequestTiming {
+  firstProgressMs: number | null;
+  totalElapsedMs: number | null;
+}
+
+/**
+ * Token counters for one request. `null` means the storage class that carried
+ * the request did not report that counter (Class A snapshots carry none).
+ */
+export interface TokenUsage {
+  promptTokens: number | null;
+  outputTokens: number | null;
+  totalTokens: number | null;
+  cachedTokens: number | null;
+  reasoningTokens: number | null;
+}
+
+/** A normalized session. `title`/locations/usernames remain redactable. */
+export interface Session {
+  id: string;
+  workspaceHash: string;
+  title: Redactable | null;
+  createdAt: number | null;
+  lastActivityAt: number | null;
+  initialLocation: Redactable | null;
+  requesterUsername: Redactable | null;
+  responderUsername: Redactable | null;
+  requestCount: number;
+  modelIds: string[];
+  hasTokenUsage: boolean;
+  diagnostics: CoreDiagnostic[];
+}
+
+/** A normalized request. Chat bodies are intentionally absent. */
+export interface Request {
+  id: string;
+  sessionId: string;
+  timestamp: number | null;
+  modelId: string;
+  timing: RequestTiming;
+  waitMs: number | null;
+  usage: TokenUsage | null;
+  vote: number | null;
+}
+
+/** Output of `normalizeScan`; raw-only and never exported directly. */
+export interface NormalizedScan {
+  sessions: Session[];
+  requests: Request[];
+  diagnostics: CoreDiagnostic[];
+  stats: AdapterStats;
+}
+
+/** Outbound session shape: every free-form string is already a placeholder. */
+export interface RedactedSession {
+  id: string;
+  workspaceHash: string;
+  title: string;
+  createdAt: number | null;
+  lastActivityAt: number | null;
+  initialLocation: string | null;
+  requesterUsername: string | null;
+  responderUsername: string | null;
+  requestCount: number;
+  modelIds: string[];
+  hasTokenUsage: boolean;
+  diagnostics: CoreDiagnostic[];
+}
+
+/** Outbound request shape. Numeric metrics are passthrough. */
+export interface RedactedRequest {
+  id: string;
+  sessionId: string;
+  timestamp: number | null;
+  modelId: string;
+  timing: RequestTiming;
+  waitMs: number | null;
+  usage: TokenUsage | null;
+  vote: number | null;
+}
+
+/** Numeric token sums for a group of requests. */
+export interface TokenTotals {
+  promptTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  cachedTokens: number;
+  reasoningTokens: number;
+}
+
+/**
+ * Timing distribution.
+ * `p90Ms` uses nearest-rank on the ascending sample (`ceil(0.9 * n)`), so it is
+ * well defined for any sample count including fewer than ten values.
+ */
+export interface TimingDistribution {
+  count: number;
+  medianMs: number | null;
+  p90Ms: number | null;
+}
+
+/** Distribution pair used per model, globally and per session. */
+export interface ModelTiming {
+  totalElapsed: TimingDistribution;
+  waitMs: TimingDistribution;
+}
+
+/** Per-model aggregate metrics. */
+export interface ModelUsage {
+  modelId: string;
+  requestCount: number;
+  requestsWithUsage: number;
+  tokenUsage: TokenTotals | null;
+  timing: ModelTiming;
+}
+
+/** One UTC day bucket. */
+export interface DailyRequestCount {
+  date: string;
+  requests: number;
+}
+
+/** A session ranked by request count. */
+export interface TopSession {
+  sessionId: string;
+  requestCount: number;
+}
+
+/** Aggregate dashboard metrics. All values are numeric or structural. */
+export interface AggregateMetrics {
+  totals: {
+    sessions: number;
+    requests: number;
+    activeDays: number;
+  };
+  daily: DailyRequestCount[];
+  models: ModelUsage[];
+  timing: ModelTiming;
+  topSessions: TopSession[];
+}
+
+/** Per-session metrics for the trajectory view. */
+export interface SessionMetrics {
+  sessionId: string;
+  requestCount: number;
+  modelIds: string[];
+  hasTokenUsage: boolean;
+  usage: TokenTotals | null;
+  timing: ModelTiming;
+  models: ModelUsage[];
+  daily: DailyRequestCount[];
+  activeDays: number;
+  firstRequestAt: number | null;
+  lastRequestAt: number | null;
+}
+
+/**
+ * The only shape exporters and the HTTP API receive. It is produced by
+ * `buildViewData`, which applies redaction to the normalized scan first.
+ */
+export interface ExportPayload {
+  formatVersion: typeof CORE_FORMAT_VERSION;
+  generatedAt: string;
+  sessions: RedactedSession[];
+  requests: RedactedRequest[];
+  metrics: AggregateMetrics;
+}
+
+/** Options for `buildViewData`; the clock is injectable for deterministic tests. */
+export interface BuildViewDataOptions {
+  generatedAt?: string | Date;
+}

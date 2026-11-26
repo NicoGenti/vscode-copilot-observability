@@ -1,0 +1,12 @@
+{
+  "__schemaVersion": 3,
+  "version": 3,
+  "customTitle": "<synthetic title>",
+  "requests": [
+    {
+      "requestId": "req-corrupt-1",
+      "message": { "text": "<synthetic prompt #3>" }
+    },
+    "not-an-object"
+  ]
+}

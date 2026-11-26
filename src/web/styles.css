@@ -1,0 +1,385 @@
+/*
+ * Apple-style glass design system for the local dashboard.
+ *
+ * Tailwind 4 is CSS-first: the `@theme inline` block exposes the glass tokens as
+ * utilities (`text-ink`, `bg-accent`, `border-hairline`, `rounded-glass`, …)
+ * while the `:root` block holds the literal values. `src/web/lib/tokens.ts`
+ * exports the same values so `test/web-tokens.test.ts` can measure WCAG
+ * contrast over the composited surfaces (DR-7) and assert this mirror.
+ *
+ * Dark is the only applied theme. The `.light-theme` block below is the
+ * reserved light palette: it exists in code but is never applied in v1 — no
+ * element ever receives that class.
+ *
+ * DR-4: no external URLs, fonts, images or analytics. The font stack is the
+ * operating system's.
+ */
+
+@import "tailwindcss";
+@source "./";
+
+@theme inline {
+  --color-glass-base: var(--glass-base);
+  --color-glass-panel: var(--glass-panel);
+  --color-glass-raised: var(--glass-raised);
+  --color-glass-input: var(--glass-input);
+  --color-glass-toast: var(--glass-toast);
+
+  --color-ink: var(--glass-text-primary);
+  --color-ink-soft: var(--glass-text-secondary);
+  --color-ink-muted: var(--glass-text-muted);
+  --color-ink-inverse: var(--glass-text-inverse);
+
+  --color-accent: var(--glass-accent);
+  --color-accent-soft: var(--glass-accent-text);
+  --color-danger: var(--glass-danger);
+  --color-success: var(--glass-success);
+  --color-warning: var(--glass-warning);
+
+  --color-hairline: var(--glass-border-hairline);
+  --color-control: var(--glass-border-control);
+  --color-focus-ring: var(--glass-focus-ring);
+
+  --radius-glass: 18px;
+  --radius-glass-sm: 12px;
+  --font-sans: system-ui, -apple-system, "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+
+  --shadow-glass: 0 18px 48px rgba(0, 0, 0, 0.45);
+  --shadow-glass-soft: 0 8px 24px rgba(0, 0, 0, 0.32);
+}
+
+/* Dark-first palette: applied by default on `:root` (DR-7). */
+:root {
+  color-scheme: dark;
+
+  --glass-base: #070910;
+  --glass-panel: rgba(20, 24, 34, 0.62);
+  --glass-raised: rgba(34, 40, 54, 0.72);
+  --glass-input: rgba(8, 10, 16, 0.72);
+  --glass-toast: rgba(26, 31, 43, 0.9);
+
+  --glass-text-primary: #f3f6fc;
+  --glass-text-secondary: #c9d2e0;
+  --glass-text-muted: #a4aec0;
+  --glass-text-inverse: #081018;
+
+  --glass-accent: #6f9dfb;
+  --glass-accent-text: #aac8ff;
+  --glass-danger: #ff9fa8;
+  --glass-success: #88dfb0;
+  --glass-warning: #ffd189;
+
+  --glass-border-hairline: rgba(255, 255, 255, 0.1);
+  --glass-border-control: rgba(255, 255, 255, 0.5);
+  --glass-focus-ring: #98bbff;
+
+  --glass-chart-bar: #7aa7ff;
+  --glass-chart-line: #b3a4ff;
+  --glass-chart-grid: rgba(255, 255, 255, 0.08);
+  --glass-chart-tooltip-bg: rgba(16, 20, 28, 0.94);
+}
+
+/*
+ * Reserved light palette (DR-7): defined in code, NOT exposed as a theme.
+ * `test/web-tokens.test.ts` asserts these values exist here. Nothing in the
+ * app adds `.light-theme`, so dark remains the only rendered theme.
+ */
+.light-theme {
+  color-scheme: light;
+
+  --glass-base: #eef1f7;
+  --glass-panel: rgba(255, 255, 255, 0.72);
+  --glass-raised: rgba(255, 255, 255, 0.88);
+  --glass-input: rgba(255, 255, 255, 0.95);
+  --glass-toast: rgba(255, 255, 255, 0.96);
+
+  --glass-text-primary: #0d1520;
+  --glass-text-secondary: #2c3a52;
+  --glass-text-muted: #46536e;
+  --glass-text-inverse: #ffffff;
+
+  --glass-accent: #1f5fd6;
+  --glass-accent-text: #17408f;
+  --glass-danger: #a11424;
+  --glass-success: #14633d;
+  --glass-warning: #7a4a00;
+
+  --glass-border-hairline: rgba(13, 21, 32, 0.14);
+  --glass-border-control: rgba(13, 21, 32, 0.5);
+  --glass-focus-ring: #1f5fd6;
+
+  --glass-chart-bar: #1f5fd6;
+  --glass-chart-line: #5b3ec8;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  min-height: 100%;
+}
+
+body {
+  min-height: 100vh;
+  background-color: var(--glass-base);
+  background-image:
+    radial-gradient(1100px 720px at 12% -10%, rgba(111, 157, 251, 0.16), transparent 62%),
+    radial-gradient(900px 620px at 92% 4%, rgba(179, 164, 255, 0.12), transparent 58%),
+    radial-gradient(760px 520px at 50% 118%, rgba(136, 223, 176, 0.08), transparent 64%);
+  background-attachment: fixed;
+  color: var(--glass-text-primary);
+  font-family: var(--font-sans, system-ui, -apple-system, "Segoe UI", sans-serif);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+::selection {
+  background: rgba(111, 157, 251, 0.4);
+  color: var(--glass-text-primary);
+}
+
+:focus-visible {
+  outline: 2px solid var(--glass-focus-ring);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+/* --------------------------------------------------------------- glass surfaces */
+
+.glass-panel {
+  background-color: var(--glass-panel);
+  border: 1px solid var(--glass-border-hairline);
+  border-radius: var(--radius-glass, 18px);
+  box-shadow: var(--shadow-glass, 0 18px 48px rgba(0, 0, 0, 0.45));
+  -webkit-backdrop-filter: blur(22px) saturate(140%);
+  backdrop-filter: blur(22px) saturate(140%);
+}
+
+.glass-raised {
+  background-color: var(--glass-raised);
+  border: 1px solid var(--glass-border-hairline);
+  border-radius: var(--radius-glass-sm, 12px);
+  box-shadow: var(--shadow-glass-soft, 0 8px 24px rgba(0, 0, 0, 0.32));
+  -webkit-backdrop-filter: blur(16px) saturate(135%);
+  backdrop-filter: blur(16px) saturate(135%);
+}
+
+.glass-input {
+  background-color: var(--glass-input);
+  border: 1px solid var(--glass-border-control);
+  border-radius: var(--radius-glass-sm, 12px);
+  color: var(--glass-text-primary);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+}
+
+.glass-input::placeholder {
+  color: var(--glass-text-muted);
+}
+
+/* -------------------------------------------------------------------- controls */
+
+.glass-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+  min-height: 2.25rem;
+  padding: 0.45rem 0.9rem;
+  border-radius: var(--radius-glass-sm, 12px);
+  border: 1px solid var(--glass-border-control);
+  background-color: var(--glass-raised);
+  color: var(--glass-text-primary);
+  font: inherit;
+  font-size: 0.875rem;
+  font-weight: 600;
+  line-height: 1.2;
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    transform 140ms ease;
+}
+
+.glass-button:hover:not(:disabled) {
+  background-color: var(--glass-panel);
+  border-color: var(--glass-focus-ring);
+}
+
+.glass-button:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.glass-button:disabled {
+  opacity: 0.52;
+  cursor: not-allowed;
+}
+
+.glass-button[data-variant="accent"] {
+  background-color: var(--glass-accent);
+  border-color: var(--glass-accent);
+  color: var(--glass-text-inverse);
+}
+
+.glass-button[data-variant="accent"]:hover:not(:disabled) {
+  background-color: var(--glass-accent-text);
+  border-color: var(--glass-accent-text);
+  color: var(--glass-text-inverse);
+}
+
+.glass-button[data-size="sm"] {
+  min-height: 1.9rem;
+  padding: 0.3rem 0.7rem;
+  font-size: 0.8rem;
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.15rem 0.55rem;
+  border-radius: 999px;
+  border: 1px solid var(--glass-border-hairline);
+  background-color: var(--glass-raised);
+  color: var(--glass-text-secondary);
+  font-size: 0.75rem;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.badge[data-tone="up"] {
+  border-color: rgba(136, 223, 176, 0.5);
+  color: var(--glass-success);
+}
+
+.badge[data-tone="down"] {
+  border-color: rgba(255, 159, 168, 0.5);
+  color: var(--glass-danger);
+}
+
+.badge[data-tone="accent"] {
+  border-color: rgba(111, 157, 251, 0.5);
+  color: var(--glass-accent-text);
+}
+
+/* Radix Tabs triggers. */
+.tabs-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 2.1rem;
+  padding: 0.35rem 0.95rem;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--glass-text-secondary);
+  font: inherit;
+  font-size: 0.875rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    color 140ms ease,
+    background-color 140ms ease,
+    border-color 140ms ease;
+}
+
+.tabs-trigger:hover {
+  color: var(--glass-text-primary);
+}
+
+.tabs-trigger[data-state="active"] {
+  background-color: var(--glass-raised);
+  border-color: var(--glass-border-control);
+  color: var(--glass-text-primary);
+}
+
+/* Toast / inline banner. */
+.toast {
+  border-left-width: 4px;
+  border-left-style: solid;
+}
+
+.toast[data-tone="error"] {
+  border-left-color: var(--glass-danger);
+}
+
+.toast[data-tone="success"] {
+  border-left-color: var(--glass-success);
+}
+
+.toast[data-tone="info"] {
+  border-left-color: var(--glass-focus-ring);
+}
+
+/* Timeline spine. */
+.timeline-item {
+  position: relative;
+  padding-left: 2.25rem;
+}
+
+.timeline-item::before {
+  content: "";
+  position: absolute;
+  left: 0.7rem;
+  top: 0;
+  bottom: -0.75rem;
+  width: 1px;
+  background: var(--glass-border-hairline);
+}
+
+.timeline-item:last-child::before {
+  display: none;
+}
+
+.timeline-dot {
+  position: absolute;
+  left: 0.25rem;
+  top: 1rem;
+  display: grid;
+  place-items: center;
+  width: 1rem;
+  height: 1rem;
+  border-radius: 999px;
+  border: 2px solid var(--glass-focus-ring);
+  background: var(--glass-base);
+  color: var(--glass-text-primary);
+  font-size: 0.55rem;
+  font-weight: 700;
+}
+
+/* ---------------------------------------------------------------- accessibility */
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  .glass-button:active:not(:disabled) {
+    transform: none;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .glass-panel,
+  .glass-raised,
+  .glass-input {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    background-color: var(--glass-base);
+  }
+}
+
+/* Thin, theme-matched scrollbars. */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--glass-border-control) transparent;
+}

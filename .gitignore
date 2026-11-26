@@ -1,0 +1,27 @@
+node_modules/
+dist/
+dist-*/
+coverage/
+*.tsbuildinfo
+*.log
+*.tgz
+
+# Local orchestrator/session state (kept out of the published repository)
+.context/
+plan/
+.opencode/
+
+# Local token files minted at server startup (never committed)
+*.token
+.token
+.token.*
+
+# Local environment
+.env
+.env.*
+!.env.example
+
+# OS junk
+.DS_Store
+Thumbs.db
+Desktop.ini

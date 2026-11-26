@@ -1,0 +1,25 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "lib": ["ES2023"],
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "allowImportingTsExtensions": true,
+    "noEmit": true,
+    "strict": true,
+    "skipLibCheck": true,
+    "verbatimModuleSyntax": true,
+    "forceConsistentCasingInFileNames": true,
+    "resolveJsonModule": true,
+    "types": ["node"]
+  },
+  "include": [
+    "src/adapter/**/*.ts",
+    "src/core/**/*.ts",
+    "src/server/**/*.ts",
+    "test/**/*.ts",
+    "vite.server.config.ts",
+    "vite.ui.config.ts"
+  ],
+  "exclude": ["node_modules", "dist-server", "dist-ui"]
+}
