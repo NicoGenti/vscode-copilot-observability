@@ -35,6 +35,8 @@ import type {
   NormalizedScan,
   RedactedRequest,
   RedactedSession,
+  Request,
+  Session,
   SessionMetrics,
 } from "../src/core/index.ts";
 
@@ -229,7 +231,10 @@ function metricsScan(): AdapterScanResult {
         requestId: "m-1",
         timestamp: DAY_ONE,
         modelId: "alpha",
-        result: { timings: { firstProgress: 10, totalElapsed: 100 }, ...usageMetadata(10, 5, 15, { cached: 1, reasoning: 2 }) },
+        result: {
+          timings: { firstProgress: 10, totalElapsed: 100 },
+          ...usageMetadata(10, 5, 15, { cached: 1, reasoning: 2 }),
+        },
         timeSpentWaiting: 5,
       }),
       rawRequest({
@@ -354,10 +359,10 @@ test("tolerates partial records and preserves adapter diagnostics per session", 
   assert.equal(first.requests[0].timestamp, null);
   assert.equal(first.requests[0].modelId, "unknown-model");
   assert.equal(first.requests[0].usage, null);
-  assert.deepEqual(
-    first.sessions[0].diagnostics.map((diagnostic) => diagnostic.code).sort(),
-    ["file-read-error", "missing-request-field"],
-  );
+  assert.deepEqual(first.sessions[0].diagnostics.map((diagnostic) => diagnostic.code).sort(), [
+    "file-read-error",
+    "missing-request-field",
+  ]);
   assert.equal(first.diagnostics.length, 2);
 });
 
@@ -455,6 +460,269 @@ test("uses nearest-rank p90 for fewer than ten samples", () => {
   const normalized = normalizeScan(smallSampleScan());
   const metrics = computeMetrics(normalized.sessions, normalized.requests);
   assert.deepEqual(metrics.timing.totalElapsed, { count: 3, medianMs: 20, p90Ms: 30 });
+});
+
+// ---------------------------------------------------------------------------
+// Card 003 Phase 1: pre-aggregation window and project filters
+// ---------------------------------------------------------------------------
+
+const FILTER_ALPHA_SESSION = "f1111111-1111-4111-8111-111111111111";
+const FILTER_BETA_SESSION = "f2222222-2222-4222-8222-222222222222";
+const FILTER_NULL_PROJECT_SESSION = "f3333333-3333-4333-8333-333333333333";
+
+function filterSession(
+  overrides: Partial<Session> &
+    Pick<Session, "id" | "projectPath" | "createdAt" | "lastActivityAt">,
+): Session {
+  return {
+    workspaceHash: "filter",
+    title: null,
+    initialLocation: null,
+    requesterUsername: null,
+    responderUsername: null,
+    requestCount: 0,
+    modelIds: [],
+    hasTokenUsage: false,
+    tokenTotal: null,
+    parentId: null,
+    childIds: [],
+    diagnostics: [],
+    ...overrides,
+  };
+}
+
+function filterRequest(
+  overrides: Partial<Request> & Pick<Request, "id" | "sessionId" | "timestamp">,
+): Request {
+  return {
+    modelId: "filter-model",
+    timing: { firstProgressMs: null, totalElapsedMs: null },
+    waitMs: null,
+    usage: null,
+    vote: null,
+    ...overrides,
+  };
+}
+
+/**
+ * Fixed synthetic fixture: two project groups on two UTC days plus a
+ * `(no project)` session whose activity straddles the first window edge.
+ */
+function filterFixture(): { sessions: Session[]; requests: Request[] } {
+  const sessions = [
+    filterSession({
+      id: FILTER_ALPHA_SESSION,
+      projectPath: "C:\\Work\\Alpha\\",
+      createdAt: DAY_ONE,
+      lastActivityAt: DAY_ONE + 1_000,
+      requestCount: 2,
+      modelIds: ["filter-alpha"],
+    }),
+    filterSession({
+      id: FILTER_BETA_SESSION,
+      projectPath: "C:\\Work\\Beta",
+      createdAt: DAY_TWO,
+      lastActivityAt: DAY_TWO + 1_000,
+      requestCount: 1,
+      modelIds: ["filter-beta"],
+    }),
+    filterSession({
+      id: FILTER_NULL_PROJECT_SESSION,
+      projectPath: null,
+      createdAt: DAY_ONE + 500,
+      lastActivityAt: DAY_ONE + 1_500,
+      requestCount: 1,
+      modelIds: ["filter-none"],
+    }),
+  ];
+
+  const requests = [
+    filterRequest({
+      id: "filter-a1",
+      sessionId: FILTER_ALPHA_SESSION,
+      timestamp: DAY_ONE,
+      modelId: "filter-alpha",
+      timing: { firstProgressMs: 1, totalElapsedMs: 100 },
+    }),
+    filterRequest({
+      id: "filter-a2",
+      sessionId: FILTER_ALPHA_SESSION,
+      timestamp: DAY_ONE + 1_000,
+      modelId: "filter-alpha",
+      timing: { firstProgressMs: 2, totalElapsedMs: 200 },
+    }),
+    filterRequest({
+      id: "filter-b1",
+      sessionId: FILTER_BETA_SESSION,
+      timestamp: DAY_TWO,
+      modelId: "filter-beta",
+      timing: { firstProgressMs: 3, totalElapsedMs: 300 },
+    }),
+    filterRequest({
+      id: "filter-n1",
+      sessionId: FILTER_NULL_PROJECT_SESSION,
+      timestamp: DAY_ONE + 1_500,
+      modelId: "filter-none",
+      timing: { firstProgressMs: 4, totalElapsedMs: 400 },
+    }),
+  ];
+
+  return { sessions, requests };
+}
+
+test("computeMetrics without filter bounds is the unchanged baseline", () => {
+  const { sessions, requests } = filterFixture();
+  const baseline = computeMetrics(sessions, requests);
+
+  assert.deepEqual(baseline, computeMetrics(sessions, requests, {}));
+  assert.deepEqual(
+    baseline,
+    computeMetrics(sessions, requests, {
+      fromMs: undefined,
+      toMs: undefined,
+      projectKeys: undefined,
+    }),
+  );
+  assert.deepEqual(
+    baseline,
+    computeMetrics(sessions, requests, { projectKeys: new Set<string>() }),
+  );
+  assert.deepEqual(baseline.totals, { sessions: 3, requests: 4, activeDays: 2 });
+});
+
+test("computeMetrics applies an inclusive window to sessions and requests before aggregation", () => {
+  const { sessions, requests } = filterFixture();
+  const metrics = computeMetrics(sessions, requests, {
+    fromMs: DAY_ONE,
+    toMs: DAY_ONE + 1_000,
+  });
+
+  assert.deepEqual(metrics.totals, { sessions: 2, requests: 2, activeDays: 1 });
+  assert.deepEqual(metrics.daily, [{ date: "2024-10-27", requests: 2 }]);
+  assert.deepEqual(
+    metrics.models.map((model) => model.modelId),
+    ["filter-alpha"],
+  );
+  assert.deepEqual(metrics.topSessions, [{ sessionId: FILTER_ALPHA_SESSION, requestCount: 2 }]);
+  assert.deepEqual(metrics.timing.totalElapsed, { count: 2, medianMs: 150, p90Ms: 200 });
+});
+
+test("computeMetrics filters both sessions and their requests by project group key", () => {
+  const { sessions, requests } = filterFixture();
+
+  // Keys arrive already folded; the session path itself may still carry a
+  // trailing separator and a different drive-letter case.
+  const alpha = computeMetrics(sessions, requests, {
+    projectKeys: new Set(["c:\\work\\alpha"]),
+  });
+  assert.deepEqual(alpha.totals, { sessions: 1, requests: 2, activeDays: 1 });
+  assert.deepEqual(alpha.topSessions, [{ sessionId: FILTER_ALPHA_SESSION, requestCount: 2 }]);
+
+  const noProject = computeMetrics(sessions, requests, {
+    projectKeys: new Set(["(no project)"]),
+  });
+  assert.deepEqual(noProject.totals, { sessions: 1, requests: 1, activeDays: 1 });
+  assert.deepEqual(noProject.topSessions, [
+    { sessionId: FILTER_NULL_PROJECT_SESSION, requestCount: 1 },
+  ]);
+});
+
+test("computeMetrics combines window and project filters", () => {
+  const { sessions, requests } = filterFixture();
+  const metrics = computeMetrics(sessions, requests, {
+    fromMs: DAY_TWO,
+    toMs: DAY_TWO + 1_000,
+    projectKeys: new Set(["c:\\work\\beta"]),
+  });
+
+  assert.deepEqual(metrics.totals, { sessions: 1, requests: 1, activeDays: 1 });
+  assert.deepEqual(metrics.daily, [{ date: "2024-10-28", requests: 1 }]);
+  assert.deepEqual(metrics.topSessions, [{ sessionId: FILTER_BETA_SESSION, requestCount: 1 }]);
+});
+
+test("computeMetrics window boundaries are inclusive on both ends", () => {
+  const { sessions, requests } = filterFixture();
+  const metrics = computeMetrics(sessions, requests, {
+    fromMs: DAY_ONE + 1_000,
+    toMs: DAY_ONE + 1_000,
+    projectKeys: new Set(["c:\\work\\alpha"]),
+  });
+
+  assert.deepEqual(metrics.totals, { sessions: 1, requests: 1, activeDays: 1 });
+  assert.deepEqual(metrics.topSessions, [{ sessionId: FILTER_ALPHA_SESSION, requestCount: 1 }]);
+});
+
+test("computeMetrics returns zeroed aggregates when the window matches nothing", () => {
+  const { sessions, requests } = filterFixture();
+  const metrics = computeMetrics(sessions, requests, {
+    fromMs: DAY_TWO + 2_000,
+    toMs: DAY_TWO + 3_000,
+  });
+
+  assert.deepEqual(metrics.totals, { sessions: 0, requests: 0, activeDays: 0 });
+  assert.deepEqual(metrics.daily, []);
+  assert.deepEqual(metrics.models, []);
+  assert.deepEqual(metrics.topSessions, []);
+  assert.deepEqual(metrics.timing.totalElapsed, { count: 0, medianMs: null, p90Ms: null });
+  assert.deepEqual(metrics.timing.waitMs, { count: 0, medianMs: null, p90Ms: null });
+});
+
+test("null session endpoints are unbounded; a null request timestamp needs an unbounded window", () => {
+  const sessions = [
+    filterSession({
+      id: "filter-null-both",
+      projectPath: null,
+      createdAt: null,
+      lastActivityAt: null,
+    }),
+    filterSession({
+      id: "filter-null-start",
+      projectPath: null,
+      createdAt: null,
+      lastActivityAt: DAY_ONE + 500,
+    }),
+    filterSession({
+      id: "filter-null-end",
+      projectPath: null,
+      createdAt: DAY_ONE + 500,
+      lastActivityAt: null,
+    }),
+  ];
+  const requests = [
+    filterRequest({ id: "filter-null-ts", sessionId: "filter-null-both", timestamp: null }),
+    filterRequest({
+      id: "filter-known-ts",
+      sessionId: "filter-null-start",
+      timestamp: DAY_ONE + 500,
+    }),
+  ];
+
+  // No bound: timestamp-less requests still count in totals (but not in daily).
+  assert.deepEqual(computeMetrics(sessions, requests).totals, {
+    sessions: 3,
+    requests: 2,
+    activeDays: 1,
+  });
+
+  // Bounded window: null endpoints are open, so no session is provably outside;
+  // the timestamp-less request has no place in a bounded window.
+  assert.deepEqual(
+    computeMetrics(sessions, requests, {
+      fromMs: DAY_ONE,
+      toMs: DAY_ONE + 1_000,
+    }).totals,
+    { sessions: 3, requests: 1, activeDays: 1 },
+  );
+
+  // A known end before the window excludes `filter-null-start`; an unknown end
+  // keeps `filter-null-end`; no request falls inside this later window.
+  const later = computeMetrics(sessions, requests, {
+    fromMs: DAY_TWO,
+    toMs: DAY_TWO + 1_000,
+  });
+  assert.equal(later.totals.sessions, 2);
+  assert.equal(later.totals.requests, 0);
+  assert.equal(later.totals.activeDays, 0);
 });
 
 test("computes per-session trajectory metrics and handles zero-request sessions", () => {
@@ -797,7 +1065,9 @@ function linkScan(): AdapterScanResult {
         workspace: { id: CLI_PARENT },
         eventsPresent: true,
         eventCount: 1,
-        events: [{ id: "evt-parent-tool", type: "tool.start", data: { toolCallId: "tool-parent" } }],
+        events: [
+          { id: "evt-parent-tool", type: "tool.start", data: { toolCallId: "tool-parent" } },
+        ],
       },
     ],
     stores: {
@@ -1209,10 +1479,7 @@ test("census-shaped Class B rows yield numeric Tokens and Wait end to end", asyn
 
   try {
     await mkdir(dirname(destination), { recursive: true });
-    await copyFile(
-      join(FIXTURES_ROOT, "schema-v3-class-b-census-usage.jsonl"),
-      destination,
-    );
+    await copyFile(join(FIXTURES_ROOT, "schema-v3-class-b-census-usage.jsonl"), destination);
 
     const scan = await scanVsCodeStorage({ root: treeRoot });
     const normalized = normalizeScan(scan);
@@ -1224,9 +1491,7 @@ test("census-shaped Class B rows yield numeric Tokens and Wait end to end", asyn
     assert.equal(session?.hasTokenUsage, true);
     assert.equal(session?.tokenTotal, 480);
 
-    const byRequestId = new Map(
-      normalized.requests.map((request) => [request.id, request]),
-    );
+    const byRequestId = new Map(normalized.requests.map((request) => [request.id, request]));
     const first = byRequestId.get("req-census-1");
     assert.ok(first);
     assert.equal(first.waitMs, 42);
@@ -1572,13 +1837,10 @@ test("recommendations are deterministic fact/hypothesis rows with aggregate evid
 });
 
 test("recommendations cover zero usage and stay null-safe on an empty session", () => {
-  const zeroUsage = evaluateRecommendations(
-    redactedSession({ requestCount: 2 }),
-    [
-      redactedRequest({ id: "u-1", usage: null }),
-      redactedRequest({ id: "u-2", timestamp: DAY_ONE + 1000, usage: null }),
-    ],
-  );
+  const zeroUsage = evaluateRecommendations(redactedSession({ requestCount: 2 }), [
+    redactedRequest({ id: "u-1", usage: null }),
+    redactedRequest({ id: "u-2", timestamp: DAY_ONE + 1000, usage: null }),
+  ]);
   assert.deepEqual(
     zeroUsage.filter((row) => row.kind === "fact").map((row) => row.label),
     ["No token usage recorded"],
@@ -1813,9 +2075,7 @@ test("Markdown export leaves Windows project paths unescaped", () => {
         },
       ],
     });
-    const markdown = exportMarkdown(
-      buildViewData(normalized, { generatedAt: FIXED_GENERATED_AT }),
-    );
+    const markdown = exportMarkdown(buildViewData(normalized, { generatedAt: FIXED_GENERATED_AT }));
     assert.ok(markdown.includes("C:\\work\\windows-project"));
     assert.equal(markdown.includes("C:\\\\work"), false, "backslashes must not double");
   } finally {

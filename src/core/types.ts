@@ -178,6 +178,20 @@ export interface TopSession {
   requestCount: number;
 }
 
+/**
+ * Optional pre-aggregation filter for `computeMetrics`.
+ *
+ * `fromMs`/`toMs` are inclusive epoch-ms bounds; an absent bound is open.
+ * `projectKeys` holds case-folded project group keys using the same fold as the
+ * server's `projectGroupKey`, including the synthetic `(no project)` key. An
+ * absent or empty set means "no project filter".
+ */
+export interface MetricsFilter {
+  fromMs?: number;
+  toMs?: number;
+  projectKeys?: ReadonlySet<string>;
+}
+
 /** Aggregate dashboard metrics. All values are numeric or structural. */
 export interface AggregateMetrics {
   totals: {
@@ -249,4 +263,9 @@ export interface ExportPayload {
 /** Options for `buildViewData`; the clock is injectable for deterministic tests. */
 export interface BuildViewDataOptions {
   generatedAt?: string | Date;
+  /**
+   * Optional pre-aggregation filter for the `metrics` block. Redaction is
+   * unaffected: the filter only narrows which normalized records are counted.
+   */
+  metricsFilter?: MetricsFilter;
 }

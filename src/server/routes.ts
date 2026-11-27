@@ -36,12 +36,15 @@ import {
   exportHtml,
   exportJson,
   exportMarkdown,
+  foldProjectPath,
+  NO_PROJECT_KEY,
   runScan,
 } from "../core/index.ts";
 import type {
   ExportPayload,
   GuardrailRow,
   GuardrailThresholds,
+  MetricsFilter,
   NormalizedScan,
   RedactedSession,
 } from "../core/index.ts";
@@ -55,6 +58,7 @@ const MAX_BODY_BYTES = 1024 * 1024;
 const DEFAULT_PAGE_SIZE = 50;
 const MAX_PAGE_SIZE = 500;
 const UI_MOUNT = "/ui/";
+const DAY_MS = 86_400_000;
 
 /** Runtime dependencies of the request handler. */
 export interface RouteContext {
@@ -92,18 +96,134 @@ const SESSION_SORT_KEYS = [
 type SessionSort = (typeof SESSION_SORT_KEYS)[number];
 type SortDirection = "asc" | "desc";
 
-/** Group key for sessions whose project path could not be resolved. */
-const NO_PROJECT_KEY = "(no project)";
-
 /**
  * Shared project-group key (card 002 H3): case-folded for grouping/filtering
  * ONLY, with trailing `\`/`/` stripped. The display path stays the first-seen
- * spelling of a group, and a stored `projectPath` is never mutated. Used by
- * both `/api/groups` keys and the `?project=` comparison so a Windows folder
- * written with a different drive-letter case lands in one group.
+ * spelling of a group, and a stored `projectPath` is never mutated. Delegates
+ * to core's canonical {@link foldProjectPath} (card 003 F1), so `/api/groups`
+ * keys, the `?project=` comparison and the core metrics filter share one fold.
  */
 export function projectGroupKey(projectPath: string): string {
-  return projectPath.trim().replace(/[\\/]+$/, "").toLowerCase();
+  return foldProjectPath(projectPath);
+}
+
+/**
+ * Accepted ISO-8601 bound shapes for `/api/metrics?from=&to=`: a UTC date, or a
+ * date with a time and an optional `Z`/numeric offset. Anything else (including
+ * `Date.parse` leniency such as `2024`, `Mar 5 2024`, or a rolled-over calendar
+ * date like `2024-02-30`) is rejected.
+ */
+const ISO_BOUND_PATTERN =
+  /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(Z|[+-]\d{2}:\d{2})?)?$/;
+
+/** Parsed `/api/metrics` filter, or the structural error code to return. */
+type MetricsFilterResult =
+  | { ok: true; filter: MetricsFilter }
+  | { ok: false; error: "invalid_from" | "invalid_to" | "invalid_from_to" };
+
+/**
+ * Parse `from`, `to` and repeated `project=` for `/api/metrics`.
+ *
+ * - `from`/`to` are inclusive. A pure UTC date means the whole UTC day: `from`
+ *   is its 00:00:00.000 and `to` its 23:59:59.999. A date-time keeps its exact
+ *   instant (a missing offset is read as UTC).
+ * - Repeated `project=` values are collected into a case-folded set; empty
+ *   entries are ignored (DR-11) and an empty result means no project filter.
+ */
+function parseMetricsFilter(params: URLSearchParams): MetricsFilterResult {
+  let fromMs: number | undefined;
+  let toMs: number | undefined;
+
+  const fromRaw = params.get("from");
+  if (fromRaw !== null) {
+    const parsed = parseIsoBound(fromRaw, "start");
+    if (parsed === null) return { ok: false, error: "invalid_from" };
+    fromMs = parsed;
+  }
+
+  const toRaw = params.get("to");
+  if (toRaw !== null) {
+    const parsed = parseIsoBound(toRaw, "end");
+    if (parsed === null) return { ok: false, error: "invalid_to" };
+    toMs = parsed;
+  }
+
+  if (fromMs !== undefined && toMs !== undefined && fromMs > toMs) {
+    return { ok: false, error: "invalid_from_to" };
+  }
+
+  return { ok: true, filter: { fromMs, toMs, projectKeys: parseProjectKeys(params) } };
+}
+
+/**
+ * Parse a single inclusive bound. `edge` decides whether a pure date resolves to
+ * the start or the end of its UTC day; an explicit time always keeps its
+ * instant. Calendar ranges are checked explicitly so invalid days never roll
+ * over silently.
+ */
+function parseIsoBound(raw: string, edge: "start" | "end"): number | null {
+  const match = ISO_BOUND_PATTERN.exec(raw);
+  if (match === null) return null;
+
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12) return null;
+  if (day < 1 || day > daysInUtcMonth(year, month)) return null;
+
+  const hourText = match[4];
+  if (hourText === undefined) {
+    const startOfDay = Date.parse(raw);
+    if (!Number.isFinite(startOfDay)) return null;
+    return edge === "start" ? startOfDay : startOfDay + DAY_MS - 1;
+  }
+
+  const hour = Number(hourText);
+  const minute = Number(match[5]);
+  const second = match[6] === undefined ? 0 : Number(match[6]);
+  if (hour > 23 || minute > 59 || second > 59) return null;
+
+  const zone = match[8];
+  if (zone !== undefined && zone !== "Z") {
+    const offsetHours = Number(zone.slice(1, 3));
+    const offsetMinutes = Number(zone.slice(4, 6));
+    // ISO 8601 caps numeric UTC offsets at ±14:00 (card 003 F13).
+    if (offsetHours > 14 || offsetMinutes > 59) return null;
+    if (offsetHours === 14 && offsetMinutes > 0) return null;
+  }
+
+  // A time without an explicit offset is UTC by contract (not host-local).
+  const normalized = zone === undefined ? `${raw}Z` : raw;
+  const parsed = Date.parse(normalized);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function daysInUtcMonth(year: number, month: number): number {
+  if (month === 2) {
+    const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+    return leap ? 29 : 28;
+  }
+  const days = [31, 0, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  return days[month - 1] ?? 0;
+}
+
+/**
+ * Repeated `project=` -> case-folded group keys. Values are never split on
+ * commas: a Windows path may legitimately contain one, so repeated params are
+ * the only union syntax. Empty entries are ignored (DR-11). `(no project)` is
+ * preserved verbatim so core can match sessions with no resolved folder.
+ */
+function parseProjectKeys(params: URLSearchParams): Set<string> | undefined {
+  const values = params.getAll("project");
+  if (values.length === 0) return undefined;
+
+  const keys = new Set<string>();
+  for (const value of values) {
+    const trimmed = value.trim();
+    if (trimmed.length === 0) continue;
+    keys.add(trimmed === NO_PROJECT_KEY ? NO_PROJECT_KEY : projectGroupKey(trimmed));
+  }
+  return keys.size === 0 ? undefined : keys;
 }
 
 /** Guardrail budget query parameters (`?gr.<budget>=`). */
@@ -118,7 +238,6 @@ interface GroupSummary {
   lastActivityAt: number | null;
   sessionIds: string[];
 }
-
 
 /**
  * Sign the session cookie value: HMAC-SHA256 with the one-time token as key over
@@ -332,9 +451,19 @@ async function handleApi(
       sendMethodNotAllowed(response);
       return;
     }
+    const url = new URL(request.url ?? "/", "http://localhost");
+    const parsedFilter = parseMetricsFilter(url.searchParams);
+    if (!parsedFilter.ok) {
+      // Parameter name + reason only: never echo the supplied value (DR-2).
+      sendJson(response, 400, { error: parsedFilter.error });
+      return;
+    }
     // The scan-diagnostic summary rides the existing metrics route (DR-6: no
-    // new public surface); it is redacted by `buildViewData` already.
-    const payload = buildViewData(context.normalized);
+    // new public surface); it is redacted by `buildViewData` already. The filter
+    // narrows only which normalized records are aggregated (DR-3: same gate).
+    const payload = buildViewData(context.normalized, {
+      metricsFilter: parsedFilter.filter,
+    });
     sendJson(response, 200, { ...payload.metrics, scanDiagnostics: payload.scanDiagnostics });
     return;
   }
@@ -358,7 +487,12 @@ function handleSessionsList(
 ): void {
   const url = new URL(request.url ?? "/", "http://localhost");
   const page = clampInteger(url.searchParams.get("page"), 1, 1, Number.MAX_SAFE_INTEGER);
-  const pageSize = clampInteger(url.searchParams.get("pageSize"), DEFAULT_PAGE_SIZE, 1, MAX_PAGE_SIZE);
+  const pageSize = clampInteger(
+    url.searchParams.get("pageSize"),
+    DEFAULT_PAGE_SIZE,
+    1,
+    MAX_PAGE_SIZE,
+  );
 
   const sortParam = url.searchParams.get("sort");
   const directionParam = url.searchParams.get("direction");
@@ -617,7 +751,8 @@ function orient(value: number, direction: SortDirection): number {
 function buildGroups(sessions: readonly RedactedSession[]): GroupSummary[] {
   const groups = new Map<string, GroupSummary>();
   for (const session of sessions) {
-    const key = session.projectPath === null ? NO_PROJECT_KEY : projectGroupKey(session.projectPath);
+    const key =
+      session.projectPath === null ? NO_PROJECT_KEY : projectGroupKey(session.projectPath);
     const existing = groups.get(key);
     if (existing === undefined) {
       groups.set(key, {
@@ -667,9 +802,7 @@ function parseGuardrailBudgets(params: URLSearchParams): Partial<GuardrailThresh
 }
 
 /** Effective budgets: valid query values, otherwise the core defaults. */
-function resolveGuardrailThresholds(
-  budgets: Partial<GuardrailThresholds>,
-): GuardrailThresholds {
+function resolveGuardrailThresholds(budgets: Partial<GuardrailThresholds>): GuardrailThresholds {
   return {
     tokensTotal: budgets.tokensTotal ?? DEFAULT_GUARDRAILS.tokensTotal,
     elapsedMinutes: budgets.elapsedMinutes ?? DEFAULT_GUARDRAILS.elapsedMinutes,
@@ -689,7 +822,6 @@ function maxNullable(left: number | null, right: number | null): number | null {
   if (right === null) return left;
   return Math.max(left, right);
 }
-
 
 async function handleExport(
   context: RouteContext,
@@ -741,14 +873,20 @@ async function handleExport(
     payload = buildViewData({
       ...context.normalized,
       sessions: [session],
-      requests: context.normalized.requests.filter((candidate) => candidate.sessionId === sessionId),
+      requests: context.normalized.requests.filter(
+        (candidate) => candidate.sessionId === sessionId,
+      ),
     });
   } else {
     payload = buildViewData(context.normalized);
   }
 
   const body =
-    format === "html" ? exportHtml(payload) : format === "markdown" ? exportMarkdown(payload) : exportJson(payload);
+    format === "html"
+      ? exportHtml(payload)
+      : format === "markdown"
+        ? exportMarkdown(payload)
+        : exportJson(payload);
   const contentType =
     format === "html"
       ? "text/html; charset=utf-8"

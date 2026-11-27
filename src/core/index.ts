@@ -10,7 +10,9 @@ export * from "./types.ts";
 export { normalizeScan } from "./normalize.ts";
 export { runScan } from "./scan.ts";
 export type { RunScanOptions } from "./scan.ts";
+export type { MetricsSession } from "./metrics.ts";
 export { computeMetrics, computeSessionMetrics, computeSessionTokenTotals } from "./metrics.ts";
+export { NO_PROJECT_KEY, foldProjectPath, sessionProjectKey } from "./project.ts";
 export {
   buildContextGrowthSeries,
   buildTokenDistributionSeries,

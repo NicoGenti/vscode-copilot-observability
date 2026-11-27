@@ -39,9 +39,7 @@
 import { createHmac, randomBytes } from "node:crypto";
 
 import { computeMetrics } from "./metrics.ts";
-import {
-  CORE_FORMAT_VERSION,
-} from "./types.ts";
+import { CORE_FORMAT_VERSION } from "./types.ts";
 import type {
   BuildViewDataOptions,
   CoreDiagnostic,
@@ -140,13 +138,7 @@ const STRUCTURAL_STRING_KEYS = new Set([
  * `copilot/claude-sonnet-4` legitimately contain `/`), so they are not
  * constrained by the child-id shape.
  */
-const STRUCTURAL_ID_KEYS = new Set([
-  "id",
-  "sessionId",
-  "requestId",
-  "parentId",
-  "childIds",
-]);
+const STRUCTURAL_ID_KEYS = new Set(["id", "sessionId", "requestId", "parentId", "childIds"]);
 
 const STRUCTURAL_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
 
@@ -187,9 +179,7 @@ export function redactSession(session: Session): RedactedSession {
     createdAt: session.createdAt,
     lastActivityAt: session.lastActivityAt,
     initialLocation:
-      session.initialLocation === null
-        ? null
-        : redactText(session.initialLocation, "location"),
+      session.initialLocation === null ? null : redactText(session.initialLocation, "location"),
     requesterUsername:
       session.requesterUsername === null ? null : redactText(session.requesterUsername, "user"),
     responderUsername:
@@ -238,12 +228,17 @@ export function buildViewData(
   normalized: NormalizedScan,
   options: BuildViewDataOptions = {},
 ): ExportPayload {
+  // Redact before aggregating so the metrics project filter folds the SAME
+  // project path the API emits: `/api/metrics?project=` and
+  // `/api/sessions?project=` agree under every `showProjectPaths` posture
+  // (card 003 F1). Numeric aggregates are unchanged; redaction is not moved.
+  const sessions = normalized.sessions.map(redactSession);
   return {
     formatVersion: CORE_FORMAT_VERSION,
     generatedAt: resolveGeneratedAt(options.generatedAt),
-    sessions: normalized.sessions.map(redactSession),
+    sessions,
     requests: normalized.requests.map(redactRequest),
-    metrics: computeMetrics(normalized.sessions, normalized.requests),
+    metrics: computeMetrics(sessions, normalized.requests, options.metricsFilter),
     scanDiagnostics: summarizeScanDiagnostics(normalized.diagnostics),
   };
 }
@@ -257,9 +252,7 @@ export function buildViewData(
  * when no session owns the file. The file reference is masked here (a
  * `location <hash>` placeholder), so the payload never carries a raw path.
  */
-function summarizeScanDiagnostics(
-  diagnostics: readonly CoreDiagnostic[],
-): ScanDiagnosticSummary[] {
+function summarizeScanDiagnostics(diagnostics: readonly CoreDiagnostic[]): ScanDiagnosticSummary[] {
   const buckets = new Map<string, ScanDiagnosticSummary>();
   for (const diagnostic of diagnostics) {
     const maskedFile = redactText(diagnostic.file, "location");

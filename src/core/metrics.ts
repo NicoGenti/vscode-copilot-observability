@@ -7,9 +7,11 @@
  * become NaN/Infinity.
  */
 
+import { sessionProjectKey } from "./project.ts";
 import type {
   AggregateMetrics,
   DailyRequestCount,
+  MetricsFilter,
   ModelTiming,
   ModelUsage,
   Request,
@@ -24,23 +26,124 @@ import type {
 
 const TOP_SESSION_LIMIT = 5;
 
-/** Aggregate dashboard metrics. */
+/**
+ * The session fields the aggregate filter reads. Structural on purpose: the
+ * outbound `RedactedSession` satisfies it too, so metrics can filter the SAME
+ * redacted project path the API emits (card 003 F1).
+ */
+export type MetricsSession = Pick<
+  Session,
+  "id" | "projectPath" | "createdAt" | "lastActivityAt"
+>;
+
+/**
+ * Aggregate dashboard metrics.
+ *
+ * When `filter` supplies bounds, both sessions and requests are narrowed BEFORE
+ * any aggregate is computed, so `totals`, `daily`, `models`, `timing` and
+ * `topSessions` all describe the same filtered sets. With no filter (the
+ * default) the input arrays are used as-is and behavior is byte-compatible with
+ * the pre-filter implementation.
+ */
 export function computeMetrics(
-  sessions: readonly Session[],
+  sessions: readonly MetricsSession[],
   requests: readonly Request[],
+  filter: MetricsFilter = {},
 ): AggregateMetrics {
-  const daily = computeDaily(requests);
+  const { fromMs, toMs, projectKeys } = filter;
+  const hasWindow = fromMs !== undefined || toMs !== undefined;
+  const matchedSessionIds = projectSessionIds(sessions, projectKeys);
+
+  const filteredSessions =
+    !hasWindow && matchedSessionIds === undefined
+      ? sessions
+      : sessions.filter(
+          (session) =>
+            (matchedSessionIds === undefined || matchedSessionIds.has(session.id)) &&
+            (!hasWindow || sessionInWindow(session, fromMs, toMs)),
+        );
+
+  const filteredRequests =
+    !hasWindow && matchedSessionIds === undefined
+      ? requests
+      : requests.filter(
+          (request) =>
+            (matchedSessionIds === undefined || matchedSessionIds.has(request.sessionId)) &&
+            (!hasWindow || requestInWindow(request, fromMs, toMs)),
+        );
+
+  const daily = computeDaily(filteredRequests);
   return {
     totals: {
-      sessions: sessions.length,
-      requests: requests.length,
+      sessions: filteredSessions.length,
+      requests: filteredRequests.length,
       activeDays: daily.length,
     },
     daily,
-    models: computeModelUsage(requests),
-    timing: computeModelTiming(requests),
-    topSessions: computeTopSessions(requests),
+    models: computeModelUsage(filteredRequests),
+    timing: computeModelTiming(filteredRequests),
+    topSessions: computeTopSessions(filteredRequests),
   };
+}
+
+/**
+ * Session ids whose project group key is in `projectKeys`.
+ *
+ * `undefined` means "no project filter" (absent or empty set). The fold is the
+ * shared {@link sessionProjectKey} (card 003 F1), so a Windows path sent with
+ * any drive-letter case selects one group and metrics cannot drift from the
+ * server's `/api/groups` + `/api/sessions?project=` keys. Sessions with no
+ * project path belong to `(no project)` and match only when that synthetic key
+ * is selected.
+ */
+function projectSessionIds(
+  sessions: readonly MetricsSession[],
+  projectKeys: ReadonlySet<string> | undefined,
+): Set<string> | undefined {
+  if (projectKeys === undefined || projectKeys.size === 0) return undefined;
+  const ids = new Set<string>();
+  for (const session of sessions) {
+    if (projectKeys.has(sessionProjectKey(session.projectPath))) ids.add(session.id);
+  }
+  return ids;
+}
+
+/**
+ * Interval overlap with inclusive bounds.
+ *
+ * A null `createdAt` is an unbounded start and a null `lastActivityAt` an
+ * unbounded end, so a session is excluded only when a known endpoint proves it
+ * cannot overlap the window. A session with both endpoints missing is therefore
+ * kept under any bound (its activity could be anywhere).
+ */
+function sessionInWindow(
+  session: MetricsSession,
+  fromMs: number | undefined,
+  toMs: number | undefined,
+): boolean {
+  if (fromMs !== undefined && session.lastActivityAt !== null && session.lastActivityAt < fromMs) {
+    return false;
+  }
+  if (toMs !== undefined && session.createdAt !== null && session.createdAt > toMs) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Point event inside inclusive bounds. A request without a timestamp has no
+ * place in a bounded window; with no bounds it keeps its current behavior
+ * (counted in totals, omitted from day buckets).
+ */
+function requestInWindow(
+  request: Request,
+  fromMs: number | undefined,
+  toMs: number | undefined,
+): boolean {
+  if (request.timestamp === null) return false;
+  if (fromMs !== undefined && request.timestamp < fromMs) return false;
+  if (toMs !== undefined && request.timestamp > toMs) return false;
+  return true;
 }
 
 /**
@@ -56,9 +159,7 @@ export function computeSessionMetrics(
 ): SessionMetrics {
   const own = requests.filter((request) => request.sessionId === session.id);
   const daily = computeDaily(own);
-  const timestamps = own
-    .map((request) => request.timestamp)
-    .filter(isFiniteNumber);
+  const timestamps = own.map((request) => request.timestamp).filter(isFiniteNumber);
 
   return {
     sessionId: session.id,

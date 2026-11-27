@@ -6,8 +6,14 @@ import { basename, dirname, join } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { DEFAULT_GUARDRAILS } from "../src/core/index.ts";
+import {
+  configureRedaction,
+  DEFAULT_GUARDRAILS,
+  getRedactionRunSecret,
+  sessionProjectKey,
+} from "../src/core/index.ts";
 import { assertLoopbackHost, startServer, type RunningServer } from "../src/server/index.ts";
+import { projectGroupKey } from "../src/server/routes.ts";
 
 /**
  * Server API verification (card 002 Phase 4 plus the v1 surface).
@@ -74,8 +80,34 @@ const EXPECTED_SESSIONS = FIXTURE_TREE.length + GENERATED_SESSION_COUNT;
 function groupKeyOf(projectPath: string | null): string {
   return projectPath === null
     ? "(no project)"
-    : projectPath.trim().replace(/[\\/]+$/, "").toLowerCase();
+    : projectPath
+        .trim()
+        .replace(/[\\/]+$/, "")
+        .toLowerCase();
 }
+
+test("server project key and the core metrics key share one fold (F1 drift)", () => {
+  const paths = [
+    "C:\\Work\\Alpha",
+    "c:\\work\\alpha",
+    " C:\\Work\\Alpha\\ ",
+    "C:/Work/Alpha/",
+    "C:\\Work\\Alpha\\\\",
+    "\\\\server\\share\\Project",
+    "\\\\SERVER\\Share\\Project\\\\",
+    "/home/user/project",
+    "/home/user/project///",
+    " /home/user/project ",
+  ];
+  for (const path of paths) {
+    assert.equal(
+      projectGroupKey(path),
+      sessionProjectKey(path),
+      `${path} must fold identically on the server and in core`,
+    );
+  }
+  assert.equal(sessionProjectKey(null), "(no project)");
+});
 
 /** Strings that exist only inside the synthetic fixtures and must never leak. */
 const RAW_FIXTURE_STRINGS = [
@@ -213,9 +245,7 @@ async function writeGeneratedFixtures(): Promise<void> {
     lastMessageDate: 1740001200000,
     workspaceHash: HASH_PROJECT_ALPHA,
     fileName: "generated-alpha-child.json",
-    requests: [
-      { requestId: "gen-child-1", timestamp: 1740001200000, modelId: "gen-alpha-model" },
-    ],
+    requests: [{ requestId: "gen-child-1", timestamp: 1740001200000, modelId: "gen-alpha-model" }],
   });
 
   await writeClassASnapshot({
@@ -250,9 +280,7 @@ async function writeGeneratedFixtures(): Promise<void> {
     lastMessageDate: 1740003300000,
     workspaceHash: HASH_NO_PROJECT,
     fileName: "generated-no-project.json",
-    requests: [
-      { requestId: "gen-none-1", timestamp: 1740003300000, modelId: "gen-none-model" },
-    ],
+    requests: [{ requestId: "gen-none-1", timestamp: 1740003300000, modelId: "gen-none-model" }],
   });
 
   await writeClassBUsage({
@@ -473,7 +501,11 @@ function sortValue(session: SessionPayload, sort: SortKey): number | string | nu
 }
 
 /** Asserts null keys are last and non-null keys follow `direction`, id tie-break. */
-function assertOrdered(sessions: readonly SessionPayload[], sort: SortKey, direction: Direction): void {
+function assertOrdered(
+  sessions: readonly SessionPayload[],
+  sort: SortKey,
+  direction: Direction,
+): void {
   let nullSeen = false;
   for (let index = 0; index < sessions.length; index += 1) {
     const current = sessions[index];
@@ -567,7 +599,10 @@ test("binding the localhost alias succeeds and the bound address is 127.0.0.1", 
   try {
     assert.equal(running.host, "127.0.0.1");
     const address = running.server.address();
-    assert.ok(typeof address === "object" && address !== null, "server must report a bound address");
+    assert.ok(
+      typeof address === "object" && address !== null,
+      "server must report a bound address",
+    );
     assert.equal(address.address, "127.0.0.1");
     assert.ok(running.url.startsWith("http://127.0.0.1:"), `unexpected url: ${running.url}`);
     assert.ok(running.port > 0, "an ephemeral port must be reported");
@@ -685,7 +720,10 @@ test("keeps the v1 id order when neither sort nor direction is supplied", async 
   const full = await fetchSessions("");
   assert.equal(full.total, EXPECTED_SESSIONS);
   const ids = full.sessions.map((session) => session.id);
-  assert.deepEqual(ids, [...ids].sort((left, right) => left.localeCompare(right)));
+  assert.deepEqual(
+    ids,
+    [...ids].sort((left, right) => left.localeCompare(right)),
+  );
 });
 
 test("sorts the full list before slicing for every sort key and direction", async () => {
@@ -722,11 +760,10 @@ test("sorts the full list before slicing for every sort key and direction", asyn
 
   // Spot-check the token order: usage-bearing sessions first, nulls last.
   const tokensDesc = await fetchSessions("&sort=tokens&direction=desc");
-  assert.deepEqual(tokensDesc.sessions.slice(0, 3).map((session) => session.id), [
-    SESSION_CLASS_B,
-    GENERATED_TOKEN_HIGH,
-    GENERATED_TOKEN_LOW,
-  ]);
+  assert.deepEqual(
+    tokensDesc.sessions.slice(0, 3).map((session) => session.id),
+    [SESSION_CLASS_B, GENERATED_TOKEN_HIGH, GENERATED_TOKEN_LOW],
+  );
 });
 
 test("null-valued sort keys always sort last in both directions", async () => {
@@ -741,7 +778,10 @@ test("null-valued sort keys always sort last in both directions", async () => {
         `${sort} ${direction}: null keys must be contiguous at the end`,
       );
       const nullIds = full.sessions.slice(firstNull).map((session) => session.id);
-      assert.deepEqual(nullIds, [...nullIds].sort((left, right) => left.localeCompare(right)));
+      assert.deepEqual(
+        nullIds,
+        [...nullIds].sort((left, right) => left.localeCompare(right)),
+      );
     }
   }
 });
@@ -804,12 +844,13 @@ test("groups sessions by project path with accurate counts and (no project) last
   const paths = groups
     .map((group) => group.projectPath)
     .filter((path): path is string => path !== null);
-  assert.deepEqual(paths, [...paths].sort((left, right) => left.localeCompare(right)));
+  assert.deepEqual(
+    paths,
+    [...paths].sort((left, right) => left.localeCompare(right)),
+  );
 
   for (const group of groups) {
-    const expected = sessions.filter(
-      (session) => groupKeyOf(session.projectPath) === group.key,
-    );
+    const expected = sessions.filter((session) => groupKeyOf(session.projectPath) === group.key);
     assert.equal(group.sessionCount, expected.length, `${group.key}: count mismatch`);
     assert.equal(group.sessionIds.length, expected.length);
     assert.deepEqual(
@@ -862,7 +903,10 @@ test("filters /api/sessions by exact project group and returns an empty page for
     assert.equal(body.total, expectedCount, `${project}: total mismatch`);
     assert.equal(body.sessions.length, expectedCount);
     for (const session of body.sessions) {
-      assert.equal(groupKeyOf(session.projectPath), groupKeyOf(project === "(no project)" ? null : project));
+      assert.equal(
+        groupKeyOf(session.projectPath),
+        groupKeyOf(project === "(no project)" ? null : project),
+      );
     }
     assertNoRawFixtureStrings(text);
   }
@@ -984,6 +1028,199 @@ test("returns numeric aggregate metrics", async () => {
   assertNoRawFixtureStrings(text);
 });
 
+test("ignores unknown /api/metrics params, keeping the unfiltered baseline", async () => {
+  const plain = await request("/api/metrics", { cookie: sessionCookie });
+  const noisy = await request("/api/metrics?unknown=value&project=", { cookie: sessionCookie });
+  assert.equal(plain.response.status, 200);
+  assert.equal(noisy.response.status, 200);
+  assert.deepEqual(JSON.parse(noisy.text), JSON.parse(plain.text));
+});
+
+test("applies an inclusive from/to window before aggregation", async () => {
+  const query = new URLSearchParams({
+    from: "2025-02-19T21:20:00.000Z",
+    to: "2025-02-19T21:20:00.000Z",
+    project: PROJECT_ALPHA,
+  });
+  const { response, text } = await request(`/api/metrics?${query.toString()}`, {
+    cookie: sessionCookie,
+  });
+  assert.equal(response.status, 200);
+  const metrics = JSON.parse(text) as {
+    totals: { sessions: number; requests: number; activeDays: number };
+    daily: Array<{ date: string; requests: number }>;
+    models: Array<{ modelId: string }>;
+    topSessions: Array<{ sessionId: string; requestCount: number }>;
+  };
+  assert.deepEqual(metrics.totals, { sessions: 1, requests: 1, activeDays: 1 });
+  assert.deepEqual(metrics.daily, [{ date: "2025-02-19", requests: 1 }]);
+  assert.deepEqual(
+    metrics.models.map((model) => model.modelId),
+    ["gen-alpha-model"],
+  );
+  assert.deepEqual(metrics.topSessions, [{ sessionId: GENERATED_ALPHA_PARENT, requestCount: 1 }]);
+  assertNoRawFixtureStrings(text);
+});
+
+test("treats a pure-date bound as a whole UTC day (from === to is one day)", async () => {
+  const projectQuery = `project=${encodeURIComponent(PROJECT_BETA)}`;
+  const baseline = await request(`/api/metrics?${projectQuery}`, { cookie: sessionCookie });
+  const wholeDay = await request(`/api/metrics?from=2025-02-19&to=2025-02-19&${projectQuery}`, {
+    cookie: sessionCookie,
+  });
+  assert.equal(baseline.response.status, 200);
+  assert.equal(wholeDay.response.status, 200);
+  assert.deepEqual(JSON.parse(wholeDay.text), JSON.parse(baseline.text));
+
+  // Every generated beta request is on 2025-02-19; the next UTC day is empty.
+  const nextDay = await request(`/api/metrics?from=2025-02-20&to=2025-02-20&${projectQuery}`, {
+    cookie: sessionCookie,
+  });
+  assert.equal(nextDay.response.status, 200);
+  assert.deepEqual((JSON.parse(nextDay.text) as { totals: unknown }).totals, {
+    sessions: 0,
+    requests: 0,
+    activeDays: 0,
+  });
+});
+
+test("repeated project= params form a de-duplicated union, including URL-encoded paths", async () => {
+  const query = new URLSearchParams();
+  query.append("project", PROJECT_ALPHA);
+  query.append("project", PROJECT_ALPHA_LOWER);
+  query.append("project", PROJECT_BETA);
+
+  const { response, text } = await request(`/api/metrics?${query.toString()}`, {
+    cookie: sessionCookie,
+  });
+  assert.equal(response.status, 200);
+  const metrics = JSON.parse(text) as {
+    totals: { sessions: number; requests: number; activeDays: number };
+  };
+  // 4 alpha sessions (both drive-letter spellings) + 2 beta sessions, 9 requests.
+  assert.equal(metrics.totals.sessions, 6);
+  assert.equal(metrics.totals.requests, 9);
+
+  // A path containing a space must survive URL encoding rather than being split.
+  const spaced = await request(`/api/metrics?project=${encodeURIComponent(PROJECT_BETA)}`, {
+    cookie: sessionCookie,
+  });
+  assert.equal(spaced.response.status, 200);
+  assert.equal((JSON.parse(spaced.text) as { totals: { sessions: number } }).totals.sessions, 2);
+  assertNoRawFixtureStrings(text);
+});
+
+test("metrics project filter mirrors /api/sessions for the (no project) key", async () => {
+  const query = encodeURIComponent("(no project)");
+  const [metricsResponse, sessionsResponse] = await Promise.all([
+    request(`/api/metrics?project=${query}`, { cookie: sessionCookie }),
+    request(`/api/sessions?pageSize=500&project=${query}`, { cookie: sessionCookie }),
+  ]);
+  assert.equal(metricsResponse.response.status, 200);
+  assert.equal(sessionsResponse.response.status, 200);
+
+  const metrics = JSON.parse(metricsResponse.text) as {
+    totals: { sessions: number; requests: number };
+    topSessions: Array<{ sessionId: string }>;
+  };
+  const sessions = JSON.parse(sessionsResponse.text) as { total: number };
+  assert.equal(metrics.totals.sessions, sessions.total);
+  assert.ok(metrics.totals.requests >= 1);
+  assert.ok(
+    metrics.topSessions.some((row) => row.sessionId === GENERATED_NO_PROJECT),
+    "the no-project session must contribute its requests",
+  );
+});
+
+test("metrics and sessions project filters agree under the redacted-path posture (F1)", async () => {
+  // Force the hash posture through the supported redaction option; redaction
+  // itself stays fully enabled. Keep the existing run secret so placeholders
+  // stay stable across the temporary flip, then restore the server's default.
+  const runSecret = getRedactionRunSecret();
+  configureRedaction({ runSecret, showProjectPaths: false });
+  try {
+    const groupsResponse = await request("/api/groups", { cookie: sessionCookie });
+    assert.equal(groupsResponse.response.status, 200);
+    const groups = JSON.parse(groupsResponse.text) as Array<{
+      key: string;
+      projectPath: string | null;
+      sessionCount: number;
+    }>;
+    const group = groups.find(
+      (candidate) => candidate.projectPath !== null && candidate.sessionCount > 0,
+    );
+    assert.ok(group !== undefined, "a redacted project group must exist");
+    const projectKey = group.projectPath ?? "";
+    // The caller sees the placeholder, not the raw folder path.
+    assert.match(projectKey, /^location [0-9a-f]{8}$/);
+
+    const query = encodeURIComponent(projectKey);
+    const [metricsResponse, sessionsResponse] = await Promise.all([
+      request(`/api/metrics?project=${query}`, { cookie: sessionCookie }),
+      request(`/api/sessions?pageSize=500&project=${query}`, { cookie: sessionCookie }),
+    ]);
+    assert.equal(metricsResponse.response.status, 200);
+    assert.equal(sessionsResponse.response.status, 200);
+
+    const metrics = JSON.parse(metricsResponse.text) as {
+      totals: { sessions: number; requests: number };
+      topSessions: Array<{ sessionId: string; requestCount: number }>;
+    };
+    const sessions = JSON.parse(sessionsResponse.text) as SessionsBody;
+    assert.ok(sessions.total > 0, "the selected group must not be empty");
+    assert.equal(
+      metrics.totals.sessions,
+      sessions.total,
+      "silent-empty aggregates under the hash posture are the F1 hazard",
+    );
+    const expectedRequests = sessions.sessions.reduce(
+      (sum, session) => sum + session.requestCount,
+      0,
+    );
+    assert.equal(metrics.totals.requests, expectedRequests);
+    const selectedIds = new Set(sessions.sessions.map((session) => session.id));
+    for (const row of metrics.topSessions) {
+      assert.ok(selectedIds.has(row.sessionId), "metrics must only count the selected sessions");
+    }
+    assert.equal(metricsResponse.text.includes("C:\\synthetic"), false);
+    assert.equal(sessionsResponse.text.includes("C:\\synthetic"), false);
+  } finally {
+    configureRedaction({ runSecret, showProjectPaths: true });
+  }
+});
+
+test("rejects invalid ISO bounds and reversed ranges without echoing client values", async () => {
+  const cases: ReadonlyArray<readonly [string, string]> = [
+    ["from=not-a-date", "invalid_from"],
+    ["from=2024-02-30", "invalid_from"],
+    ["to=2024-13-01", "invalid_to"],
+    ["to=2024-10-27T25:00:00Z", "invalid_to"],
+    ["from=2026-01-01T00:00:00+23:59", "invalid_from"],
+    ["to=2026-01-01T00:00:00-14:01", "invalid_to"],
+    ["from=2024-10-27&to=2024-10-26", "invalid_from_to"],
+    ["from=2024-10-27T12:00:00Z&to=2024-10-27T11:00:00Z", "invalid_from_to"],
+    ["from=&to=2024-10-27", "invalid_from"],
+  ];
+  for (const [query, expected] of cases) {
+    const { response, text } = await request(`/api/metrics?${query}`, { cookie: sessionCookie });
+    assert.equal(response.status, 400, `${query} must be rejected`);
+    assert.deepEqual(JSON.parse(text), { error: expected });
+    for (const echo of ["not-a-date", "2024-13-01", "25:00", "11:00:00"]) {
+      assert.equal(text.includes(echo), false, `error must not echo ${echo}`);
+    }
+  }
+});
+
+test("accepts ISO UTC offsets up to the ±14:00 cap (F13)", async () => {
+  for (const offset of ["+14:00", "-14:00", "+13:59", "Z"]) {
+    const from = `2026-01-01T00:00:00${offset}`;
+    const { response } = await request(`/api/metrics?from=${encodeURIComponent(from)}`, {
+      cookie: sessionCookie,
+    });
+    assert.equal(response.status, 200, `${offset} must be accepted`);
+  }
+});
+
 test("exports redacted HTML, Markdown and JSON through the core exporters", async () => {
   const expectations = [
     { format: "html", extension: ".html", contentType: "text/html" },
@@ -1051,7 +1288,11 @@ test("returns a deterministic redacted digest with an optional review prompt", a
     cookie: sessionCookie,
   });
   assert.equal(plain.response.status, 200);
-  const body = JSON.parse(plain.text) as { sessionId: string; digest: string; prompt: string | null };
+  const body = JSON.parse(plain.text) as {
+    sessionId: string;
+    digest: string;
+    prompt: string | null;
+  };
   assert.equal(body.sessionId, GENERATED_ALPHA_PARENT);
   assert.equal(body.prompt, null);
   assert.match(body.digest, /^# Session digest/);
@@ -1156,10 +1397,7 @@ test("parses guardrail budgets defensively and evaluates them from session metri
     guardrails: Array<{ budget: string; state: string }>;
   };
   assert.equal(zeroBody.thresholds.requestCount, 0);
-  assert.equal(
-    zeroBody.guardrails.find((row) => row.budget === "requestCount")?.state,
-    "exceeded",
-  );
+  assert.equal(zeroBody.guardrails.find((row) => row.budget === "requestCount")?.state, "exceeded");
 
   const missing = await request("/api/sessions/does-not-exist/guardrails", {
     cookie: sessionCookie,
@@ -1265,7 +1503,11 @@ test("rescans in-process behind the cookie and preserves the project-path postur
   assert.equal(alphaBody.total, 5);
   const newSession = alphaBody.sessions.find((session) => session.id === rescannedSession);
   assert.ok(newSession !== undefined, "the rescanned session must be listable");
-  assert.equal(newSession.projectPath, PROJECT_ALPHA, "showProjectPaths must still hold after rescan");
+  assert.equal(
+    newSession.projectPath,
+    PROJECT_ALPHA,
+    "showProjectPaths must still hold after rescan",
+  );
 });
 
 test("shutdown closes the server and deletes the token file", async () => {
