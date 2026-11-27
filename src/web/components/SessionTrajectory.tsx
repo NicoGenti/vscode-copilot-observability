@@ -21,7 +21,18 @@ import {
   timestampIso,
 } from "../lib/format.ts";
 import { getSettings } from "../lib/settings.ts";
-import { buildTrajectory, requestTokenSum, summarizeVotes, type TrajectoryRow } from "../lib/trajectory.ts";
+import {
+  createDetailDensityPreferenceStore,
+  type DetailDensity,
+} from "../lib/sessions.ts";
+import {
+  buildTrajectory,
+  requestTokenBreakdown,
+  requestTokenSum,
+  summarizeVotes,
+  trajectoryIsScrollable,
+  type TrajectoryRow,
+} from "../lib/trajectory.ts";
 import { ExportBar } from "./ExportBar.tsx";
 import { SessionCharts } from "./SessionCharts.tsx";
 import { Toast } from "./Toast.tsx";
@@ -42,8 +53,47 @@ function VoteBadge({ vote }: { vote: number | null }) {
   );
 }
 
+/** One KPI-style card for the Advanced token distribution (R8). */
+function TokenMetricCard({ label, value }: { label: string; value: number | null }) {
+  return (
+    <div className="glass-raised p-3">
+      <p className="text-xs uppercase tracking-wide text-ink-muted">{label}</p>
+      <p className="mt-1 text-xl font-semibold text-ink">{formatTokens(value)}</p>
+    </div>
+  );
+}
+
+/** One labelled metadata field inside the request disclosure panel. */
+function DetailField({
+  label,
+  value,
+  mono = false,
+}: {
+  label: string;
+  value: string;
+  mono?: boolean;
+}) {
+  return (
+    <div className="min-w-0">
+      <dt className="text-ink-muted">{label}</dt>
+      <dd className={mono ? "break-all font-mono text-ink-soft" : "text-ink-soft"}>{value}</dd>
+    </div>
+  );
+}
+
+/**
+ * One trajectory row plus its per-request disclosure (R10). The summary keeps
+ * the existing compact display; the panel renders every `RedactedRequest`
+ * metadata field (no chat content exists in the API) with the shared formatters
+ * and em-dash fallbacks. Disclosure state is local, so several rows can stay
+ * open at once.
+ */
 function TrajectoryItem({ row }: { row: TrajectoryRow }) {
   const iso = timestampIso(row.timestamp);
+  const detailsId = useId();
+  const [open, setOpen] = useState(false);
+  const usage = row.usage;
+
   return (
     <li className="timeline-item pb-4">
       <span className="timeline-dot" aria-hidden="true">
@@ -62,6 +112,17 @@ function TrajectoryItem({ row }: { row: TrajectoryRow }) {
               <time dateTime={iso}>{formatTimestamp(row.timestamp)}</time>
             )}
           </span>
+          <button
+            type="button"
+            className="glass-button"
+            data-size="sm"
+            aria-expanded={open}
+            aria-controls={detailsId}
+            onClick={() => setOpen((value) => !value)}
+          >
+            <span aria-hidden="true">{open ? "▾" : "▸"}</span>
+            Details
+          </button>
         </div>
         <dl className="mt-2 grid grid-cols-2 gap-x-4 gap-y-1 text-xs sm:grid-cols-4">
           <div>
@@ -83,6 +144,52 @@ function TrajectoryItem({ row }: { row: TrajectoryRow }) {
             </dd>
           </div>
         </dl>
+        {open ? (
+          <div
+            id={detailsId}
+            role="region"
+            aria-label={`Request ${row.index} details`}
+            className="mt-3 border-t border-hairline pt-3"
+          >
+            <dl className="grid grid-cols-1 gap-x-4 gap-y-2 text-xs sm:grid-cols-2 lg:grid-cols-3">
+              <DetailField label="Request ID" value={row.id} mono />
+              <DetailField label="Timestamp" value={formatTimestamp(row.timestamp)} />
+              <DetailField label="Model" value={row.modelId || "—"} />
+              <DetailField
+                label="First progress"
+                value={formatDuration(row.firstProgressMs)}
+              />
+              <DetailField label="Total elapsed" value={formatDuration(row.elapsedMs)} />
+              <DetailField label="Wait" value={formatDuration(row.waitMs)} />
+              <DetailField
+                label="Prompt tokens"
+                value={formatTokens(usage?.promptTokens ?? null)}
+              />
+              <DetailField
+                label="Output tokens"
+                value={formatTokens(usage?.outputTokens ?? null)}
+              />
+              <DetailField
+                label="Total tokens"
+                value={formatTokens(usage?.totalTokens ?? null)}
+              />
+              <DetailField
+                label="Cached tokens"
+                value={formatTokens(usage?.cachedTokens ?? null)}
+              />
+              <DetailField
+                label="Reasoning tokens"
+                value={formatTokens(usage?.reasoningTokens ?? null)}
+              />
+              <DetailField label="Vote" value={formatVote(row.vote)} />
+            </dl>
+            {usage === null ? (
+              <p className="mt-2 text-xs text-ink-muted">
+                No token usage was recorded for this request.
+              </p>
+            ) : null}
+          </div>
+        ) : null}
       </div>
     </li>
   );
@@ -652,6 +759,8 @@ export function SessionTrajectory({
   onError,
 }: SessionTrajectoryProps) {
   const childrenPrefix = useId();
+  const densityStore = useMemo(() => createDetailDensityPreferenceStore(), []);
+  const [density, setDensity] = useState<DetailDensity>(() => densityStore.read());
   const [reloadKey, setReloadKey] = useState(0);
   const [childrenOpen, setChildrenOpen] = useState(false);
   const [state, setState] = useState<DetailState>({
@@ -680,6 +789,10 @@ export function SessionTrajectory({
   const rows = useMemo(() => buildTrajectory(detail?.requests ?? []), [detail]);
   const votes = useMemo(() => summarizeVotes(detail?.requests ?? []), [detail]);
   const tokens = useMemo(() => requestTokenSum(detail?.requests ?? []), [detail]);
+  const tokenBreakdown = useMemo(
+    () => requestTokenBreakdown(detail?.requests ?? []),
+    [detail],
+  );
 
   if (state.status === "loading") {
     return (
@@ -720,6 +833,13 @@ export function SessionTrajectory({
   const hasChildren = detail.children.length > 0 || detail.unresolvedChildCount > 0;
   const childrenPanelId = `${childrenPrefix}-children-panel`;
   const childrenTitleId = `${childrenPrefix}-children-title`;
+  const advanced = density === "advanced";
+  const trajectoryScrollable = trajectoryIsScrollable(rows.length);
+
+  function changeDensity(next: DetailDensity): void {
+    setDensity(next);
+    densityStore.write(next);
+  }
 
   return (
     <article className="space-y-4" aria-labelledby="trajectory-title">
@@ -742,37 +862,77 @@ export function SessionTrajectory({
             session {session.id} · workspace {session.workspaceHash}
           </p>
         </div>
-        <ExportBar client={client} sessionId={session.id} onError={onError} />
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <div className="density-switch" role="group" aria-label="Detail density">
+            <button
+              type="button"
+              className="tabs-trigger"
+              data-state={advanced ? "inactive" : "active"}
+              aria-pressed={!advanced}
+              onClick={() => changeDensity("basic")}
+            >
+              Basic
+            </button>
+            <button
+              type="button"
+              className="tabs-trigger"
+              data-state={advanced ? "active" : "inactive"}
+              aria-pressed={advanced}
+              onClick={() => changeDensity("advanced")}
+            >
+              Advanced
+            </button>
+          </div>
+          <ExportBar client={client} sessionId={session.id} onError={onError} />
+        </div>
       </div>
 
-      <section aria-label="Session summary" className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
-        <div className="glass-raised p-3">
-          <p className="text-xs uppercase tracking-wide text-ink-muted">Requests</p>
-          <p className="mt-1 text-xl font-semibold text-ink">{formatCount(session.requestCount)}</p>
-        </div>
-        <div className="glass-raised p-3">
-          <p className="text-xs uppercase tracking-wide text-ink-muted">Active days</p>
-          <p className="mt-1 text-xl font-semibold text-ink">{formatCount(metrics?.activeDays ?? 0)}</p>
-        </div>
-        <div className="glass-raised p-3">
-          <p className="text-xs uppercase tracking-wide text-ink-muted">Tokens</p>
-          <p className="mt-1 text-xl font-semibold text-ink">
-            {formatTokens(metrics?.usage?.totalTokens ?? (session.hasTokenUsage ? tokens : null))}
-          </p>
-        </div>
-        <div className="glass-raised p-3">
-          <p className="text-xs uppercase tracking-wide text-ink-muted">Median</p>
-          <p className="mt-1 text-xl font-semibold text-ink">
-            {formatDuration(metrics?.timing.totalElapsed.medianMs)}
-          </p>
-        </div>
-        <div className="glass-raised p-3">
-          <p className="text-xs uppercase tracking-wide text-ink-muted">Votes</p>
-          <p className="mt-1 text-xl font-semibold text-ink">
-            {votes.up}↑ {votes.down}↓
-          </p>
-        </div>
-      </section>
+      {advanced ? (
+        <section
+          aria-label="Session summary"
+          className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5"
+        >
+          <div className="glass-raised p-3">
+            <p className="text-xs uppercase tracking-wide text-ink-muted">Requests</p>
+            <p className="mt-1 text-xl font-semibold text-ink">{formatCount(session.requestCount)}</p>
+          </div>
+          <div className="glass-raised p-3">
+            <p className="text-xs uppercase tracking-wide text-ink-muted">Active days</p>
+            <p className="mt-1 text-xl font-semibold text-ink">{formatCount(metrics?.activeDays ?? 0)}</p>
+          </div>
+          <div className="glass-raised p-3">
+            <p className="text-xs uppercase tracking-wide text-ink-muted">Tokens</p>
+            <p className="mt-1 text-xl font-semibold text-ink">
+              {formatTokens(metrics?.usage?.totalTokens ?? (session.hasTokenUsage ? tokens : null))}
+            </p>
+          </div>
+          <div className="glass-raised p-3">
+            <p className="text-xs uppercase tracking-wide text-ink-muted">Median</p>
+            <p className="mt-1 text-xl font-semibold text-ink">
+              {formatDuration(metrics?.timing.totalElapsed.medianMs)}
+            </p>
+          </div>
+          <div className="glass-raised p-3">
+            <p className="text-xs uppercase tracking-wide text-ink-muted">Votes</p>
+            <p className="mt-1 text-xl font-semibold text-ink">
+              {votes.up}↑ {votes.down}↓
+            </p>
+          </div>
+        </section>
+      ) : null}
+
+      {advanced ? (
+        <section
+          aria-label="Token distribution"
+          className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5"
+        >
+          <TokenMetricCard label="Prompt" value={tokenBreakdown.promptTokens} />
+          <TokenMetricCard label="Output" value={tokenBreakdown.outputTokens} />
+          <TokenMetricCard label="Cached" value={tokenBreakdown.cachedTokens} />
+          <TokenMetricCard label="Reasoning" value={tokenBreakdown.reasoningTokens} />
+          <TokenMetricCard label="Total" value={tokenBreakdown.totalTokens} />
+        </section>
+      ) : null}
 
       <div className="flex flex-wrap gap-2 text-xs text-ink-muted">
         <span className="badge">Created {formatTimestamp(session.createdAt)}</span>
@@ -883,11 +1043,18 @@ export function SessionTrajectory({
         {rows.length === 0 ? (
           <p className="text-sm text-ink-muted">No requests recorded for this session.</p>
         ) : (
-          <ol className="mt-1">
-            {rows.map((row) => (
-              <TrajectoryItem key={`${row.id}-${row.index}`} row={row} />
-            ))}
-          </ol>
+          <div
+            className={trajectoryScrollable ? "trajectory-region" : undefined}
+            role={trajectoryScrollable ? "region" : undefined}
+            aria-label={trajectoryScrollable ? "Session trajectory" : undefined}
+            tabIndex={trajectoryScrollable ? 0 : undefined}
+          >
+            <ol className="mt-1">
+              {rows.map((row) => (
+                <TrajectoryItem key={`${row.id}-${row.index}`} row={row} />
+              ))}
+            </ol>
+          </div>
         )}
       </section>
     </article>

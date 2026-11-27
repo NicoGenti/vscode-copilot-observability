@@ -26,6 +26,7 @@ import type {
   GuardrailsResponse,
   HealthResponse,
   LoginResponse,
+  MetricsQuery,
   MetricsResponse,
   RecommendationsResponse,
   RescanResponse,
@@ -70,7 +71,7 @@ export interface ApiClient {
   /** Session digest; `{ prompt: true }` also returns the review prompt. */
   digest(id: string, options?: DigestQuery): Promise<DigestResponse>;
   /** Aggregate dashboard metrics plus the masked scan-diagnostic summary. */
-  metrics(): Promise<MetricsResponse>;
+  metrics(query?: MetricsQuery): Promise<MetricsResponse>;
   /** Project groups for the list accordion (`GET /api/groups`). */
   groups(): Promise<GroupSummary[]>;
   /** Ask the server to re-scan storage (`POST /api/rescan`, single-flight). */
@@ -192,6 +193,28 @@ export function digestPath(id: string, prompt = false): string {
   return `${sessionPath(id)}/digest${prompt ? "?prompt=1" : ""}`;
 }
 
+/**
+ * Serialise a metrics filter without a router (`GET /api/metrics`, card 003
+ * Phase 2).
+ *
+ * `from`/`to` are sent verbatim so the server keeps its Phase 1 semantics (a
+ * pure date = whole UTC day, a date-time = that instant). Every project key is
+ * appended as its own `project=` param — `URLSearchParams` percent-encodes
+ * Windows separators and spaces, and repeated appearances (not a comma list)
+ * keep a path that contains a comma intact. An empty query stays the bare path
+ * so the unfiltered request is byte-identical to the pre-filter client.
+ */
+export function metricsPath(query: MetricsQuery = {}): string {
+  const params = new URLSearchParams();
+  if (query.from !== undefined && query.from.length > 0) params.set("from", query.from);
+  if (query.to !== undefined && query.to.length > 0) params.set("to", query.to);
+  for (const project of query.project ?? []) {
+    if (project.length > 0) params.append("project", project);
+  }
+  const encoded = params.toString();
+  return encoded.length === 0 ? "/api/metrics" : `/api/metrics?${encoded}`;
+}
+
 function defaultNavigate(path: string): void {
   const location = (globalThis as { location?: { assign?: (target: string) => void } }).location;
   location?.assign?.(path);
@@ -264,8 +287,8 @@ export function createApiClient(config: ApiClientConfig = {}): ApiClient {
     digest(id: string, options: DigestQuery = {}) {
       return get<DigestResponse>(digestPath(id, options.prompt === true));
     },
-    metrics() {
-      return get<MetricsResponse>("/api/metrics");
+    metrics(query: MetricsQuery = {}) {
+      return get<MetricsResponse>(metricsPath(query));
     },
     groups() {
       return get<GroupSummary[]>("/api/groups");

@@ -22,10 +22,12 @@ import {
   nextSortState,
   NO_PROJECT_KEY,
   parseExpandedProjects,
+  projectGroupsCaption,
   serializeExpandedProjects,
   sessionGroupKey,
   tokenCellLabel,
   toggleExpandedProject,
+  visibleProjectGroups,
   type StorageLike,
 } from "../src/web/lib/sessions.ts";
 
@@ -314,6 +316,100 @@ test("a null project path always becomes the synthetic (no project) group", () =
   assert.deepEqual(source.sessionIds, ["s1"]);
 });
 
+/* --------------------------------------- grouped-view render model (R5/R7) */
+
+test("visibleProjectGroups keeps the whole model ordered when no filter is set", () => {
+  const model = buildProjectGroups([
+    groupFixture({ key: NO_PROJECT_KEY, projectPath: null, sessionCount: 3 }),
+    groupFixture({ key: "C:\\work\\zeta", sessionCount: 2 }),
+    groupFixture({ key: "C:\\work\\alpha", sessionCount: 1 }),
+  ]);
+
+  const visible = visibleProjectGroups(model, null);
+
+  assert.deepEqual(
+    visible.map((entry) => entry.label),
+    ["C:\\work\\alpha", "C:\\work\\zeta", NO_PROJECT_KEY],
+  );
+  assert.equal(visible.at(-1)?.key, NO_PROJECT_KEY);
+  // A defensive copy of the array, but the same (unmutated) group objects.
+  assert.notEqual(visible, model);
+  assert.equal(visible[0], model[0]);
+  assert.equal(model.length, 3);
+});
+
+test("an active project filter renders ONLY the matching group card (R7)", () => {
+  const model = buildProjectGroups([
+    groupFixture({ key: NO_PROJECT_KEY, projectPath: null }),
+    groupFixture({ key: "C:\\work\\zeta" }),
+    groupFixture({ key: "C:\\work\\alpha" }),
+  ]);
+
+  const selected = model[1];
+  assert.ok(selected !== undefined, "fixture must have a middle group");
+
+  const visible = visibleProjectGroups(model, groupFilterValue(selected));
+
+  assert.equal(visible.length, 1, "other groups are non-rendered, not collapsed");
+  assert.equal(visible[0], selected);
+  assert.deepEqual(
+    visible.map((entry) => entry.label),
+    ["C:\\work\\zeta"],
+  );
+
+  // The input model is never filtered in place.
+  assert.equal(model.length, 3);
+});
+
+test("filter selection matches the exact ?project= value the server receives", () => {
+  const model = buildProjectGroups([
+    groupFixture({ key: "c:\\work\\app", projectPath: "C:\\Work\\App" }),
+    groupFixture({ key: NO_PROJECT_KEY, projectPath: null }),
+  ]);
+
+  // The display spelling (projectPath) is the value groupFilterValue/send on
+  // the wire; the case-folded key must not be used to match.
+  assert.deepEqual(
+    visibleProjectGroups(model, "C:\\Work\\App").map((entry) => entry.label),
+    ["C:\\Work\\App"],
+  );
+  assert.deepEqual(
+    visibleProjectGroups(model, NO_PROJECT_KEY).map((entry) => entry.key),
+    [NO_PROJECT_KEY],
+  );
+  assert.deepEqual(visibleProjectGroups(model, "c:\\work\\app"), []);
+});
+
+test("a duplicate filter value (N6 key collision) still renders one selected card", () => {
+  // Both null paths normalise to the same `(no project)` filter value; the
+  // model keeps them (known backlog hazard, not fixed here) but R7 asks for a
+  // single selected card, matching the server's union `?project=` semantics.
+  const model = buildProjectGroups([
+    groupFixture({ key: "first-null-path", projectPath: null, sessionCount: 1 }),
+    groupFixture({ key: "second-null-path", projectPath: null, sessionCount: 2 }),
+  ]);
+  assert.equal(model.length, 2);
+
+  const visible = visibleProjectGroups(model, NO_PROJECT_KEY);
+  assert.equal(visible.length, 1);
+  assert.equal(visible[0], model[0]);
+});
+
+test("an unknown filter yields no rendered groups instead of the full list", () => {
+  const model = buildProjectGroups([groupFixture({ key: "C:\\work\\app" })]);
+  assert.deepEqual(visibleProjectGroups(model, "D:\\elsewhere"), []);
+  assert.deepEqual(visibleProjectGroups([], "D:\\elsewhere"), []);
+});
+
+test("projectGroupsCaption reports the total count with singular/plural copy", () => {
+  assert.equal(projectGroupsCaption(0), "0 progetti");
+  assert.equal(projectGroupsCaption(1), "1 progetto");
+  assert.equal(projectGroupsCaption(2), "2 progetti");
+  assert.equal(projectGroupsCaption(1_200), "1,200 progetti");
+  // Defensive: a non-finite count never leaks "NaN" into the caption.
+  assert.equal(projectGroupsCaption(Number.NaN), "0 progetti");
+});
+
 /* -------------------------------------------------------------- persistence */
 
 test("expanded projects round-trip through storage deterministically", () => {
@@ -397,6 +493,63 @@ test("SessionList owns no storage access and exposes the a11y contract", async (
   assert.ok(source.includes("tokenCellLabel(session.tokenTotal)"));
   assert.equal(source.includes("session.hasTokenUsage"), false);
   assert.ok(/\.groups\(\)/.test(source));
+});
+
+test("SessionList renders group cards in a focusable capped scroll region (R5)", async () => {
+  const source = await readFile(join(WEB_ROOT, "components", "SessionList.tsx"), "utf8");
+
+  assert.ok(source.includes('className="project-group-region"'));
+  assert.ok(source.includes('role="region"'));
+  assert.ok(source.includes('aria-label="Project groups"'));
+  assert.ok(source.includes("tabIndex={0}"), "region must be keyboard focusable");
+  // The <ul> keeps list semantics; the wrapper owns the scroll box.
+  assert.ok(source.includes('<ul className="space-y-2">'));
+
+  // Caption comes from the total group count, not the rendered subset.
+  assert.ok(source.includes("projectGroupsCaption(groupsState.groups.length)"));
+
+  const css = await readFile(join(WEB_ROOT, "styles.css"), "utf8");
+  assert.ok(css.includes(".project-group-region"));
+  assert.ok(css.includes("--project-group-row-height"));
+  assert.ok(css.includes("overflow-y: auto"));
+  assert.ok(css.includes("var(--glass-border-control)"));
+});
+
+test("SessionList isolates the filtered group and resets scroll on clear (R7)", async () => {
+  const source = await readFile(join(WEB_ROOT, "components", "SessionList.tsx"), "utf8");
+
+  assert.ok(source.includes("visibleProjectGroups(groupsState.groups, projectFilter)"));
+  assert.ok(/visibleGroups\.map\(/.test(source));
+  assert.equal(/groupsState\.groups\.map\(/.test(source), false, "other groups are not rendered");
+
+  // Clear (and select) puts the region back on its first row.
+  assert.ok(source.includes("region.scrollTop = 0"));
+  const clearStart = source.indexOf("function clearProjectFilter");
+  const clearBody = source.slice(clearStart, source.indexOf("\n  }", clearStart));
+  assert.ok(clearBody.includes("resetGroupRegionScroll()"));
+
+  // The existing banner + Clear filter control survive untouched.
+  assert.ok(source.includes("Clear filter"));
+  assert.ok(source.includes("Filtered by project:"));
+});
+
+test("the View project button is a sibling row outside the header anchor (R6)", async () => {
+  const source = await readFile(join(WEB_ROOT, "components", "SessionList.tsx"), "utf8");
+
+  // Header button: from the accordion trigger to its own closing tag.
+  const headerStart = source.indexOf("aria-expanded={expanded}");
+  const headerEnd = source.indexOf("</button>", headerStart);
+  assert.ok(headerStart >= 0 && headerEnd > headerStart, "header button not found");
+  const headerMarkup = source.slice(headerStart, headerEnd);
+  assert.equal(headerMarkup.includes("View project"), false, "action must not nest in header");
+  assert.equal(headerMarkup.includes("data-action"), false);
+
+  // Action button: it opens after the header button closed and stops bubbling.
+  const actionStart = source.indexOf('data-action="view-project"');
+  assert.ok(actionStart > headerEnd, "View project must be a sibling of the header button");
+  const actionMarkup = source.slice(actionStart, source.indexOf("</button>", actionStart));
+  assert.ok(actionMarkup.includes("stopPropagation()"));
+  assert.ok(actionMarkup.includes('className="glass-button"'), "keeps its own affordance");
 });
 
 test("no component under src/web/components reads browser storage directly", async () => {

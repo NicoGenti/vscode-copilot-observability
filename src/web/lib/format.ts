@@ -26,6 +26,24 @@ export function formatCount(value: number | null | undefined): string {
   return NUMBER_FORMAT.format(Math.round(value));
 }
 
+const AVERAGE_NUMBER_FORMAT = new Intl.NumberFormat("en-US", {
+  minimumFractionDigits: 1,
+  maximumFractionDigits: 1,
+});
+
+/**
+ * One-decimal average token count ("0.4", "1,234.6"); card 003 F8.
+ *
+ * Pinned: a genuinely integral average keeps the repo's clean integer style
+ * ("100", not "100.0"); every other finite value rounds to exactly one decimal.
+ * Absent/non-finite values render an em dash like the other formatters.
+ */
+export function formatAverageTokens(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return EM_DASH;
+  if (Number.isInteger(value)) return NUMBER_FORMAT.format(value);
+  return AVERAGE_NUMBER_FORMAT.format(value);
+}
+
 /**
  * Humanise a millisecond duration: `812ms`, `1.4s`, `1m 5s`, `2h 3m`.
  * A request with no elapsed timing renders an em dash.

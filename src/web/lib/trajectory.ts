@@ -3,7 +3,7 @@
  * components so the ordering and usage rules are unit-testable.
  */
 
-import type { RedactedRequest } from "./apiTypes.ts";
+import type { RedactedRequest, TokenUsage } from "./apiTypes.ts";
 
 /** One rendered timeline row. */
 export interface TrajectoryRow {
@@ -12,11 +12,23 @@ export interface TrajectoryRow {
   id: string;
   timestamp: number | null;
   modelId: string;
+  /** Time to first progress, when the storage class reported it. */
+  firstProgressMs: number | null;
   elapsedMs: number | null;
   waitMs: number | null;
   /** Total tokens when the storage class reported them, else null. */
   totalTokens: number | null;
+  /** Full per-counter usage, copied so a row never aliases the API payload. */
+  usage: TokenUsage | null;
   vote: number | null;
+}
+
+/** Number of trajectory rows that fit the capped region without scrolling. */
+export const TRAJECTORY_VISIBLE_ITEMS = 6;
+
+/** Only a trajectory with MORE than six rows becomes a scrollable region (R9). */
+export function trajectoryIsScrollable(rowCount: number): boolean {
+  return Number.isFinite(rowCount) && rowCount > TRAJECTORY_VISIBLE_ITEMS;
 }
 
 /** Total tokens for one request, degrading to prompt + output, else null. */
@@ -64,9 +76,11 @@ export function buildTrajectory(requests: readonly RedactedRequest[]): Trajector
     id: request.id,
     timestamp: request.timestamp,
     modelId: request.modelId,
+    firstProgressMs: request.timing.firstProgressMs,
     elapsedMs: request.timing.totalElapsedMs,
     waitMs: request.waitMs,
     totalTokens: requestTokenTotal(request),
+    usage: request.usage === null ? null : { ...request.usage },
     vote: request.vote,
   }));
 }
@@ -93,6 +107,58 @@ export function requestTokenSum(requests: readonly RedactedRequest[]): number {
     total += requestTokenTotal(request) ?? 0;
   }
   return total;
+}
+
+/** Client-side token-distribution sums for the session-detail cards (R8). */
+export interface TokenBreakdown {
+  promptTokens: number | null;
+  outputTokens: number | null;
+  cachedTokens: number | null;
+  reasoningTokens: number | null;
+  /**
+   * Sum of {@link requestTokenTotal}: an authoritative `totalTokens` when
+   * reported, else prompt + output. Null when no request yields a total.
+   */
+  totalTokens: number | null;
+}
+
+/**
+ * Sum one counter across requests. Absent (`null`/non-finite) counters are
+ * skipped, and a counter no request reported stays `null` so the UI renders the
+ * em dash instead of a `0` that would masquerade as data. `null` in the output
+ * is therefore distinct from a genuine zero sum.
+ */
+function sumCounter(values: readonly (number | null)[]): number | null {
+  let total = 0;
+  let seen = false;
+  for (const value of values) {
+    if (value === null || !Number.isFinite(value)) continue;
+    total += value;
+    seen = true;
+  }
+  return seen ? total : null;
+}
+
+/**
+ * Per-token sums used by the Advanced token-distribution cards. Each field is
+ * independent: a request without usage contributes nothing, and a counter no
+ * request carried stays `null`. When no request carries usage at all, every
+ * field is `null`.
+ */
+export function requestTokenBreakdown(
+  requests: readonly RedactedRequest[],
+): TokenBreakdown {
+  const usages = requests
+    .map((request) => request.usage)
+    .filter((usage): usage is TokenUsage => usage !== null);
+
+  return {
+    promptTokens: sumCounter(usages.map((usage) => usage.promptTokens)),
+    outputTokens: sumCounter(usages.map((usage) => usage.outputTokens)),
+    cachedTokens: sumCounter(usages.map((usage) => usage.cachedTokens)),
+    reasoningTokens: sumCounter(usages.map((usage) => usage.reasoningTokens)),
+    totalTokens: sumCounter(requests.map((request) => requestTokenTotal(request))),
+  };
 }
 
 /** Paged-list state: clamped page plus the bounds the switcher disables on. */

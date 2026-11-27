@@ -1,0 +1,335 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import type { RedactedRequest, TokenUsage } from "../src/web/lib/apiTypes.ts";
+import { formatTokens } from "../src/web/lib/format.ts";
+import {
+  createDetailDensityPreferenceStore,
+  DETAIL_DENSITY_STORAGE_KEY,
+  type StorageLike,
+} from "../src/web/lib/sessions.ts";
+import {
+  buildTrajectory,
+  requestTokenBreakdown,
+  TRAJECTORY_VISIBLE_ITEMS,
+  trajectoryIsScrollable,
+} from "../src/web/lib/trajectory.ts";
+
+/**
+ * Card 003 Phase 4 (R8/R9/R10): session-detail token-distribution math, the
+ * persisted Basic/Advanced preference, the trajectory scroll threshold and the
+ * per-request disclosure projection. DOM-free: no React rendering, no real
+ * storage; the component contract is asserted statically like Phase 3.
+ *
+ * The suite lives in its own file (rather than appending to
+ * `web-sessions.test.ts`) so the Phase 3 list suite stays focused; Phase 4 is
+ * the detail view, and its fixtures mirror `web-trajectory.test.ts`.
+ */
+
+const WEB_ROOT = fileURLToPath(new URL("../src/web/", import.meta.url));
+
+function usage(overrides: Partial<TokenUsage> = {}): TokenUsage {
+  return {
+    promptTokens: null,
+    outputTokens: null,
+    totalTokens: null,
+    cachedTokens: null,
+    reasoningTokens: null,
+    ...overrides,
+  };
+}
+
+function request(overrides: Partial<RedactedRequest> & { id: string }): RedactedRequest {
+  return {
+    sessionId: "session-1",
+    timestamp: null,
+    modelId: "gpt-4o",
+    timing: { firstProgressMs: null, totalElapsedMs: null },
+    waitMs: null,
+    usage: null,
+    vote: null,
+    ...overrides,
+  };
+}
+
+class MemoryStorage implements StorageLike {
+  readonly items = new Map<string, string>();
+
+  getItem(key: string): string | null {
+    return this.items.get(key) ?? null;
+  }
+
+  setItem(key: string, value: string): void {
+    this.items.set(key, value);
+  }
+}
+
+const BLOCKED_STORAGE: StorageLike = {
+  getItem() {
+    throw new Error("storage blocked");
+  },
+  setItem() {
+    throw new Error("storage blocked");
+  },
+};
+
+const EMPTY_BREAKDOWN = {
+  promptTokens: null,
+  outputTokens: null,
+  cachedTokens: null,
+  reasoningTokens: null,
+  totalTokens: null,
+};
+
+/* ------------------------------------------------- token distribution (R8) */
+
+test("requestTokenBreakdown sums each counter and skips absent usage", () => {
+  const breakdown = requestTokenBreakdown([
+    request({
+      id: "a",
+      usage: usage({
+        promptTokens: 100,
+        outputTokens: 40,
+        totalTokens: 140,
+        cachedTokens: 20,
+        reasoningTokens: 5,
+      }),
+    }),
+    // No total: requestTokenTotal degrades to prompt + output (60).
+    request({ id: "b", usage: usage({ promptTokens: 50, outputTokens: 10 }) }),
+    request({ id: "c" }),
+  ]);
+
+  assert.deepEqual(breakdown, {
+    promptTokens: 150,
+    outputTokens: 50,
+    cachedTokens: 20,
+    reasoningTokens: 5,
+    totalTokens: 200,
+  });
+});
+
+test("every counter is null — never 0 — when no request carries usage", () => {
+  const breakdown = requestTokenBreakdown([
+    request({ id: "a" }),
+    request({ id: "b", usage: usage() }),
+  ]);
+
+  assert.deepEqual(breakdown, EMPTY_BREAKDOWN);
+  for (const value of Object.values(breakdown)) {
+    assert.equal(formatTokens(value), "—");
+  }
+  assert.deepEqual(requestTokenBreakdown([]), EMPTY_BREAKDOWN);
+});
+
+test("a genuine zero sum stays 0 and is not folded into the em dash", () => {
+  const breakdown = requestTokenBreakdown([
+    request({
+      id: "a",
+      usage: usage({
+        promptTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+        cachedTokens: 0,
+        reasoningTokens: 0,
+      }),
+    }),
+  ]);
+
+  assert.deepEqual(breakdown, {
+    promptTokens: 0,
+    outputTokens: 0,
+    cachedTokens: 0,
+    reasoningTokens: 0,
+    totalTokens: 0,
+  });
+  assert.equal(formatTokens(breakdown.totalTokens), "0");
+});
+
+test("the Total card degrades to prompt + output and prefers an authoritative total", () => {
+  const degraded = requestTokenBreakdown([
+    request({ id: "a", usage: usage({ promptTokens: 10, outputTokens: 5 }) }),
+  ]);
+  assert.equal(degraded.totalTokens, 15);
+  assert.equal(degraded.promptTokens, 10);
+  assert.equal(degraded.outputTokens, 5);
+  assert.equal(degraded.cachedTokens, null, "an unreported counter stays absent");
+
+  const authoritative = requestTokenBreakdown([
+    request({
+      id: "a",
+      usage: usage({ promptTokens: 10, outputTokens: 5, totalTokens: 999 }),
+    }),
+  ]);
+  assert.equal(authoritative.totalTokens, 999);
+});
+
+/* ------------------------------------- per-request disclosure projection (R10) */
+
+test("buildTrajectory projects the disclosure fields without aliasing usage", () => {
+  const sourceUsage = usage({
+    promptTokens: 10,
+    outputTokens: 4,
+    totalTokens: 14,
+    cachedTokens: 2,
+    reasoningTokens: 1,
+  });
+  const rows = buildTrajectory([
+    request({
+      id: "a",
+      timestamp: 100,
+      modelId: "copilot/gpt-4o",
+      timing: { firstProgressMs: 120, totalElapsedMs: 900 },
+      waitMs: 30,
+      usage: sourceUsage,
+      vote: 1,
+    }),
+    request({ id: "b", timestamp: 200 }),
+  ]);
+
+  const [first, second] = rows;
+  assert.equal(first?.firstProgressMs, 120);
+  assert.equal(first?.elapsedMs, 900);
+  assert.equal(first?.waitMs, 30);
+  assert.equal(first?.vote, 1);
+  assert.equal(first?.timestamp, 100);
+  assert.equal(first?.modelId, "copilot/gpt-4o");
+  assert.deepEqual(first?.usage, { ...sourceUsage });
+  assert.notEqual(first?.usage, sourceUsage, "row usage is a defensive copy");
+
+  // A request without usage keeps every counter absent, never zero.
+  assert.equal(second?.usage, null);
+  assert.equal(second?.firstProgressMs, null);
+  assert.equal(second?.elapsedMs, null);
+  assert.equal(second?.waitMs, null);
+
+  sourceUsage.promptTokens = 99;
+  assert.equal(first?.usage?.promptTokens, 10, "mutating the payload cannot reach the row");
+});
+
+/* -------------------------------------- persisted density preference (R8) */
+
+test("detail density defaults to Advanced and round-trips Basic", () => {
+  assert.equal(DETAIL_DENSITY_STORAGE_KEY, "vco.detailDensity");
+
+  const storage = new MemoryStorage();
+  const store = createDetailDensityPreferenceStore(storage);
+  assert.equal(store.read(), "advanced", "user-pinned default is the detailed view");
+
+  store.write("basic");
+  assert.equal(storage.items.get(DETAIL_DENSITY_STORAGE_KEY), "basic");
+  assert.equal(createDetailDensityPreferenceStore(storage).read(), "basic");
+
+  store.write("advanced");
+  assert.equal(createDetailDensityPreferenceStore(storage).read(), "advanced");
+});
+
+test("unknown or blocked density storage degrades to the Advanced default", () => {
+  const storage = new MemoryStorage();
+  storage.setItem(DETAIL_DENSITY_STORAGE_KEY, "compact");
+  assert.equal(createDetailDensityPreferenceStore(storage).read(), "advanced");
+
+  for (const blocked of [BLOCKED_STORAGE, null]) {
+    const store = createDetailDensityPreferenceStore(blocked);
+    assert.equal(store.read(), "advanced");
+    store.write("basic");
+    assert.equal(store.read(), "basic", "in-memory fallback still toggles");
+  }
+});
+
+/* ------------------------------------------------ trajectory cap threshold (R9) */
+
+test("only a trajectory longer than six rows becomes scrollable", () => {
+  assert.equal(TRAJECTORY_VISIBLE_ITEMS, 6);
+  assert.equal(trajectoryIsScrollable(0), false);
+  assert.equal(trajectoryIsScrollable(6), false, "exactly six items must not scroll");
+  assert.equal(trajectoryIsScrollable(7), true);
+  assert.equal(trajectoryIsScrollable(Number.NaN), false);
+});
+
+/* --------------------------------------------- component contract (static) */
+
+test("SessionTrajectory renders the persisted Basic/Advanced switch (R8)", async () => {
+  const source = await readFile(
+    join(WEB_ROOT, "components", "SessionTrajectory.tsx"),
+    "utf8",
+  );
+
+  // Storage belongs to lib/sessions.ts; the component uses the bound store.
+  assert.equal(/localStorage|sessionStorage/.test(source), false);
+  assert.ok(source.includes("createDetailDensityPreferenceStore"));
+  assert.ok(source.includes('aria-label="Detail density"'));
+  assert.ok(source.includes("aria-pressed={!advanced}"));
+  assert.ok(source.includes("aria-pressed={advanced}"));
+  assert.ok(source.includes('changeDensity("basic")'));
+  assert.ok(source.includes('changeDensity("advanced")'));
+
+  // Both KPI grids are Advanced-only and the token row is the new addition.
+  assert.equal(source.match(/\{advanced \? \(/g)?.length, 2);
+  assert.ok(source.includes('aria-label="Session summary"'));
+  assert.ok(source.includes('aria-label="Token distribution"'));
+  assert.ok(source.includes("requestTokenBreakdown"));
+  for (const label of ["Prompt", "Output", "Cached", "Reasoning", "Total"]) {
+    assert.ok(source.includes(`label="${label}"`), `missing token card ${label}`);
+  }
+});
+
+test("SessionTrajectory caps the trajectory only past six rows (R9)", async () => {
+  const source = await readFile(
+    join(WEB_ROOT, "components", "SessionTrajectory.tsx"),
+    "utf8",
+  );
+
+  assert.ok(source.includes("trajectoryIsScrollable(rows.length)"));
+  assert.ok(source.includes('className={trajectoryScrollable ? "trajectory-region" : undefined}'));
+  assert.ok(source.includes('role={trajectoryScrollable ? "region" : undefined}'));
+  assert.ok(source.includes('aria-label={trajectoryScrollable ? "Session trajectory" : undefined}'));
+  assert.ok(source.includes("tabIndex={trajectoryScrollable ? 0 : undefined}"));
+  // The <ol> keeps list semantics inside the conditional wrapper.
+  assert.ok(source.includes('<ol className="mt-1">'));
+
+  const css = await readFile(join(WEB_ROOT, "styles.css"), "utf8");
+  assert.ok(css.includes(".trajectory-region"));
+  assert.ok(css.includes("--trajectory-item-height: 7rem;"));
+  assert.ok(css.includes("max-height: calc(6 * var(--trajectory-item-height)"));
+  assert.ok(css.includes(".trajectory-region::-webkit-scrollbar-thumb"));
+  assert.ok(css.includes("var(--glass-border-control)"));
+  assert.ok(css.includes("var(--glass-focus-ring)"));
+  assert.ok(css.includes(".density-switch"));
+});
+
+test("SessionTrajectory discloses every request metadata field per row (R10)", async () => {
+  const source = await readFile(
+    join(WEB_ROOT, "components", "SessionTrajectory.tsx"),
+    "utf8",
+  );
+
+  assert.ok(source.includes("aria-expanded={open}"));
+  assert.ok(source.includes("aria-controls={detailsId}"));
+  assert.ok(source.includes("useState(false)"), "each row owns its open state");
+
+  for (const label of [
+    "Request ID",
+    "Timestamp",
+    "Model",
+    "First progress",
+    "Total elapsed",
+    "Wait",
+    "Prompt tokens",
+    "Output tokens",
+    "Total tokens",
+    "Cached tokens",
+    "Reasoning tokens",
+    "Vote",
+  ]) {
+    assert.ok(source.includes(`label="${label}"`), `missing disclosure field ${label}`);
+  }
+
+  // Full id only inside the panel; the row keeps its truncated display.
+  assert.ok(source.includes('label="Request ID" value={row.id} mono'));
+  assert.ok(source.includes('className="truncate font-mono text-ink-soft" title={row.id}'));
+  assert.ok(source.includes("formatDuration(row.firstProgressMs)"));
+});

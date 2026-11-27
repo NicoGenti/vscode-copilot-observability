@@ -336,6 +336,27 @@ body {
   color: var(--glass-text-primary);
 }
 
+/*
+ * Session detail → Basic/Advanced density switch (R8). Reuses the Radix tab
+ * trigger look so the segmented control speaks the same visual language as the
+ * Overview tabs; only the wrapper shell is new.
+ */
+.density-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.15rem;
+  padding: 0.2rem;
+  border: 1px solid var(--glass-border-hairline);
+  border-radius: 999px;
+  background-color: var(--glass-raised);
+}
+
+.density-switch .tabs-trigger {
+  min-height: 1.9rem;
+  padding: 0.25rem 0.8rem;
+  font-size: 0.8rem;
+}
+
 /* Toast / inline banner. */
 .toast {
   border-left-width: 4px;
@@ -415,6 +436,75 @@ body {
     backdrop-filter: none;
     background-color: var(--glass-base);
   }
+}
+
+/* ------------------------------------------------------- scrollable regions */
+
+/*
+ * Sessions → Projects accordion. Caps the project-card list at ten collapsed
+ * header rows so a long project index cannot push the session table below the
+ * fold. One row is the header button's `px-4 py-3` padding plus the `text-sm`
+ * line box (2.75rem) plus the card's 1px border top/bottom (2.875rem total);
+ * cards are spaced by `space-y-2` (0.5rem). The gutter keeps the global focus
+ * ring from being clipped by the scroll box.
+ */
+.project-group-region {
+  --project-group-row-height: 2.875rem;
+  --project-group-row-gap: 0.5rem;
+  --project-group-gutter: 0.25rem;
+  max-height: calc(
+    10 * var(--project-group-row-height) + 9 * var(--project-group-row-gap) + 2 *
+      var(--project-group-gutter)
+  );
+  padding: var(--project-group-gutter);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--glass-border-control) transparent;
+}
+
+/*
+ * Session detail → Trajectory. Caps the timeline at six visible items so a long
+ * session cannot bury the disclosure rows. One item is the `glass-raised` card
+ * (`p-3` 1.5rem + the badge row's ~1.375rem + `mt-2` 0.5rem + the two-line `dl`
+ * 2.25rem + `gap-y-1` 0.25rem ≈ 5.875rem, ≈ 6rem with the 1px borders) plus the
+ * `<li>`'s `pb-4` 1rem, so 7rem per item. Six items = 42rem; the 0.25rem gutter
+ * on each side keeps the global focus ring from being clipped by the scroll
+ * box. The class is only mounted when the list holds MORE than six rows, so a
+ * short trajectory has no scrollbar and no layout shift.
+ */
+.trajectory-region {
+  --trajectory-item-height: 7rem;
+  --trajectory-gutter: 0.25rem;
+  max-height: calc(6 * var(--trajectory-item-height) + 2 * var(--trajectory-gutter));
+  padding: var(--trajectory-gutter);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--glass-border-control) transparent;
+}
+
+.project-group-region::-webkit-scrollbar,
+.trajectory-region::-webkit-scrollbar {
+  width: 10px;
+}
+
+.project-group-region::-webkit-scrollbar-track,
+.trajectory-region::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.project-group-region::-webkit-scrollbar-thumb,
+.trajectory-region::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: 999px;
+  background-color: var(--glass-border-control);
+  background-clip: content-box;
+}
+
+.project-group-region::-webkit-scrollbar-thumb:hover,
+.trajectory-region::-webkit-scrollbar-thumb:hover {
+  background-color: var(--glass-focus-ring);
 }
 
 /* Thin, theme-matched scrollbars. */

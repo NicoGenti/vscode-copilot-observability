@@ -25,6 +25,9 @@ export const EXPANDED_PROJECTS_STORAGE_KEY = "vco.expandedProjects";
 /** localStorage key holding the "Group by project" toggle (default OFF). */
 export const GROUP_BY_PROJECT_STORAGE_KEY = "vco.groupByProject";
 
+/** localStorage key holding the session-detail density mode (default Advanced). */
+export const DETAIL_DENSITY_STORAGE_KEY = "vco.detailDensity";
+
 /** One sortable table column. `sort` is the server's `?sort=` key. */
 export interface SessionColumn {
   label: string;
@@ -154,6 +157,43 @@ export function buildProjectGroups(groups: readonly GroupSummary[]): ProjectGrou
     };
   });
   return model.sort(compareGroups);
+}
+
+/**
+ * Caption for the project-group region: the TOTAL group count, not the subset
+ * currently rendered, so an active filter still reports how many projects
+ * exist. Copy is Italian because the user pinned "N progetti" (2026-11-27);
+ * the singular keeps the label grammatical.
+ */
+export function projectGroupsCaption(count: number): string {
+  const total = Number.isFinite(count) ? Math.max(0, Math.round(count)) : 0;
+  return `${formatCount(total)} ${total === 1 ? "progetto" : "progetti"}`;
+}
+
+/**
+ * Groups the accordion should render.
+ *
+ * - `filter === null` (no active filter): the whole model, same order, so
+ *   `(no project)` stays last exactly as {@link buildProjectGroups} produced it.
+ * - otherwise: ONLY the group whose `?project=` value equals the filter. R7
+ *   requires the other cards to be non-rendered, not merely collapsed.
+ *
+ * Matching goes through {@link groupFilterValue}, the same canonical value the
+ * server receives, so a selection can never drift from what the flat list
+ * filters on (N5: group keys are case-folded but `projectPath` is the
+ * first-seen display spelling). At most one card is returned even if the model
+ * carries two groups with the same filter value (N6 key collision) — R7 asks
+ * for ONE selected card, and the server's `?project=` already unions them.
+ * Unknown values yield an empty list; the never-aliased copy means a caller
+ * cannot mutate the model in place.
+ */
+export function visibleProjectGroups(
+  groups: readonly ProjectGroup[],
+  filter: string | null,
+): ProjectGroup[] {
+  if (filter === null) return [...groups];
+  const selected = groups.find((group) => groupFilterValue(group) === filter);
+  return selected === undefined ? [] : [selected];
 }
 
 /** Minimal browser-storage surface this module needs. */
@@ -293,6 +333,96 @@ export function createGroupingPreferenceStore(
         target.setItem(GROUP_BY_PROJECT_STORAGE_KEY, enabled ? "true" : "false");
       } catch {
         // Best-effort.
+      }
+    },
+  };
+}
+
+/**
+ * Minimal string preference bound to one storage key.
+ *
+ * Kept here, next to the other `vco.*` stores, so `lib/sessions.ts` remains the
+ * only place that touches browser storage (card 003 F2 reuses this for the
+ * Overview filters). `read` returns `null` when the value is absent or storage
+ * is blocked/throwing; callers own their parse and in-memory fallback.
+ */
+export interface StringPreferenceStore {
+  read(): string | null;
+  write(value: string): void;
+}
+
+/** Bind one string preference to a storage handle, tolerating blocked storage. */
+export function createStringPreferenceStore(
+  key: string,
+  storage: StorageLike | null | undefined = undefined,
+): StringPreferenceStore {
+  const target = storage === undefined ? resolveLocalStorage() : storage;
+
+  return {
+    read(): string | null {
+      if (target === null) return null;
+      try {
+        return target.getItem(key);
+      } catch {
+        return null;
+      }
+    },
+    write(value: string): void {
+      if (target === null) return;
+      try {
+        target.setItem(key, value);
+      } catch {
+        // Preferences are best-effort; the caller keeps an in-memory copy.
+      }
+    },
+  };
+}
+
+/** Session-detail density: Basic hides the KPI grid, Advanced shows it plus tokens. */
+export type DetailDensity = "basic" | "advanced";
+
+/** Default pinned by the 2026-11-27 user decision: the detailed view is first. */
+export const DEFAULT_DETAIL_DENSITY: DetailDensity = "advanced";
+
+/** Load/save port for the session-detail density switch. */
+export interface DetailDensityPreferenceStore {
+  read(): DetailDensity;
+  write(density: DetailDensity): void;
+}
+
+/**
+ * Bind the Basic/Advanced switch to one storage handle under
+ * {@link DETAIL_DENSITY_STORAGE_KEY}. The default is **Advanced** (user-pinned
+ * micro-decision (c), 2026-11-27). Any missing, corrupt or unknown stored value
+ * degrades to the default instead of throwing, and blocked storage keeps the
+ * choice in memory for the current page.
+ */
+export function createDetailDensityPreferenceStore(
+  storage: StorageLike | null | undefined = undefined,
+): DetailDensityPreferenceStore {
+  const target = storage === undefined ? resolveLocalStorage() : storage;
+  let memory: DetailDensity = DEFAULT_DETAIL_DENSITY;
+
+  return {
+    read(): DetailDensity {
+      if (target !== null) {
+        try {
+          const raw = target.getItem(DETAIL_DENSITY_STORAGE_KEY);
+          if (raw === "basic" || raw === "advanced") return raw;
+        } catch {
+          // Fall through to the in-memory copy.
+        }
+      }
+      return memory;
+    },
+    write(density: DetailDensity): void {
+      const next: DetailDensity = density === "basic" ? "basic" : "advanced";
+      memory = next;
+      if (target === null) return;
+      try {
+        target.setItem(DETAIL_DENSITY_STORAGE_KEY, next);
+      } catch {
+        // Preferences are best-effort; the in-memory copy already has the value.
       }
     },
   };

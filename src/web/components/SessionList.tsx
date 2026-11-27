@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 
 import type { ApiClient, SessionsQuery } from "../lib/api.ts";
 import type { RedactedSession, SessionsPage, SessionSort } from "../lib/apiTypes.ts";
@@ -10,9 +10,11 @@ import {
   createGroupingPreferenceStore,
   groupFilterValue,
   nextSortState,
+  projectGroupsCaption,
   SESSION_COLUMNS,
   tokenCellLabel,
   toggleExpandedProject,
+  visibleProjectGroups,
   type ProjectGroup,
   type SessionSortState,
 } from "../lib/sessions.ts";
@@ -42,6 +44,13 @@ export const SESSION_PAGE_SIZE = 50;
  *   authoritative. Group order always follows `projectPath` asc with
  *   `(no project)` last, regardless of the table's sort state (the accordion is
  *   a navigation index).
+ * - **Grouped-view refinements** (card 003 Phase 3): the card list lives in a
+ *   focusable scroll region capped at ~10 collapsed header rows
+ *   (`.project-group-region`) with a "N progetti" caption; the "View project"
+ *   button is a sibling row of the header toggle, never a descendant; while a
+ *   filter is active only the matching group card is rendered
+ *   (`visibleProjectGroups`), and "Clear filter" restores the full list with
+ *   the region scrolled back to the top.
  * - **Mobile**: the sortable header row lives inside the `hidden md:block`
  *   table, so it is desktop-only; the card layout keeps the same sorted data.
  * - **Tokens**: numeric `formatCount(tokenTotal)`; the em dash appears only when
@@ -53,6 +62,7 @@ export const SESSION_PAGE_SIZE = 50;
  */
 export function SessionList({ client, onSelect }: SessionListProps) {
   const panelPrefix = useId();
+  const groupRegionRef = useRef<HTMLDivElement | null>(null);
   const expandedStore = useMemo(() => createExpandedProjectsStore(), []);
   const groupingStore = useMemo(() => createGroupingPreferenceStore(), []);
 
@@ -119,6 +129,9 @@ export function SessionList({ client, onSelect }: SessionListProps) {
 
   const payload = state.page;
   const bounds = boundsFor(payload, page);
+  // R7: while a project filter is active the accordion renders ONLY that group
+  // card; the caption below still reports the total group count.
+  const visibleGroups = visibleProjectGroups(groupsState.groups, projectFilter);
 
   function retry(): void {
     setState({ status: "loading", page: null, error: null });
@@ -145,14 +158,22 @@ export function SessionList({ client, onSelect }: SessionListProps) {
     expandedStore.write(next);
   }
 
+  /** Bring the group region back to its first row (R7 clear/select behaviour). */
+  function resetGroupRegionScroll(): void {
+    const region = groupRegionRef.current;
+    if (region !== null) region.scrollTop = 0;
+  }
+
   function filterByProject(group: ProjectGroup): void {
     setProjectFilter(groupFilterValue(group));
     setPage(1);
+    resetGroupRegionScroll();
   }
 
   function clearProjectFilter(): void {
     setProjectFilter(null);
     setPage(1);
+    resetGroupRegionScroll();
   }
 
   return (
@@ -220,6 +241,9 @@ export function SessionList({ client, onSelect }: SessionListProps) {
           <div className="flex flex-wrap items-baseline justify-between gap-2">
             <h3 className="text-sm font-semibold text-ink">Projects</h3>
             <p className="text-xs text-ink-muted">
+              {groupsState.status === "ready"
+                ? `${projectGroupsCaption(groupsState.groups.length)} · `
+                : null}
               Sorted by project path; “(no project)” last.
             </p>
           </div>
@@ -242,72 +266,105 @@ export function SessionList({ client, onSelect }: SessionListProps) {
             <p className="text-sm text-ink-muted">No project groups found.</p>
           ) : null}
 
-          {groupsState.status === "ready" ? (
-            <ul className="space-y-2">
-              {groupsState.groups.map((group, index) => {
-                const panelId = `${panelPrefix}-group-${index}`;
-                const expanded = expandedProjects.has(group.key);
-                const filtering = projectFilter === groupFilterValue(group);
-                return (
-                  <li key={group.key} className="glass-raised overflow-hidden">
-                    <button
-                      type="button"
-                      className="flex w-full flex-wrap items-center justify-between gap-2 px-4 py-3 text-left transition-colors hover:bg-glass-raised"
-                      aria-expanded={expanded}
-                      aria-controls={panelId}
-                      onClick={() => toggleGroup(group.key)}
-                    >
-                      <span className="flex min-w-0 items-center gap-2">
-                        <span aria-hidden="true" className="text-ink-muted">
-                          {expanded ? "▾" : "▸"}
-                        </span>
-                        <span className="min-w-0 truncate font-medium text-ink" title={group.label}>
-                          {group.label}
-                        </span>
-                      </span>
-                      <span className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-ink-muted">
-                        <span>{formatCount(group.sessionCount)} sessions</span>
-                        {group.firstActivityAt !== null ? (
-                          <span>first {formatTimestamp(group.firstActivityAt)}</span>
-                        ) : null}
-                        {group.lastActivityAt !== null ? (
-                          <span>last {formatTimestamp(group.lastActivityAt)}</span>
-                        ) : null}
-                      </span>
-                    </button>
-
-                    {expanded ? (
-                      <div
-                        id={panelId}
-                        role="region"
-                        aria-label={`${group.label} sessions`}
-                        className="border-t border-hairline px-4 py-3"
+          {groupsState.status === "ready" && visibleGroups.length > 0 ? (
+            // Focusable scroll region, not a list role: the <ul> keeps list
+            // semantics while the wrapper owns the ~10-row cap and scrollbar.
+            <div
+              ref={groupRegionRef}
+              className="project-group-region"
+              role="region"
+              aria-label="Project groups"
+              tabIndex={0}
+            >
+              <ul className="space-y-2">
+                {visibleGroups.map((group, index) => {
+                  const panelId = `${panelPrefix}-group-${index}`;
+                  const expanded = expandedProjects.has(group.key);
+                  const filtering = projectFilter === groupFilterValue(group);
+                  return (
+                    <li key={group.key} className="glass-raised overflow-hidden">
+                      <button
+                        type="button"
+                        className="flex w-full flex-wrap items-center justify-between gap-2 px-4 py-3 text-left transition-colors hover:bg-glass-raised"
+                        aria-expanded={expanded}
+                        aria-controls={panelId}
+                        onClick={() => toggleGroup(group.key)}
                       >
-                        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                          <button
-                            type="button"
-                            className="glass-button"
-                            data-size="sm"
-                            onClick={() => filterByProject(group)}
+                        <span className="flex min-w-0 items-center gap-2">
+                          <span aria-hidden="true" className="text-ink-muted">
+                            {expanded ? "▾" : "▸"}
+                          </span>
+                          <span
+                            className="min-w-0 truncate font-medium text-ink"
+                            title={group.label}
                           >
-                            {filtering ? "Filtering project" : "View project"}
-                          </button>
-                          <p className="text-xs text-ink-muted">
-                            First page of {formatCount(group.sessionCount)} sessions.
-                          </p>
-                        </div>
-                        <ProjectGroupSessions
-                          client={client}
-                          group={group}
-                          sortState={sortState}
-                          onSelect={onSelect}
-                        />
-                      </div>
-                    ) : null}
-                  </li>
-                );
-              })}
-            </ul>
+                            {group.label}
+                          </span>
+                        </span>
+                        <span className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-ink-muted">
+                          <span>{formatCount(group.sessionCount)} sessions</span>
+                          {group.firstActivityAt !== null ? (
+                            <span>first {formatTimestamp(group.firstActivityAt)}</span>
+                          ) : null}
+                          {group.lastActivityAt !== null ? (
+                            <span>last {formatTimestamp(group.lastActivityAt)}</span>
+                          ) : null}
+                        </span>
+                      </button>
+
+                      {expanded ? (
+                        <>
+                          {/*
+                           * R6: the action row is a SIBLING of the header
+                           * button, so a click can never toggle the accordion.
+                           * stopPropagation is belt-and-braces for any future
+                           * wrapper around the card.
+                           */}
+                          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-hairline px-4 py-2">
+                            <button
+                              type="button"
+                              data-action="view-project"
+                              className="glass-button"
+                              data-size="sm"
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                filterByProject(group);
+                              }}
+                            >
+                              {filtering ? "Filtering project" : "View project"}
+                            </button>
+                            <p className="text-xs text-ink-muted">
+                              First page of {formatCount(group.sessionCount)} sessions.
+                            </p>
+                          </div>
+                          <div
+                            id={panelId}
+                            role="region"
+                            aria-label={`${group.label} sessions`}
+                            className="px-4 pb-3"
+                          >
+                            <ProjectGroupSessions
+                              client={client}
+                              group={group}
+                              sortState={sortState}
+                              onSelect={onSelect}
+                            />
+                          </div>
+                        </>
+                      ) : null}
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          ) : null}
+
+          {groupsState.status === "ready" &&
+          groupsState.groups.length > 0 &&
+          visibleGroups.length === 0 ? (
+            <p className="text-sm text-ink-muted">
+              No project group matches the current filter.
+            </p>
           ) : null}
         </div>
       ) : null}

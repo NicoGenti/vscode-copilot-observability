@@ -182,6 +182,24 @@ export interface MetricsResponse extends AggregateMetrics {
   scanDiagnostics: ScanDiagnosticSummary[];
 }
 
+/**
+ * Query for `GET /api/metrics` (card 003 Phase 2 global filters).
+ *
+ * Mirrors the Phase 1 server contract: `from`/`to` are inclusive ISO-8601
+ * bounds (a pure date means the whole UTC day; a date-time keeps its instant and
+ * a missing offset is read as UTC), and `project` is a union of exact group keys
+ * serialised as repeated `project=` params — never a comma list, because a
+ * Windows path may contain a comma.
+ */
+export interface MetricsQuery {
+  /** Inclusive lower bound; omit for no lower bound. */
+  from?: string;
+  /** Inclusive upper bound; omit for no upper bound. */
+  to?: string;
+  /** Exact project group keys (path, or `(no project)`); empty means no filter. */
+  project?: string[];
+}
+
 /** Per-session metrics (`GET /api/sessions/:id` → `metrics`). */
 export interface SessionMetrics {
   sessionId: string;
@@ -218,6 +236,17 @@ export type SessionSort =
 
 /** Sort direction accepted by `GET /api/sessions` (`?direction=`). */
 export type SortDirection = "asc" | "desc";
+
+/**
+ * Error codes `GET /api/metrics` emits for a rejected filter (HTTP 400).
+ *
+ * Mirrors the `error` union of `MetricsFilterResult` in
+ * `src/server/routes.ts`. Kept as a hand-written mirror like the core shapes
+ * above (DR-13); `web-overview.test.ts` pins this union against the server
+ * source, and the `Record<MetricsFilterErrorCode, …>` map in `overview.ts` makes
+ * TypeScript reject a missing or extra key.
+ */
+export type MetricsFilterErrorCode = "invalid_from" | "invalid_to" | "invalid_from_to";
 
 /** One project group from `GET /api/groups`. */
 export interface GroupSummary {
