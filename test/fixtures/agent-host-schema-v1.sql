@@ -1,5 +1,6 @@
 -- Synthetic fixture for `globalStorage/agent-host.db` (DR-12).
 -- __schemaVersion: 1
+-- __originStore: agent-host
 -- All strings are synthetic placeholders; this file contains no real chat content
 -- and is never a copy of live storage. Tests build a temp DB from this script.
 

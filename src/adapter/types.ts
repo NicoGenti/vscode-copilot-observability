@@ -188,9 +188,44 @@ export interface RawFileRef {
   sizeBytes: number;
 }
 
+/**
+ * Canonical origin-store keys (card 004 Phase 1, read-only scan metadata, DR-1).
+ *
+ * This is the single source of truth for both the adapter's read-time tagging
+ * and the HTTP layer's `/api/stores` keys/labels: `src/core` re-exports these
+ * values, `src/web/lib/apiTypes.ts` mirrors the union with a drift test.
+ *
+ * Order is the canonical display order used by `/api/stores`.
+ */
+export const STORE_KEYS = [
+  "editor-chat",
+  "empty-window",
+  "copilot-chat-store",
+  "agent-host",
+  "copilot-cli",
+] as const;
+
+/** One canonical origin-store key. */
+export type StoreKey = (typeof STORE_KEYS)[number];
+
+/** Human labels for the canonical store keys (English, matching existing UI copy). */
+export const STORE_LABELS: Record<StoreKey, string> = {
+  "editor-chat": "Editor chat",
+  "empty-window": "Empty window",
+  "copilot-chat-store": "Copilot Chat db",
+  "agent-host": "Agent Host db",
+  "copilot-cli": "Copilot CLI",
+};
+
 /** A session root extracted from a Class A snapshot or a Class B kind-0 line. */
 export interface RawSession extends RawFileRef {
   source: StorageClass;
+  /**
+   * Origin store this session was read from (read-time metadata only, never
+   * written back). One of {@link STORE_KEYS}; absent on legacy/unknown paths
+   * (DR-11 tolerance).
+   */
+  originStore?: string;
   schemaVersion?: number;
   version?: number;
   sessionId?: string;

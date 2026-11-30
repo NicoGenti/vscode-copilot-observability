@@ -6,7 +6,12 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { scanVsCodeStorage } from "../src/adapter/index.ts";
-import type { AdapterScanResult, RawRequestRow, RawSession } from "../src/adapter/index.ts";
+import type {
+  AdapterScanResult,
+  RawRequestRow,
+  RawSession,
+  RawSessionStateSession,
+} from "../src/adapter/index.ts";
 import {
   DEFAULT_GUARDRAILS,
   DIGEST_MAX_CHARS,
@@ -29,6 +34,7 @@ import {
   redactSession,
   redactText,
   sanitizeExportPayload,
+  sessionProjectKey,
 } from "../src/core/index.ts";
 import type {
   ExportPayload,
@@ -39,6 +45,7 @@ import type {
   Session,
   SessionMetrics,
 } from "../src/core/index.ts";
+import { redactTitle } from "../src/core/redact.ts";
 
 /**
  * Phase 3 core pipeline verification. All inputs are synthetic records shaped
@@ -366,7 +373,91 @@ test("tolerates partial records and preserves adapter diagnostics per session", 
   assert.equal(first.diagnostics.length, 2);
 });
 
-test("redacts stably within a run, hides raw strings, and is idempotent", () => {
+/* ------------------------------------ card 004: origin stores + titles */
+
+const ORIGIN_EDITOR_ID = "11111111-1111-4111-8111-111111111111";
+const ORIGIN_LEGACY_ID = "22222222-2222-4222-8222-222222222222";
+
+function sessionStateDir(
+  sessionId: string,
+  workspace: RawSessionStateSession["workspace"],
+): RawSessionStateSession {
+  return {
+    sessionId,
+    relativePath: `.copilot/session-state/${sessionId}`,
+    workspacePresent: workspace !== undefined,
+    workspace,
+    eventsPresent: false,
+    eventCount: 0,
+    events: [],
+  };
+}
+
+test("normalize carries originStore and maps a user-named CLI workspace title only (card 004)", () => {
+  const result: AdapterScanResult = {
+    sessions: [
+      rawSession({
+        workspaceHash: "tagged",
+        relativePath: "workspaceStorage/tagged/chatSessions/s.json",
+        sessionId: ORIGIN_EDITOR_ID,
+        originStore: "editor-chat",
+        creationDate: DAY_ONE,
+      }),
+      rawSession({
+        workspaceHash: "legacy",
+        relativePath: "workspaceStorage/legacy/chatSessions/s.json",
+        sessionId: ORIGIN_LEGACY_ID,
+        creationDate: DAY_ONE,
+      }),
+    ],
+    requests: [],
+    diagnostics: [],
+    stats: { filesScanned: 2, jsonlLines: 0, skipped: 0 },
+    stores: {
+      sessions: [
+        { store: "agent-host", sessionId: "agent://copilot/agent-one" },
+        { store: "copilot-chat", sessionId: "chat-one" },
+        { store: "copilot-cli", sessionId: "cli-one" },
+        { store: "copilot-cli", sessionId: "cli-two" },
+      ],
+      usageEvents: [],
+      chatLinks: [],
+      agentHostProjectState: [],
+      storesScanned: ["agent-host", "copilot-chat", "copilot-cli"],
+      filteredProviderCounts: {},
+    },
+    sessionState: [
+      sessionStateDir("cli-one", { id: "cli-one", name: "User named session", userNamed: true }),
+      sessionStateDir("cli-two", { id: "cli-two", name: "Auto generated name", userNamed: false }),
+    ],
+  };
+
+  const normalized = normalizeScan(result);
+  const byId = new Map(normalized.sessions.map((session) => [session.id, session]));
+
+  assert.equal(byId.get(ORIGIN_EDITOR_ID)?.originStore, "editor-chat");
+  assert.equal(byId.get(ORIGIN_LEGACY_ID)?.originStore, null, "untagged stays null (DR-11)");
+
+  assert.equal(byId.get("cli-agent-one")?.originStore, "agent-host");
+  assert.equal(byId.get("cli-chat-one")?.originStore, "copilot-chat-store");
+  assert.equal(byId.get("cli-cli-one")?.originStore, "copilot-cli");
+
+  // `user_named: true` → the workspace name becomes the title.
+  assert.equal(byId.get("cli-cli-one")?.title, "User named session");
+  // `user_named: false` → no title invented from an automatic name.
+  assert.equal(byId.get("cli-cli-two")?.title, null);
+
+  // Title posture (card 004 R8): the user-named label survives redaction
+  // verbatim, while an absent title keeps the stable untitled hash.
+  const userNamed = byId.get("cli-cli-one");
+  assert.ok(userNamed);
+  assert.equal(redactSession(userNamed).title, "User named session");
+  const automatic = byId.get("cli-cli-two");
+  assert.ok(automatic);
+  assert.match(redactSession(automatic).title, /^untitled [0-9a-f]{8}$/);
+});
+
+test("redacts stably within a run, shows titles verbatim, and keeps text hashing idempotent", () => {
   const normalized = normalizeScan(mergeScan());
   const merged = normalized.sessions.find((session) => session.id === MERGE_SESSION_ID);
   assert.ok(merged);
@@ -375,14 +466,26 @@ test("redacts stably within a run, hides raw strings, and is idempotent", () => 
   const second = redactSession(merged);
 
   assert.equal(first.title, second.title);
-  assert.match(first.title, /^title [0-9a-f]{8}$/);
+  assert.equal(first.title, "MERGE SECRET TITLE", "a present title is a user label, shown verbatim");
   assert.match(first.initialLocation ?? "", /^location [0-9a-f]{8}$/);
   assert.match(first.requesterUsername ?? "", /^user [0-9a-f]{8}$/);
   assert.match(first.responderUsername ?? "", /^user [0-9a-f]{8}$/);
-  assert.equal(first.title.includes("MERGE SECRET"), false);
   assert.equal(redactText("hello"), redactText("hello"));
   assert.notEqual(redactText("hello"), redactText("world"));
-  assert.equal(redactText(first.title, "title"), first.title);
+  const placeholder = redactText("hello");
+  assert.equal(redactText(placeholder), placeholder, "placeholders stay idempotent");
+});
+
+test("title posture: present title verbatim, absent title keeps untitled <hash8>(seed)", () => {
+  const seed = "session-seed";
+  assert.equal(redactTitle("Custom title", seed), "Custom title");
+  assert.equal(redactTitle("   spaced label   ", seed), "   spaced label   ", "verbatim, not trimmed");
+
+  const missing = redactTitle(null, seed);
+  assert.match(missing, /^untitled [0-9a-f]{8}$/);
+  assert.equal(redactTitle("", seed), missing, "empty title uses the same fallback");
+  assert.equal(redactTitle(null, seed), missing, "fallback is deterministic for a seed");
+  assert.notEqual(redactTitle(null, "other-seed"), missing, "the seed still keys the fallback");
 });
 
 test("keyed redaction: placeholders are stable within a run and differ across secrets", () => {
@@ -484,6 +587,7 @@ function filterSession(
     modelIds: [],
     hasTokenUsage: false,
     tokenTotal: null,
+    originStore: null,
     parentId: null,
     childIds: [],
     diagnostics: [],
@@ -725,6 +829,234 @@ test("null session endpoints are unbounded; a null request timestamp needs an un
   assert.equal(later.totals.activeDays, 0);
 });
 
+/* --------------------------- card 004: store scoping + session series */
+
+function storeScopeFixture(): NormalizedScan {
+  const sessions = [
+    filterSession({
+      id: "store-editor",
+      projectPath: "C:\\Work\\Alpha",
+      createdAt: DAY_ONE,
+      lastActivityAt: DAY_ONE + 1_000,
+      requestCount: 1,
+      originStore: "editor-chat",
+    }),
+    filterSession({
+      id: "store-empty",
+      projectPath: null,
+      createdAt: DAY_TWO,
+      lastActivityAt: DAY_TWO + 1_000,
+      requestCount: 1,
+      originStore: "empty-window",
+    }),
+    filterSession({
+      id: "store-untagged",
+      projectPath: "C:\\Work\\Alpha",
+      createdAt: DAY_ONE + 500,
+      lastActivityAt: DAY_ONE + 500,
+      requestCount: 1,
+      originStore: null,
+    }),
+  ];
+  const requests = [
+    filterRequest({ id: "store-r-editor", sessionId: "store-editor", timestamp: DAY_ONE + 100 }),
+    filterRequest({ id: "store-r-empty", sessionId: "store-empty", timestamp: DAY_TWO }),
+    filterRequest({
+      id: "store-r-untagged",
+      sessionId: "store-untagged",
+      timestamp: DAY_ONE + 200,
+    }),
+  ];
+  return {
+    sessions,
+    requests,
+    diagnostics: [],
+    stats: { filesScanned: 3, jsonlLines: 0, skipped: 0 },
+  };
+}
+
+test("buildViewData scopes sessions and metrics to one origin store before redaction", () => {
+  const normalized = storeScopeFixture();
+
+  const editor = buildViewData(normalized, { storeFilter: "editor-chat" });
+  assert.deepEqual(editor.sessions.map((session) => session.id), ["store-editor"]);
+  assert.equal(editor.sessions[0]?.originStore, "editor-chat");
+  assert.deepEqual(editor.requests.map((request) => request.id), ["store-r-editor"]);
+  assert.deepEqual(editor.metrics.totals, { sessions: 1, requests: 1, activeDays: 1 });
+  assert.deepEqual(
+    editor.metrics.sessions.map((point) => point.sessionId),
+    ["store-editor"],
+  );
+
+  const emptyWindow = buildViewData(normalized, { storeFilter: "empty-window" });
+  assert.deepEqual(emptyWindow.sessions.map((session) => session.id), ["store-empty"]);
+
+  // F5 leniency: unknown store → empty data, no error.
+  const unknown = buildViewData(normalized, { storeFilter: "no-such-store" });
+  assert.deepEqual(unknown.sessions, []);
+  assert.deepEqual(unknown.requests, []);
+  assert.deepEqual(unknown.metrics.totals, { sessions: 0, requests: 0, activeDays: 0 });
+  assert.deepEqual(unknown.metrics.sessions, []);
+  assert.equal(unknown.metrics.sessionsTotal, 0);
+  assert.equal(unknown.metrics.sessionsTruncated, false);
+
+  // Untagged sessions are excluded whenever a store filter is present; an
+  // absent filter keeps them (no behavior change for existing callers).
+  const all = buildViewData(normalized, {});
+  assert.equal(all.sessions.length, 3);
+  const untaggedOnly = all.sessions.find((session) => session.id === "store-untagged");
+  assert.ok(untaggedOnly);
+  assert.equal(untaggedOnly.originStore, null);
+});
+
+test("buildViewData composes store scope with the time and project metrics filters", () => {
+  const normalized = storeScopeFixture();
+  // Production enables verbatim project paths, so the project fold sees the
+  // real path the filter names (card 003 F1).
+  try {
+    configureRedaction({ showProjectPaths: true });
+
+    const composed = buildViewData(normalized, {
+      storeFilter: "editor-chat",
+      metricsFilter: {
+        fromMs: DAY_ONE,
+        toMs: DAY_ONE + 500,
+        projectKeys: new Set([sessionProjectKey("C:\\Work\\Alpha")]),
+      },
+    });
+
+    assert.deepEqual(
+      composed.sessions.map((session) => session.id),
+      ["store-editor"],
+    );
+    assert.deepEqual(composed.metrics.totals, { sessions: 1, requests: 1, activeDays: 1 });
+    assert.deepEqual(composed.metrics.daily, [{ date: "2024-10-27", requests: 1 }]);
+    assert.equal(composed.metrics.sessionsTotal, 1);
+
+    // Store first, then project: a store with no sessions in that project is empty.
+    const emptyProject = buildViewData(normalized, {
+      storeFilter: "empty-window",
+      metricsFilter: { projectKeys: new Set([sessionProjectKey("C:\\Work\\Alpha")]) },
+    });
+    assert.deepEqual(emptyProject.metrics.totals, { sessions: 0, requests: 0, activeDays: 0 });
+  } finally {
+    configureRedaction({ showProjectPaths: false });
+  }
+});
+
+test("computeMetrics emits a bounded, ascending per-session token series", () => {
+  const sessions: Session[] = [];
+  const requests: Request[] = [];
+  for (let index = 0; index < 205; index += 1) {
+    const id = `series-${String(index).padStart(3, "0")}`;
+    sessions.push(
+      filterSession({
+        id,
+        projectPath: null,
+        createdAt: DAY_ONE + index * 1_000,
+        lastActivityAt: DAY_ONE + index * 1_000,
+      }),
+    );
+  }
+  requests.push(
+    filterRequest({
+      id: "series-usage",
+      sessionId: "series-000",
+      timestamp: DAY_ONE,
+      usage: {
+        promptTokens: 10,
+        outputTokens: 5,
+        totalTokens: 15,
+        cachedTokens: null,
+        reasoningTokens: null,
+      },
+    }),
+  );
+
+  const metrics = computeMetrics(sessions, requests);
+  assert.equal(metrics.sessionsTotal, 205);
+  assert.equal(metrics.sessionsTruncated, true);
+  assert.equal(metrics.sessions.length, 200, "the series is capped at 200 entries");
+  assert.deepEqual(metrics.sessions[0], {
+    sessionId: "series-000",
+    startedAt: DAY_ONE,
+    tokenTotal: 15,
+    requestCount: 1,
+  });
+  assert.equal(metrics.sessions[1]?.tokenTotal, null, "no usage is never an invented 0");
+
+  const startedAt = metrics.sessions.map((point) => point.startedAt ?? Number.NEGATIVE_INFINITY);
+  for (let index = 1; index < startedAt.length; index += 1) {
+    assert.ok(
+      (startedAt[index - 1] ?? Number.NEGATIVE_INFINITY) <=
+        (startedAt[index] ?? Number.NEGATIVE_INFINITY),
+      "the series is ascending by startedAt",
+    );
+  }
+});
+
+test("session series sorts null starts last and derives tokenTotal from filtered requests", () => {
+  const sessions = [
+    filterSession({
+      id: "series-null",
+      projectPath: null,
+      createdAt: null,
+      lastActivityAt: null,
+    }),
+    filterSession({ id: "series-late", projectPath: null, createdAt: DAY_TWO, lastActivityAt: DAY_TWO }),
+    filterSession({ id: "series-early", projectPath: null, createdAt: DAY_ONE, lastActivityAt: DAY_ONE }),
+  ];
+  const requests = [
+    filterRequest({ id: "series-r-null", sessionId: "series-null", timestamp: null }),
+    filterRequest({
+      id: "series-r-zero",
+      sessionId: "series-late",
+      timestamp: DAY_TWO,
+      usage: {
+        promptTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+        cachedTokens: null,
+        reasoningTokens: null,
+      },
+    }),
+  ];
+
+  const metrics = computeMetrics(sessions, requests);
+  assert.deepEqual(
+    metrics.sessions.map((point) => point.sessionId),
+    ["series-early", "series-late", "series-null"],
+    "null startedAt sorts last",
+  );
+  assert.equal(metrics.sessionsTotal, 3);
+  assert.equal(metrics.sessionsTruncated, false);
+  assert.deepEqual(metrics.sessions[1], {
+    sessionId: "series-late",
+    startedAt: DAY_TWO,
+    tokenTotal: 0,
+    requestCount: 1,
+  });
+  assert.deepEqual(metrics.sessions[2], {
+    sessionId: "series-null",
+    startedAt: null,
+    tokenTotal: null,
+    requestCount: 1,
+  });
+
+  // The series token total follows the filtered request set, not the whole
+  // session. The null-endpoint session stays (unbounded), but its timestamp-less
+  // request falls out of the bounded window.
+  const windowed = computeMetrics(sessions, requests, { fromMs: DAY_TWO, toMs: DAY_TWO + 1 });
+  assert.deepEqual(
+    windowed.sessions.map((point) => point.sessionId),
+    ["series-late", "series-null"],
+    "the time window narrows the series too",
+  );
+  assert.equal(windowed.sessionsTotal, 2);
+  assert.equal(windowed.sessions[1]?.requestCount, 0);
+  assert.equal(windowed.sessions[1]?.tokenTotal, null);
+});
+
 test("computes per-session trajectory metrics and handles zero-request sessions", () => {
   const normalized = normalizeScan(metricsScan());
   const s1 = normalized.sessions.find((session) => session.id === METRICS_S1);
@@ -757,14 +1089,13 @@ test("computes per-session trajectory metrics and handles zero-request sessions"
   assert.equal(Number.isFinite(s3Metrics.activeDays), true);
 });
 
-test("buildViewData is the redaction boundary and leaks no raw strings", () => {
+test("buildViewData is the redaction boundary: titles verbatim, other free-form strings keyed", () => {
   const view = buildViewData(normalizeScan(mergeScan()), { generatedAt: FIXED_GENERATED_AT });
   assert.equal(view.formatVersion, 2);
   assert.equal(view.generatedAt, FIXED_GENERATED_AT);
 
   const serialized = JSON.stringify(view);
   for (const secret of [
-    "MERGE SECRET TITLE",
     "MERGE SECRET LOCATION",
     "MERGE SECRET USER",
     "MERGE SECRET RESPONDER",
@@ -774,7 +1105,7 @@ test("buildViewData is the redaction boundary and leaks no raw strings", () => {
 
   const merged = view.sessions.find((session) => session.id === MERGE_SESSION_ID);
   assert.ok(merged);
-  assert.match(merged.title, /^title [0-9a-f]{8}$/);
+  assert.equal(merged.title, "MERGE SECRET TITLE", "the short user title is shown verbatim");
 
   const empty = view.sessions.find((session) => session.id === EMPTY_SESSION_ID);
   assert.ok(empty);
@@ -797,7 +1128,8 @@ test("exports versioned stable JSON with the expected key order", () => {
   ]);
   assert.equal(parsed.formatVersion, 2);
   assert.equal(parsed.generatedAt, FIXED_GENERATED_AT);
-  assert.equal(output.includes("MERGE SECRET"), false);
+  assert.equal(output.includes("MERGE SECRET TITLE"), true, "titles are a verbatim user label");
+  assert.equal(output.includes("MERGE SECRET LOCATION"), false);
 });
 
 test("exports Markdown sections and tables without raw strings", () => {
@@ -817,7 +1149,8 @@ test("exports Markdown sections and tables without raw strings", () => {
   }
   assert.ok(output.includes(`Generated at: ${FIXED_GENERATED_AT}`));
   assert.ok(output.includes("| Model | Requests |"));
-  assert.equal(output.includes("MERGE SECRET"), false);
+  assert.equal(output.includes("MERGE SECRET TITLE"), true, "the verdict title is a user label");
+  assert.equal(output.includes("MERGE SECRET LOCATION"), false);
 });
 
 test("exports self-contained HTML with no external URLs", () => {
@@ -829,22 +1162,25 @@ test("exports self-contained HTML with no external URLs", () => {
   assert.ok(html.includes("<table>"));
   assert.equal(/https?:\/\//i.test(html), false, "HTML must not reference external URLs");
   assert.equal(/<(?:script|link|img|iframe)\b/i.test(html), false, "HTML must be self-contained");
-  assert.equal(html.includes("MERGE SECRET"), false);
+  assert.equal(html.includes("MERGE SECRET TITLE"), true, "the title is a user label");
+  assert.equal(html.includes("MERGE SECRET LOCATION"), false);
 });
 
 test("exporters re-redact a hand-assembled payload (defence in depth)", () => {
   const tainted = buildViewData(normalizeScan(mergeScan()), {
     generatedAt: FIXED_GENERATED_AT,
   });
-  tainted.sessions[0].title = "LEAKED TITLE";
+  // Titles are a verbatim user label under the 2026-11-27 posture; locations
+  // and usernames must still be keyed by the export gate.
+  tainted.sessions[0].title = "Hand-assembled label";
   tainted.sessions[0].initialLocation = "LEAKED LOCATION";
   tainted.sessions[0].requesterUsername = "LEAKED USER";
 
   for (const output of [exportJson(tainted), exportMarkdown(tainted), exportHtml(tainted)]) {
-    for (const secret of ["LEAKED TITLE", "LEAKED LOCATION", "LEAKED USER"]) {
+    for (const secret of ["LEAKED LOCATION", "LEAKED USER"]) {
       assert.equal(output.includes(secret), false, `export leaked ${secret}`);
     }
-    assert.ok(output.includes("title "), "exports should show hash labels");
+    assert.ok(output.includes("Hand-assembled label"), "a short title is shown verbatim");
   }
 });
 
@@ -922,7 +1258,7 @@ test("degrades gracefully when only Class A snapshots exist (no usage)", () => {
   const output = exportJson(view);
   const parsed = JSON.parse(output) as ExportPayload;
   assert.equal(parsed.metrics.models[0].tokenUsage, null);
-  assert.equal(output.includes("CLASS A SECRET"), false);
+  assert.equal(output.includes("CLASS A SECRET"), true, "titles are verbatim user labels");
   assert.equal(output.includes("NaN"), false);
 });
 
@@ -970,19 +1306,20 @@ test("runs end-to-end on the committed fixtures without leaking fixture strings"
     const outputs = [exportJson(view), exportMarkdown(view), exportHtml(view)];
     for (const output of outputs) {
       for (const forbidden of [
-        "<synthetic title",
         "<synthetic location",
         "<synthetic requester",
         "<synthetic responder",
         "<synthetic prompt",
         "<synthetic response",
         "<synthetic future",
-        "<synthetic empty window title",
         "synthetic-agent",
       ]) {
         assert.equal(output.includes(forbidden), false, `export leaked ${forbidden}`);
       }
+      // Titles are short user labels and now pass verbatim (2026-11-27).
     }
+    // JSON keeps the raw title; HTML/Markdown may escape angle brackets.
+    assert.equal(outputs[0]?.includes("<synthetic title>"), true, "fixture titles are verbatim");
   } finally {
     await rm(tempRoot, { recursive: true, force: true });
   }
@@ -1346,13 +1683,13 @@ test("redaction config: project paths are gated, every other string stays keyed"
     const hidden = redactSession(merged);
     assert.match(hidden.projectPath ?? "", /^location [0-9a-f]{8}$/);
     assert.equal((hidden.projectPath ?? "").includes("SECRET-PROJECT"), false);
-    assert.match(hidden.title, /^title [0-9a-f]{8}$/);
+    assert.equal(hidden.title, "MERGE SECRET TITLE", "titles are verbatim, not path-gated");
 
     configureRedaction({ runSecret: "redaction-config-test", showProjectPaths: true });
     const shown = redactSession(merged);
     assert.equal(shown.projectPath, "C:/work/SECRET-PROJECT");
-    assert.match(shown.title, /^title [0-9a-f]{8}$/, "other strings stay hashed");
-    assert.equal(shown.title.includes("MERGE SECRET"), false);
+    assert.equal(shown.title, "MERGE SECRET TITLE", "titles stay verbatim in both postures");
+    assert.equal(shown.initialLocation?.includes("MERGE SECRET"), false);
 
     // A secret-only reconfigure must not flip the path posture.
     configureRedaction({ runSecret: "redaction-config-test" });
@@ -1362,7 +1699,8 @@ test("redaction config: project paths are gated, every other string stays keyed"
     const shownView = view.sessions.find((session) => session.id === MERGE_SESSION_ID);
     assert.ok(shownView);
     assert.equal(shownView.projectPath, "C:/work/SECRET-PROJECT");
-    assert.equal(JSON.stringify(view).includes("MERGE SECRET"), false);
+    assert.equal(JSON.stringify(view).includes("MERGE SECRET LOCATION"), false);
+    assert.equal(JSON.stringify(view).includes("MERGE SECRET TITLE"), true);
 
     const tampered = structuredClone(view);
     const tamperedSession = tampered.sessions.find((session) => session.id === MERGE_SESSION_ID);
@@ -1568,6 +1906,7 @@ function redactedSession(overrides: Partial<RedactedSession> = {}): RedactedSess
     modelIds: [],
     hasTokenUsage: false,
     tokenTotal: null,
+    originStore: null,
     parentId: null,
     childIds: [],
     diagnostics: [],

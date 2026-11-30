@@ -16,6 +16,7 @@
 
 import { createHash } from "node:crypto";
 
+import { STORE_KEYS } from "../adapter/types.ts";
 import type {
   AdapterDiagnostic,
   AdapterScanResult,
@@ -27,6 +28,7 @@ import type {
   RawStoreUsageEvent,
   RawSummaryUsage,
   StorageClass,
+  StoreKey,
 } from "../adapter/types.ts";
 
 import { asRedactable } from "./types.ts";
@@ -64,6 +66,7 @@ interface SessionAccumulator {
   qualifiedId: string | null;
   title: Redactable | null;
   titleSource: StorageClass | null;
+  originStore: StoreKey | null;
   creationDate: number | null;
   lastMessageDate: number | null;
   initialLocation: Redactable | null;
@@ -115,8 +118,15 @@ export function normalizeScan(
   // ids), so a chat request and a store usage event can never double-count.
   const storeRows = result.stores?.sessions ?? [];
   const mergedStoreSessions = mergeStoreSessions(storeRows);
+  // Card 004 Phase 1: a copilot-cli store row surfaces the user-authored
+  // `workspace.yaml` name as its title, but ONLY when `user_named: true`.
+  // The walker never creates a RawSession (it feeds links/project mappings), so
+  // the title is attached here while the store row becomes a RawSession.
+  const cliTitles = userNamedSessionTitles(result.sessionState ?? []);
   for (const { rawId, record } of mergedStoreSessions) {
     const raw = storeSessionAsRawSession(record, rawId);
+    const cliTitle = raw.originStore === "copilot-cli" ? cliTitles.get(rawId) : undefined;
+    if (cliTitle !== undefined) raw.customTitle = cliTitle;
     const qualifiedId = `${STORE_SESSION_PREFIX}${rawId}`;
     // Keyed by the qualified id so store usage rows (which carry it) resolve
     // here, while `sessionId` stays the bare uuid for alias/project resolution.
@@ -299,6 +309,26 @@ function storeRawSessionId(value: string | undefined): string | undefined {
   return tail !== undefined && tail.length > 0 ? tail : undefined;
 }
 
+/**
+ * Origin store for a SQLite row (card 004 Phase 1).
+ *
+ * The three read-only store sources keep their canonical keys here — the one
+ * place store rows become `RawSession`s. `~/.copilot/session-state/<uuid>/`
+ * directories never become RawSessions (they feed parent links and project
+ * mappings only), so the CLI session space is tagged through the `copilot-cli`
+ * store rows that share the same raw UUID.
+ */
+function storeOrigin(store: RawStoreSession["store"]): StoreKey {
+  switch (store) {
+    case "agent-host":
+      return "agent-host";
+    case "copilot-chat":
+      return "copilot-chat-store";
+    case "copilot-cli":
+      return "copilot-cli";
+  }
+}
+
 /** Synthetic raw session so a store row flows through the normal merge path. */
 function storeSessionAsRawSession(record: RawStoreSession, rawId: string): RawSession {
   return {
@@ -306,12 +336,45 @@ function storeSessionAsRawSession(record: RawStoreSession, rawId: string): RawSe
     workspaceHash: record.store,
     relativePath: storeRelativePath(record.store),
     sizeBytes: 0,
+    originStore: storeOrigin(record.store),
     // Bare uuid: aliases and project mappings resolve on it; the emitted id is
     // the store-qualified `cli-<uuid>` assigned by the caller.
     sessionId: rawId,
     creationDate: minNullableNumber(record.startTime, parseIsoTimestamp(record.createdAt)),
     lastMessageDate: maxNullableNumber(record.modifiedTime, parseIsoTimestamp(record.updatedAt)),
   };
+}
+
+/**
+ * Map a raw CLI uuid to its user-authored `workspace.yaml` name, but only for
+ * directories with `user_named: true` (card 004 Phase 1, DR-2: a short user
+ * label, never a chat body). Both the directory name and `workspace.id` are
+ * aliased, matching the way store ids resolve elsewhere.
+ */
+function userNamedSessionTitles(
+  sessionState: readonly RawSessionStateSession[],
+): Map<string, string> {
+  const titles = new Map<string, string>();
+  for (const session of sessionState) {
+    const workspace = session.workspace;
+    if (workspace === undefined || workspace.userNamed !== true) continue;
+    const name = nonEmpty(workspace.name);
+    if (name === null) continue;
+    for (const alias of [session.sessionId, workspace.id]) {
+      if (typeof alias !== "string" || alias.length === 0) continue;
+      if (!titles.has(alias)) titles.set(alias, name);
+      const lower = alias.toLowerCase();
+      if (!titles.has(lower)) titles.set(lower, name);
+    }
+  }
+  return titles;
+}
+
+/** Canonical store key or `null` for an untagged/unknown raw value (DR-11). */
+function storeKeyOrNull(value: string | undefined): StoreKey | null {
+  return typeof value === "string" && (STORE_KEYS as readonly string[]).includes(value)
+    ? (value as StoreKey)
+    : null;
 }
 
 function storeRelativePath(store: RawStoreSession["store"]): string {
@@ -359,6 +422,7 @@ function createSessionAccumulator(key: string, raw: RawSession): SessionAccumula
     qualifiedId: null,
     title: null,
     titleSource: null,
+    originStore: storeKeyOrNull(raw.originStore),
     creationDate: finiteOrNull(raw.creationDate),
     lastMessageDate: finiteOrNull(raw.lastMessageDate),
     initialLocation: null,
@@ -370,6 +434,9 @@ function createSessionAccumulator(key: string, raw: RawSession): SessionAccumula
 
 function mergeSessionAccumulator(accumulator: SessionAccumulator, raw: RawSession): void {
   if (accumulator.sessionId === null) accumulator.sessionId = nonEmpty(raw.sessionId);
+  // Origin tagging is read-time metadata: the first tagged record wins and an
+  // untagged record never clears a tagged one.
+  if (accumulator.originStore === null) accumulator.originStore = storeKeyOrNull(raw.originStore);
 
   const title = nonEmpty(raw.customTitle);
   if (title !== null) {
@@ -505,6 +572,7 @@ function materializeSession(
       .sort(),
     hasTokenUsage: sessionRequests.some((request) => request.usage !== null),
     tokenTotal: computeTokenTotal(sessionRequests),
+    originStore: accumulator.originStore,
     parentId: links.parentOf.get(id) ?? null,
     childIds,
     diagnostics: diagnostics.filter((diagnostic) => accumulator.files.has(diagnostic.file)),

@@ -386,6 +386,77 @@ test("discovers the globalStorage/emptyWindowChatSessions layout", () => {
   assert.equal(session.customTitle, "<synthetic empty window title>");
 });
 
+/**
+ * Read the synthetic origin marker committed with a chat fixture (DR-12). JSON
+ * snapshots carry `__originStore` next to `__schemaVersion`; op-logs carry it on
+ * the kind-0 root (`v.__originStore`). The markers are the test oracle only —
+ * the adapter derives `originStore` from the source path and ignores the field.
+ */
+async function fixtureOriginMarker(fixture: string, target: string): Promise<string | undefined> {
+  const text = await readFile(join(FIXTURES_ROOT, ...fixture.split("/")), "utf8");
+  if (target.endsWith(".jsonl")) {
+    const firstLine = text.split("\n")[0] ?? "";
+    const parsed = JSON.parse(firstLine) as { v?: { __originStore?: unknown } };
+    return typeof parsed.v?.__originStore === "string" ? parsed.v.__originStore : undefined;
+  }
+  const parsed = JSON.parse(text) as { __originStore?: unknown };
+  return typeof parsed.__originStore === "string" ? parsed.__originStore : undefined;
+}
+
+test("tags every chat-file session with its fixture origin marker (card 004, DR-12)", async () => {
+  const result = getScan();
+
+  for (const entry of FIXTURE_TREE) {
+    const expected = await fixtureOriginMarker(entry.fixture, entry.target);
+    assert.equal(
+      typeof expected,
+      "string",
+      `fixture ${entry.fixture} must carry an explicit __originStore marker`,
+    );
+    const session = result.sessions.find((candidate) => candidate.relativePath === entry.target);
+    assert.ok(session, `missing scanned session for ${entry.target}`);
+    assert.equal(session.originStore, expected, `${entry.target} origin store`);
+  }
+
+  // The two chat-file origins are distinguished by source directory, not by a
+  // marker the adapter reads.
+  assert.equal(
+    result.sessions.find((session) => session.relativePath === CLASS_A_PATH)?.originStore,
+    "editor-chat",
+  );
+  assert.equal(
+    result.sessions.find((session) => session.relativePath === EMPTY_WINDOW_PATH)?.originStore,
+    "empty-window",
+  );
+});
+
+test("tags each SQLite store session with its canonical origin store (card 004, DR-12)", async () => {
+  const result = getScan();
+  const normalized = normalizeScan(result);
+  const byId = new Map(normalized.sessions.map((session) => [session.id, session]));
+
+  assert.equal(
+    byId.get("cli-11111111-1111-4111-8111-111111111111")?.originStore,
+    "agent-host",
+  );
+  assert.equal(byId.get("cli-chat-session-1")?.originStore, "copilot-chat-store");
+  assert.equal(byId.get("cli-cli-session-1")?.originStore, "copilot-cli");
+
+  // The SQL fixtures carry the same explicit marker (schema-version comment
+  // block), so a fixture change that moves a store is a deliberate edit.
+  const markers: ReadonlyArray<readonly [string, string]> = [
+    ["agent-host-schema-v1.sql", "agent-host"],
+    ["copilot-chat-session-store-v3.sql", "copilot-chat-store"],
+    ["copilot-cli-session-store-v10.sql", "copilot-cli"],
+  ];
+  for (const [fixture, expected] of markers) {
+    const text = await readFile(join(FIXTURES_ROOT, fixture), "utf8");
+    assert.match(text, /-- __schemaVersion: \d+/u, `${fixture} keeps its schema marker`);
+    const marker = /^-- __originStore: ([a-z-]+)$/mu.exec(text);
+    assert.equal(marker?.[1], expected, `${fixture} origin marker`);
+  }
+});
+
 test("scans the three SQLite stores read-only and keeps only Copilot agent sessions", () => {
   const result = getScan();
   assert.ok(result.stores);

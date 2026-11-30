@@ -51,6 +51,7 @@ import type {
   RawSummaryUsage,
   ScanVsCodeStorageOptions,
   StorageClass,
+  StoreKey,
 } from "./types.ts";
 
 /**
@@ -90,6 +91,8 @@ const AGENT_HOST_RELATIVE_PATH = "globalStorage/agent-host.db";
 const COPILOT_CHAT_RELATIVE_PATH = "globalStorage/github.copilot-chat/session-store.db";
 const CLI_STORE_RELATIVE_PATH = ".copilot/session-store.db";
 const SESSION_STATE_RELATIVE_PATH = ".copilot/session-state";
+const WORKSPACE_STORAGE_RELATIVE_PATH = "workspaceStorage";
+const EMPTY_WINDOW_RELATIVE_PATH = "globalStorage/emptyWindowChatSessions";
 
 const COPILOT_CHAT_SCHEMA_VERSION = 3;
 const CLI_STORE_SCHEMA_VERSION = 10;
@@ -363,6 +366,21 @@ function storageClassForName(fileName: string): StorageClass | undefined {
   const extension = extname(fileName).toLowerCase();
   if (extension === JSON_EXTENSION) return "class-a";
   if (extension === JSONL_EXTENSION) return "class-b";
+  return undefined;
+}
+
+/**
+ * Origin store for a chat-file session, derived from its scan-relative path
+ * (card 004 Phase 1). `workspaceStorage/<hash>/chatSessions/**` is an
+ * editor-chat session; `globalStorage/emptyWindowChatSessions/**` is an
+ * empty-window session. Anything else is a legacy/unknown path and stays
+ * untagged (`undefined`), which core turns into `originStore: null` (DR-11).
+ *
+ * This is read-time metadata only: nothing is written back to storage (DR-1).
+ */
+function originStoreForRelativePath(relativePath: string): StoreKey | undefined {
+  if (relativePath.startsWith(`${EMPTY_WINDOW_RELATIVE_PATH}/`)) return "empty-window";
+  if (relativePath.startsWith(`${WORKSPACE_STORAGE_RELATIVE_PATH}/`)) return "editor-chat";
   return undefined;
 }
 
@@ -1495,6 +1513,9 @@ function buildSession(
     source,
   };
 
+  const originStore = originStoreForRelativePath(file.relativePath);
+  if (originStore !== undefined) session.originStore = originStore;
+
   const schemaVersion = numberField(snapshot, "__schemaVersion");
   if (schemaVersion !== undefined) {
     session.schemaVersion = schemaVersion;
@@ -1703,6 +1724,8 @@ export type {
   SqliteStoreId,
   StorageClass,
 } from "./types.ts";
+export { STORE_KEYS, STORE_LABELS } from "./types.ts";
+export type { StoreKey } from "./types.ts";
 export type {
   RawInputState,
   RawMessage,

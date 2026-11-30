@@ -73,6 +73,13 @@ export interface Session {
   hasTokenUsage: boolean;
   /** Sum of per-request token totals; `null` only when no request has usage. */
   tokenTotal: number | null;
+  /**
+   * Origin store this session was read from (card 004 Phase 1), or `null` for a
+   * legacy/untagged path (DR-11 tolerance). Canonical values are the adapter's
+   * `STORE_KEYS`; untagged sessions are counted under no store and are excluded
+   * whenever a store filter is active.
+   */
+  originStore: string | null;
   parentId: string | null;
   childIds: string[];
   diagnostics: CoreDiagnostic[];
@@ -114,6 +121,8 @@ export interface RedactedSession {
   modelIds: string[];
   hasTokenUsage: boolean;
   tokenTotal: number | null;
+  /** Origin store key, or `null` when the session could not be tagged (DR-11). */
+  originStore: string | null;
   parentId: string | null;
   childIds: string[];
   diagnostics: CoreDiagnostic[];
@@ -203,6 +212,36 @@ export interface AggregateMetrics {
   models: ModelUsage[];
   timing: ModelTiming;
   topSessions: TopSession[];
+  /**
+   * Bounded per-session token series (card 004 Phase 1), derived from the SAME
+   * filtered session+request sets as every other aggregate. Sorted ascending by
+   * `startedAt` (see {@link SessionTokenSeriesPoint}); capped at 200 entries.
+   * Distinct from `topSessions`, which is request-count ranked and unbounded by
+   * start time.
+   */
+  sessions: SessionTokenSeriesPoint[];
+  /** `true` when more than 200 series entries existed before the cap. */
+  sessionsTruncated: boolean;
+  /** Number of series entries before the cap (i.e. the filtered session count). */
+  sessionsTotal: number;
+}
+
+/**
+ * One point of the bounded per-session token series on `/api/metrics`.
+ *
+ * `startedAt` is the session `createdAt` when known, otherwise the earliest
+ * finite request timestamp in the filtered set, otherwise `null`. Rows with a
+ * `null` start sort last (ascending) and are still emitted, so the series stays
+ * one entry per filtered session. `tokenTotal` uses the existing per-request
+ * total semantics (`totalTokens`, falling back to `promptTokens + outputTokens`)
+ * and is `null` when no request in the filtered set carries usage — never an
+ * invented zero.
+ */
+export interface SessionTokenSeriesPoint {
+  sessionId: string;
+  startedAt: number | null;
+  tokenTotal: number | null;
+  requestCount: number;
 }
 
 /** Per-session metrics for the trajectory view. */
@@ -268,4 +307,15 @@ export interface BuildViewDataOptions {
    * unaffected: the filter only narrows which normalized records are counted.
    */
   metricsFilter?: MetricsFilter;
+  /**
+   * Optional single origin-store scope (card 004 Phase 1). Sessions are narrowed
+   * by `originStore` equality BEFORE redaction and metrics; requests are then
+   * narrowed to the surviving session ids. It composes with `metricsFilter`
+   * (time + project) as an additional, earlier narrowing step.
+   *
+   * An empty/absent value means no store filter. A value that matches no session
+   * (including an unknown key) yields empty data with no error (F5 leniency);
+   * `originStore === null` sessions are excluded whenever this is present.
+   */
+  storeFilter?: string;
 }

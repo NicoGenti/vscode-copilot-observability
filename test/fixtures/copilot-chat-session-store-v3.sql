@@ -1,5 +1,6 @@
 -- Synthetic fixture for `globalStorage/github.copilot-chat/session-store.db` (DR-12).
 -- __schemaVersion: 3
+-- __originStore: copilot-chat-store
 -- Only the tables the adapter reads are pinned here; content-bearing tables
 -- (turns/search index) are intentionally absent. No real chat content.
 

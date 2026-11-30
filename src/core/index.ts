@@ -13,6 +13,11 @@ export type { RunScanOptions } from "./scan.ts";
 export type { MetricsSession } from "./metrics.ts";
 export { computeMetrics, computeSessionMetrics, computeSessionTokenTotals } from "./metrics.ts";
 export { NO_PROJECT_KEY, foldProjectPath, sessionProjectKey } from "./project.ts";
+// Canonical origin-store keys/labels (card 004 Phase 1). They are defined once in
+// the adapter (the tagging site) and re-exported here so the server and the web
+// mirror consume a single source of truth.
+export { STORE_KEYS, STORE_LABELS } from "../adapter/types.ts";
+export type { StoreKey } from "../adapter/types.ts";
 export {
   buildContextGrowthSeries,
   buildTokenDistributionSeries,

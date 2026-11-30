@@ -1,5 +1,6 @@
 -- Synthetic fixture for `%USERPROFILE%/.copilot/session-store.db` (DR-12).
 -- __schemaVersion: 10
+-- __originStore: copilot-cli
 -- Structural columns only: no turn/search/content-bearing table is created and
 -- every value is a synthetic placeholder.
 

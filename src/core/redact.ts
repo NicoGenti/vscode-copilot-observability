@@ -34,6 +34,15 @@
  * {@link sanitizeExportPayload} honours the same setting for hand-assembled
  * payloads. It defaults to `false`, preserving the v1 hash-only posture until
  * the HTTP server enables it.
+ *
+ * Redaction amendment (card 004 Phase 3, user-approved 2026-11-27):
+ *
+ * "Session titles are short user-authored labels (`customTitle`, plus a
+ * copilot-cli `workspace.yaml` name only when it is user-named). Titles are
+ * emitted verbatim, following the 2026-11-26 project-path amendment. Chat
+ * message bodies remain forbidden in every egress path (DR-2)."
+ *
+ * An absent/empty title keeps the stable `untitled <hash8(session.id)>` label.
  */
 
 import { createHmac, randomBytes } from "node:crypto";
@@ -129,6 +138,9 @@ const STRUCTURAL_STRING_KEYS = new Set([
   "date",
   "code",
   "file",
+  // Origin-store keys are structural vocabulary (`editor-chat`, `copilot-cli`,
+  // …), never user content, so they pass the gate verbatim (card 004 Phase 1).
+  "originStore",
 ]);
 
 /**
@@ -158,10 +170,16 @@ export function redactText(value: string, kind: RedactKind = "text"): string {
   return `${kind} ${hash8(value)}`;
 }
 
-/** Redact a session title to a hash label; missing titles get a stable label. */
+/**
+ * Session-title posture (user decision 2026-11-27): a title is a short
+ * user-authored label, not a chat body, so a present one is shown VERBATIM.
+ * Absent/empty titles keep the stable `untitled <hash8(seed)>` label. Chat
+ * message bodies are still forbidden (DR-2), and every other free-form string
+ * stays keyed.
+ */
 export function redactTitle(value: Redactable | string | null, seed: string): string {
   if (typeof value !== "string" || value.length === 0) return `untitled ${hash8(seed)}`;
-  return redactText(value, "title");
+  return value;
 }
 
 /** Reduce a normalized session to its outbound, redacted shape. */
@@ -188,6 +206,7 @@ export function redactSession(session: Session): RedactedSession {
     modelIds: [...session.modelIds],
     hasTokenUsage: session.hasTokenUsage,
     tokenTotal: session.tokenTotal,
+    originStore: session.originStore,
     parentId: session.parentId === null ? null : safeStructuralId(session.parentId),
     childIds: session.childIds.map(safeStructuralId),
     diagnostics: session.diagnostics.map((diagnostic) => ({ ...diagnostic })),
@@ -228,18 +247,43 @@ export function buildViewData(
   normalized: NormalizedScan,
   options: BuildViewDataOptions = {},
 ): ExportPayload {
+  // Store scoping is the FIRST narrowing step (card 004 Phase 1): sessions are
+  // filtered by `originStore` equality, then requests are restricted to the
+  // surviving session ids, all BEFORE redaction and metrics. An absent/empty
+  // filter is a no-op; an unknown key matches nothing (F5 leniency). Sessions
+  // with `originStore === null` never match a present filter (DR-11).
+  const scoped = applyStoreFilter(
+    normalized.sessions,
+    normalized.requests,
+    options.storeFilter,
+  );
   // Redact before aggregating so the metrics project filter folds the SAME
   // project path the API emits: `/api/metrics?project=` and
   // `/api/sessions?project=` agree under every `showProjectPaths` posture
   // (card 003 F1). Numeric aggregates are unchanged; redaction is not moved.
-  const sessions = normalized.sessions.map(redactSession);
+  const sessions = scoped.sessions.map(redactSession);
   return {
     formatVersion: CORE_FORMAT_VERSION,
     generatedAt: resolveGeneratedAt(options.generatedAt),
     sessions,
-    requests: normalized.requests.map(redactRequest),
-    metrics: computeMetrics(sessions, normalized.requests, options.metricsFilter),
+    requests: scoped.requests.map(redactRequest),
+    metrics: computeMetrics(sessions, scoped.requests, options.metricsFilter),
     scanDiagnostics: summarizeScanDiagnostics(normalized.diagnostics),
+  };
+}
+
+/** Apply the single-store scope before redaction/metrics (card 004 Phase 1). */
+function applyStoreFilter(
+  sessions: readonly Session[],
+  requests: readonly Request[],
+  storeFilter: string | undefined,
+): { sessions: readonly Session[]; requests: readonly Request[] } {
+  if (storeFilter === undefined || storeFilter.length === 0) return { sessions, requests };
+  const selected = sessions.filter((session) => session.originStore === storeFilter);
+  const selectedIds = new Set(selected.map((session) => session.id));
+  return {
+    sessions: selected,
+    requests: requests.filter((request) => selectedIds.has(request.sessionId)),
   };
 }
 
@@ -360,6 +404,8 @@ function safeStructuralId(value: string): string {
 function redactByKey(key: string, value: string): string {
   switch (key) {
     case "title":
+      // Titles are short user-authored labels and pass verbatim (2026-11-27
+      // posture); chat bodies never reach a `title` field.
       return redactTitle(value, value);
     case "initialLocation":
     case "projectPath":

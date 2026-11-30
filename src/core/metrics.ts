@@ -17,6 +17,7 @@ import type {
   Request,
   Session,
   SessionMetrics,
+  SessionTokenSeriesPoint,
   SessionTokenTotal,
   TimingDistribution,
   TokenTotals,
@@ -25,6 +26,9 @@ import type {
 } from "./types.ts";
 
 const TOP_SESSION_LIMIT = 5;
+
+/** Server-side cap for the per-session token series (card 004 Phase 1). */
+const SESSION_SERIES_LIMIT = 200;
 
 /**
  * The session fields the aggregate filter reads. Structural on purpose: the
@@ -73,6 +77,7 @@ export function computeMetrics(
         );
 
   const daily = computeDaily(filteredRequests);
+  const series = computeSessionSeries(filteredSessions, filteredRequests);
   return {
     totals: {
       sessions: filteredSessions.length,
@@ -83,7 +88,72 @@ export function computeMetrics(
     models: computeModelUsage(filteredRequests),
     timing: computeModelTiming(filteredRequests),
     topSessions: computeTopSessions(filteredRequests),
+    sessions: series.entries,
+    sessionsTruncated: series.truncated,
+    sessionsTotal: series.total,
   };
+}
+
+/**
+ * Bounded per-session token series over the FILTERED sets (card 004 Phase 1).
+ *
+ * One entry per filtered session, so `sessionsTotal` equals the filtered
+ * session count. `startedAt` is `createdAt` when known, else the earliest finite
+ * filtered request timestamp, else `null` (such rows sort last, ascending, and
+ * are still emitted). `tokenTotal` follows `requestTokenTotal` semantics over
+ * the filtered requests: `null` when none carries usage, never an invented 0.
+ * The first {@link SESSION_SERIES_LIMIT} entries are emitted; `truncated`
+ * reports whether more existed.
+ */
+function computeSessionSeries(
+  sessions: readonly MetricsSession[],
+  requests: readonly Request[],
+): { entries: SessionTokenSeriesPoint[]; truncated: boolean; total: number } {
+  const requestsBySession = new Map<string, Request[]>();
+  for (const request of requests) {
+    const bucket = requestsBySession.get(request.sessionId);
+    if (bucket === undefined) requestsBySession.set(request.sessionId, [request]);
+    else bucket.push(request);
+  }
+
+  const rows: SessionTokenSeriesPoint[] = sessions.map((session) => {
+    const own = requestsBySession.get(session.id) ?? [];
+    return {
+      sessionId: session.id,
+      startedAt: session.createdAt ?? minRequestTimestamp(own),
+      tokenTotal: computeTokenTotal(own),
+      requestCount: own.length,
+    };
+  });
+  rows.sort(compareSessionSeries);
+
+  return {
+    entries: rows.slice(0, SESSION_SERIES_LIMIT),
+    truncated: rows.length > SESSION_SERIES_LIMIT,
+    total: rows.length,
+  };
+}
+
+/** Ascending start time with nulls last; ties break by session id (stable paging). */
+function compareSessionSeries(
+  left: SessionTokenSeriesPoint,
+  right: SessionTokenSeriesPoint,
+): number {
+  if (left.startedAt === null && right.startedAt === null) {
+    return left.sessionId.localeCompare(right.sessionId);
+  }
+  if (left.startedAt === null) return 1;
+  if (right.startedAt === null) return -1;
+  return left.startedAt - right.startedAt || left.sessionId.localeCompare(right.sessionId);
+}
+
+function minRequestTimestamp(requests: readonly Request[]): number | null {
+  let earliest: number | null = null;
+  for (const request of requests) {
+    if (!isFiniteNumber(request.timestamp)) continue;
+    if (earliest === null || request.timestamp < earliest) earliest = request.timestamp;
+  }
+  return earliest;
 }
 
 /**

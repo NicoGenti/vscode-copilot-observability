@@ -39,6 +39,8 @@ import {
   foldProjectPath,
   NO_PROJECT_KEY,
   runScan,
+  STORE_KEYS,
+  STORE_LABELS,
 } from "../core/index.ts";
 import type {
   ExportPayload,
@@ -47,6 +49,7 @@ import type {
   MetricsFilter,
   NormalizedScan,
   RedactedSession,
+  StoreKey,
 } from "../core/index.ts";
 
 /** Cookie name exchanged by `POST /login`. */
@@ -226,6 +229,28 @@ function parseProjectKeys(params: URLSearchParams): Set<string> | undefined {
   return keys.size === 0 ? undefined : keys;
 }
 
+/**
+ * `store=` single-store scope (card 004 Phase 1).
+ *
+ * Repeated occurrences are tolerated but the FIRST value wins (tested), so a
+ * hand-edited URL cannot combine stores into an implicit union. An absent,
+ * empty or whitespace-only value means "no store filter"; an unknown value is
+ * NOT rejected — core's F5 leniency returns empty data with no error.
+ */
+function parseStoreParam(params: URLSearchParams): string | undefined {
+  const first = params.getAll("store")[0];
+  if (first === undefined) return undefined;
+  const trimmed = first.trim();
+  return trimmed.length === 0 ? undefined : trimmed;
+}
+
+/** One discovered origin store (`sessionCount > 0`) on `GET /api/stores`. */
+interface StoreSummary {
+  key: StoreKey;
+  label: string;
+  sessionCount: number;
+}
+
 /** Guardrail budget query parameters (`?gr.<budget>=`). */
 const GUARDRAIL_BUDGETS = ["tokensTotal", "elapsedMinutes", "requestCount", "waitP90"] as const;
 
@@ -379,6 +404,15 @@ async function handleApi(
     return;
   }
 
+  if (pathname === "/api/stores") {
+    if (method !== "GET") {
+      sendMethodNotAllowed(response);
+      return;
+    }
+    handleStores(context, response);
+    return;
+  }
+
   if (pathname === "/api/sessions") {
     if (method !== "GET") {
       sendMethodNotAllowed(response);
@@ -393,7 +427,7 @@ async function handleApi(
       sendMethodNotAllowed(response);
       return;
     }
-    handleGroups(context, response);
+    handleGroups(context, request, response);
     return;
   }
 
@@ -461,8 +495,10 @@ async function handleApi(
     // The scan-diagnostic summary rides the existing metrics route (DR-6: no
     // new public surface); it is redacted by `buildViewData` already. The filter
     // narrows only which normalized records are aggregated (DR-3: same gate).
+    // Store scope composes as the first narrowing step before time/project.
     const payload = buildViewData(context.normalized, {
       metricsFilter: parsedFilter.filter,
+      storeFilter: parseStoreParam(url.searchParams),
     });
     sendJson(response, 200, { ...payload.metrics, scanDiagnostics: payload.scanDiagnostics });
     return;
@@ -513,7 +549,11 @@ function handleSessionsList(
     direction = directionParam;
   }
 
-  let sessions = buildViewData(context.normalized).sessions;
+  // Store scope is applied inside core (before redaction) and is the FIRST
+  // narrowing step; the project filter below then applies on the surviving set,
+  // so the documented order is store → project → sort → paginate.
+  const store = parseStoreParam(url.searchParams);
+  let sessions = buildViewData(context.normalized, { storeFilter: store }).sessions;
 
   // `project=` selects one group (card 002 Phase 4). The synthetic `(no project)`
   // key selects sessions with no resolved folder. The incoming value is run
@@ -548,9 +588,44 @@ function handleSessionsList(
   });
 }
 
-function handleGroups(context: RouteContext, response: ServerResponse): void {
-  const groups = buildGroups(buildViewData(context.normalized).sessions);
+function handleGroups(
+  context: RouteContext,
+  request: IncomingMessage,
+  response: ServerResponse,
+): void {
+  const url = new URL(request.url ?? "/", "http://localhost");
+  const store = parseStoreParam(url.searchParams);
+  const groups = buildGroups(buildViewData(context.normalized, { storeFilter: store }).sessions);
   sendJson(response, 200, groups);
+}
+
+/**
+ * `GET /api/stores` (card 004 Phase 1): every DISCOVERED origin store — a
+ * canonical key with `sessionCount > 0` — in canonical order with its label and
+ * how many sessions of the CURRENT scan belong to it.
+ *
+ * Counts are unfiltered by store (the endpoint only reports what exists) and
+ * untagged sessions are counted under no store, never invented into one. A
+ * canonical key with no session is omitted entirely, so a consumer reconciling a
+ * persisted scope must tolerate an absent axis. Keys and labels come from the
+ * core export, not from strings in this file.
+ */
+function handleStores(context: RouteContext, response: ServerResponse): void {
+  const sessions = buildViewData(context.normalized).sessions;
+  const counts = new Map<string, number>();
+  for (const session of sessions) {
+    if (session.originStore === null) continue;
+    counts.set(session.originStore, (counts.get(session.originStore) ?? 0) + 1);
+  }
+
+  // Only discovered stores are listed: a canonical key with no session in the
+  // current scan is omitted, while the surviving entries keep canonical order.
+  const stores: StoreSummary[] = STORE_KEYS.map((key) => ({
+    key,
+    label: STORE_LABELS[key],
+    sessionCount: counts.get(key) ?? 0,
+  })).filter((store) => store.sessionCount > 0);
+  sendJson(response, 200, { stores });
 }
 
 async function handleRescan(context: RouteContext, response: ServerResponse): Promise<void> {

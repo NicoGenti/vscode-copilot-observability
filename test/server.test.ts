@@ -11,6 +11,8 @@ import {
   DEFAULT_GUARDRAILS,
   getRedactionRunSecret,
   sessionProjectKey,
+  STORE_KEYS,
+  STORE_LABELS,
 } from "../src/core/index.ts";
 import { assertLoopbackHost, startServer, type RunningServer } from "../src/server/index.ts";
 import { projectGroupKey } from "../src/server/routes.ts";
@@ -51,6 +53,12 @@ const FIXTURE_TREE: ReadonlyArray<{ fixture: string; target: string }> = [
 
 const SESSION_CLASS_A = "11111111-1111-4111-8111-111111111111";
 const SESSION_CLASS_B = "22222222-2222-4222-8222-222222222222";
+const SESSION_EMPTY_WINDOW = "44444444-4444-4444-8444-444444444444";
+
+/** `src/web/lib/apiTypes.ts`, read only to pin the hand-written mirror (DR-13). */
+const WEB_API_TYPES_PATH = fileURLToPath(
+  new URL("../src/web/lib/apiTypes.ts", import.meta.url),
+);
 
 // Generated synthetic sessions (Phase 4): controlled project paths, dates,
 // token totals and child links so sorting/grouping/rescan are observable.
@@ -109,13 +117,15 @@ test("server project key and the core metrics key share one fold (F1 drift)", ()
   assert.equal(sessionProjectKey(null), "(no project)");
 });
 
-/** Strings that exist only inside the synthetic fixtures and must never leak. */
+/**
+ * Raw strings that exist only inside the synthetic fixtures and must never
+ * leak. Session titles are deliberately absent since the 2026-11-27 posture
+ * shows short user labels verbatim; every other free-form field stays keyed.
+ */
 const RAW_FIXTURE_STRINGS = [
-  "<synthetic title>",
   "<synthetic location>",
   "<synthetic requester>",
   "<synthetic responder>",
-  "<synthetic empty window title>",
   "<synthetic prompt",
   "<synthetic response",
   "<synthetic future",
@@ -123,14 +133,6 @@ const RAW_FIXTURE_STRINGS = [
   "<generated location>",
   "<generated requester>",
   "<generated responder>",
-  "generated alpha parent",
-  "generated alpha child",
-  "generated alpha lower drive",
-  "generated beta",
-  "generated no project",
-  "generated token low",
-  "generated token high",
-  "generated rescanned",
 ];
 
 const TOKEN_PREFIX = "vscode-copilot-observability-token-";
@@ -702,7 +704,7 @@ test("lists redacted sessions with page/pageSize paging", async () => {
   assert.equal(firstBody.pageSize, 2);
   assert.equal(firstBody.sessions.length, 2);
   for (const session of firstBody.sessions) {
-    assert.match(session.title, /^(title [0-9a-f]{8}|untitled [0-9a-f]{8})$/);
+    assert.ok(session.title.length > 0, "every fixture session carries a short title label");
   }
   assertNoRawFixtureStrings(first.text);
 
@@ -951,7 +953,7 @@ test("returns redacted parent/children summaries and separates unresolved child 
   assert.equal(parentBody.parent, null);
   assert.equal(parentBody.children.length, 1);
   assert.equal(parentBody.children[0]?.id, GENERATED_ALPHA_CHILD);
-  assert.match(parentBody.children[0]?.title ?? "", /^(title|untitled) [0-9a-f]{8}$/);
+  assert.equal(parentBody.children[0]?.title, "generated alpha child");
   assert.equal(parentBody.children[0]?.projectPath, PROJECT_ALPHA);
   // H1: the raw child id is not id-shaped, so it is replaced by a deterministic
   // id-hash before egress; the TRUE count is preserved.
@@ -974,7 +976,7 @@ test("returns redacted parent/children summaries and separates unresolved child 
   };
   assert.equal(childBody.parent?.id, GENERATED_ALPHA_PARENT);
   assert.equal(childBody.parent?.projectPath, PROJECT_ALPHA);
-  assert.match(childBody.parent?.title ?? "", /^(title|untitled) [0-9a-f]{8}$/);
+  assert.equal(childBody.parent?.title, "generated alpha parent");
   assert.deepEqual(childBody.children, []);
   assert.deepEqual(childBody.unresolvedChildIds, []);
   assert.equal(childBody.unresolvedChildCount, 0);
@@ -1028,9 +1030,217 @@ test("returns numeric aggregate metrics", async () => {
   assertNoRawFixtureStrings(text);
 });
 
+interface MetricsSeriesBody {
+  totals: { sessions: number; requests: number; activeDays: number };
+  daily: Array<{ date: string; requests: number }>;
+  models: unknown[];
+  topSessions: unknown[];
+  sessions: Array<{
+    sessionId: string;
+    startedAt: number | null;
+    tokenTotal: number | null;
+    requestCount: number;
+  }>;
+  sessionsTruncated: boolean;
+  sessionsTotal: number;
+}
+
+test("GET /api/stores reports only discovered stores, in canonical order, with counts", async () => {
+  const anonymous = await request("/api/stores");
+  assert.equal(anonymous.response.status, 401);
+  assert.deepEqual(JSON.parse(anonymous.text), { error: "unauthorized" });
+
+  const { response, text } = await request("/api/stores", { cookie: sessionCookie });
+  assert.equal(response.status, 200);
+  const body = JSON.parse(text) as {
+    stores: Array<{ key: string; label: string; sessionCount: number }>;
+  };
+
+  // The fixture has sessions in editor-chat and empty-window only: a canonical
+  // key with zero sessions is ABSENT from the response, never reported as 0.
+  assert.deepEqual(
+    body.stores.map((store) => store.key),
+    ["editor-chat", "empty-window"],
+    "discovered stores in canonical order",
+  );
+  assert.deepEqual(
+    body.stores.map((store) => store.label),
+    ["editor-chat", "empty-window"].map((key) => STORE_LABELS[key as keyof typeof STORE_LABELS]),
+    "labels come from the core export",
+  );
+
+  const counts = new Map(body.stores.map((store) => [store.key, store.sessionCount]));
+  assert.equal(counts.get("editor-chat"), EXPECTED_SESSIONS - 1);
+  assert.equal(counts.get("empty-window"), 1);
+  for (const zeroCountKey of ["copilot-chat-store", "agent-host", "copilot-cli"] as const) {
+    assert.equal(
+      counts.has(zeroCountKey),
+      false,
+      `${zeroCountKey} has no session in the current scan and must be omitted`,
+    );
+  }
+  assert.equal(
+    [...counts.values()].reduce((sum, count) => sum + count, 0),
+    EXPECTED_SESSIONS,
+    "untagged sessions are counted under no store",
+  );
+
+  assertNoRawFixtureStrings(text);
+});
+
+test("store= scopes metrics, sessions and groups (first value wins, unknown is empty)", async () => {
+  // Baseline: the series is additive and the prior aggregate fields survive.
+  const baselineResponse = await request("/api/metrics", { cookie: sessionCookie });
+  const baseline = JSON.parse(baselineResponse.text) as MetricsSeriesBody;
+  assert.equal(baseline.totals.sessions, EXPECTED_SESSIONS);
+  assert.equal(baseline.sessionsTotal, EXPECTED_SESSIONS);
+  assert.equal(baseline.sessionsTruncated, false);
+  assert.equal(baseline.sessions.length, EXPECTED_SESSIONS);
+  assert.ok(Array.isArray(baseline.daily) && Array.isArray(baseline.models));
+  assert.ok(Array.isArray(baseline.topSessions));
+
+  const editorResponse = await request("/api/metrics?store=editor-chat", {
+    cookie: sessionCookie,
+  });
+  assert.equal(editorResponse.response.status, 200);
+  const editor = JSON.parse(editorResponse.text) as MetricsSeriesBody;
+  assert.equal(editor.totals.sessions, EXPECTED_SESSIONS - 1);
+  assert.equal(editor.sessionsTotal, EXPECTED_SESSIONS - 1);
+  assert.equal(editor.sessions.length, EXPECTED_SESSIONS - 1);
+  assert.equal(editor.sessions.some((point) => point.sessionId === SESSION_EMPTY_WINDOW), false);
+
+  const emptyResponse = await request("/api/metrics?store=empty-window", {
+    cookie: sessionCookie,
+  });
+  const emptyWindow = JSON.parse(emptyResponse.text) as MetricsSeriesBody;
+  assert.equal(emptyWindow.totals.sessions, 1);
+  assert.equal(emptyWindow.sessionsTotal, 1);
+  assert.deepEqual(emptyWindow.sessions, [
+    { sessionId: SESSION_EMPTY_WINDOW, startedAt: 1730003000000, tokenTotal: null, requestCount: 0 },
+  ]);
+
+  // F5 leniency: an unknown store is a 200 with empty data, never an error.
+  const unknownResponse = await request("/api/metrics?store=does-not-exist", {
+    cookie: sessionCookie,
+  });
+  assert.equal(unknownResponse.response.status, 200);
+  const unknown = JSON.parse(unknownResponse.text) as MetricsSeriesBody;
+  assert.deepEqual(unknown.totals, { sessions: 0, requests: 0, activeDays: 0 });
+  assert.deepEqual(unknown.sessions, []);
+  assert.equal(unknown.sessionsTotal, 0);
+
+  // Repeated store= : the FIRST value wins.
+  const firstWinsResponse = await request("/api/metrics?store=empty-window&store=editor-chat", {
+    cookie: sessionCookie,
+  });
+  const firstWins = JSON.parse(firstWinsResponse.text) as MetricsSeriesBody;
+  assert.equal(firstWins.totals.sessions, 1);
+  assert.deepEqual(firstWins.sessions.map((point) => point.sessionId), [SESSION_EMPTY_WINDOW]);
+
+  // /api/sessions: same first-value rule, unknown → empty page.
+  const sessionsResponse = await request("/api/sessions?pageSize=500&store=empty-window", {
+    cookie: sessionCookie,
+  });
+  const sessions = JSON.parse(sessionsResponse.text) as SessionsBody;
+  assert.equal(sessions.total, 1);
+  assert.deepEqual(sessions.sessions.map((session) => session.id), [SESSION_EMPTY_WINDOW]);
+
+  const unknownSessionsResponse = await request("/api/sessions?pageSize=500&store=does-not-exist", {
+    cookie: sessionCookie,
+  });
+  const unknownSessions = JSON.parse(unknownSessionsResponse.text) as SessionsBody;
+  assert.equal(unknownSessionsResponse.response.status, 200);
+  assert.equal(unknownSessions.total, 0);
+  assert.deepEqual(unknownSessions.sessions, []);
+
+  const firstWinsSessionsResponse = await request(
+    "/api/sessions?pageSize=500&store=empty-window&store=editor-chat",
+    { cookie: sessionCookie },
+  );
+  const firstWinsSessions = JSON.parse(firstWinsSessionsResponse.text) as SessionsBody;
+  assert.equal(firstWinsSessions.total, 1);
+  assert.deepEqual(firstWinsSessions.sessions.map((session) => session.id), [SESSION_EMPTY_WINDOW]);
+
+  // /api/groups: store filter before grouping.
+  const groupsResponse = await request("/api/groups?store=empty-window", {
+    cookie: sessionCookie,
+  });
+  const groups = JSON.parse(groupsResponse.text) as Array<{
+    key: string;
+    projectPath: string | null;
+    sessionCount: number;
+    sessionIds: string[];
+  }>;
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0]?.sessionCount, 1);
+  assert.deepEqual(groups[0]?.sessionIds, [SESSION_EMPTY_WINDOW]);
+
+  const unknownGroupsResponse = await request("/api/groups?store=does-not-exist", {
+    cookie: sessionCookie,
+  });
+  assert.equal(unknownGroupsResponse.response.status, 200);
+  assert.deepEqual(JSON.parse(unknownGroupsResponse.text), []);
+
+  // Composition order is store → project: a store with no session in the
+  // project yields empty data on both surfaces.
+  const projectQuery = encodeURIComponent(PROJECT_ALPHA);
+  const composedMetrics = await request(
+    `/api/metrics?store=empty-window&project=${projectQuery}`,
+    { cookie: sessionCookie },
+  );
+  assert.equal(
+    (JSON.parse(composedMetrics.text) as MetricsSeriesBody).totals.sessions,
+    0,
+  );
+  const composedSessions = await request(
+    `/api/sessions?pageSize=500&store=empty-window&project=${projectQuery}`,
+    { cookie: sessionCookie },
+  );
+  assert.equal((JSON.parse(composedSessions.text) as SessionsBody).total, 0);
+});
+
+test("web StoreKey mirror matches the core canonical store keys (F6 drift)", async () => {
+  assert.deepEqual([...STORE_KEYS], [
+    "editor-chat",
+    "empty-window",
+    "copilot-chat-store",
+    "agent-host",
+    "copilot-cli",
+  ]);
+  assert.deepEqual(
+    STORE_KEYS.map((key) => STORE_LABELS[key]),
+    ["Editor chat", "Empty window", "Copilot Chat db", "Agent Host db", "Copilot CLI"],
+  );
+
+  const source = await readFile(WEB_API_TYPES_PATH, "utf8");
+  const mirrorUnion = /export type StoreKey =([\s\S]*?);/.exec(source);
+  assert.ok(mirrorUnion !== null, "the web StoreKey union must stay discoverable");
+  const mirrorKeys = [...(mirrorUnion[1] ?? "").matchAll(/"([a-z-]+)"/g)]
+    .map((match) => match[1] ?? "")
+    .sort();
+  assert.deepEqual(mirrorKeys, [...STORE_KEYS].sort());
+
+  // The mirrored label table must keep the same keys AND strings (card 004 P3).
+  for (const key of STORE_KEYS) {
+    assert.ok(
+      source.includes(`"${key}": "${STORE_LABELS[key]}"`),
+      `web STORE_LABELS mirror missing ${key}`,
+    );
+  }
+
+  // The additive card 004 shapes must be mirrored too (drift guard).
+  assert.match(source, /interface SessionTokenSeriesPoint/u);
+  assert.match(source, /sessionsTruncated/u);
+  assert.match(source, /sessionsTotal/u);
+  assert.match(source, /interface StoresResponse/u);
+  assert.match(source, /originStore: StoreKey \| null/u);
+});
+
 test("ignores unknown /api/metrics params, keeping the unfiltered baseline", async () => {
   const plain = await request("/api/metrics", { cookie: sessionCookie });
-  const noisy = await request("/api/metrics?unknown=value&project=", { cookie: sessionCookie });
+  const noisy = await request("/api/metrics?unknown=value&project=&store=", {
+    cookie: sessionCookie,
+  });
   assert.equal(plain.response.status, 200);
   assert.equal(noisy.response.status, 200);
   assert.deepEqual(JSON.parse(noisy.text), JSON.parse(plain.text));
