@@ -10,6 +10,7 @@ import type {
   RedactedSession,
   SessionDetail,
 } from "../lib/apiTypes.ts";
+import { storeLabel } from "../lib/apiTypes.ts";
 import {
   errorMessage,
   formatCount,
@@ -153,6 +154,7 @@ function TrajectoryItem({ row }: { row: TrajectoryRow }) {
           >
             <dl className="grid grid-cols-1 gap-x-4 gap-y-2 text-xs sm:grid-cols-2 lg:grid-cols-3">
               <DetailField label="Request ID" value={row.id} mono />
+              <DetailField label="Session ID" value={row.sessionId} mono />
               <DetailField label="Timestamp" value={formatTimestamp(row.timestamp)} />
               <DetailField label="Model" value={row.modelId || "—"} />
               <DetailField
@@ -195,11 +197,6 @@ function TrajectoryItem({ row }: { row: TrajectoryRow }) {
   );
 }
 
-function sessionTitle(session: RedactedSession): string {
-  const title = session.title.trim();
-  return title.length > 0 ? title : "Untitled session";
-}
-
 /**
  * One child-session row: the same summary fields the list uses (title, request
  * count, last activity), never a body, and it navigates through the existing
@@ -217,11 +214,11 @@ function ChildSessionSummary({
       <button
         type="button"
         className="flex w-full flex-wrap items-center justify-between gap-2 border border-hairline px-3 py-2 text-left transition-colors hover:bg-glass-raised"
-        title={sessionTitle(session)}
+        title={session.title}
         onClick={() => onSelect(session.id)}
       >
         <span className="min-w-0 truncate text-sm font-medium text-ink">
-          {sessionTitle(session)}
+          {session.title}
         </span>
         <span className="text-xs text-ink-muted">
           {formatCount(session.requestCount)} requests · {formatTimestamp(session.lastActivityAt)}
@@ -830,6 +827,7 @@ export function SessionTrajectory({
   const session = detail.session;
   const metrics = detail.metrics;
   const diagnostics = session.diagnostics;
+  const originStoreLabel = storeLabel(session.originStore);
   const hasChildren = detail.children.length > 0 || detail.unresolvedChildCount > 0;
   const childrenPanelId = `${childrenPrefix}-children-panel`;
   const childrenTitleId = `${childrenPrefix}-children-title`;
@@ -849,7 +847,7 @@ export function SessionTrajectory({
             ← Back to sessions
           </button>
           <h2 id="trajectory-title" className="mt-3 text-lg font-semibold text-ink">
-            {sessionTitle(session)}
+            {session.title}
           </h2>
           <p
             className="mt-1 max-w-full truncate font-mono text-xs text-ink-soft"
@@ -860,6 +858,7 @@ export function SessionTrajectory({
           </p>
           <p className="font-mono text-xs text-ink-muted">
             session {session.id} · workspace {session.workspaceHash}
+            {originStoreLabel !== null ? <> · store {originStoreLabel}</> : null}
           </p>
         </div>
         <div className="flex flex-wrap items-center justify-end gap-2">

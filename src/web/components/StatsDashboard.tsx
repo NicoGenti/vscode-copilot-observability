@@ -9,15 +9,21 @@ import type {
   ScanDiagnosticSummary,
 } from "../lib/apiTypes.ts";
 import { errorMessage, formatAverageTokens, formatCount, formatTokens, shortModel } from "../lib/format.ts";
+import { buildSessionTokenSeries } from "../lib/chart-data.ts";
 import {
   averageTokensPerRequest,
   averageTokensRequestHint,
   buildMetricsQuery,
   cacheHitRatio,
   createOverviewFiltersStore,
+  diagnosticsCountLabel,
+  diagnosticsPageLabel,
+  filterScanDiagnostics,
   formatPercent,
   isRunnerUpClose,
   metricsFilterErrorMessage,
+  paginateScanDiagnostics,
+  SCAN_DIAGNOSTICS_PAGE_SIZE,
   summarizeDominantModel,
   summarizeModelTokens,
   type DominantModelSummary,
@@ -82,6 +88,9 @@ export function StatsDashboard({ client }: StatsDashboardProps) {
   const [filters, setFilters] = useState<OverviewFilters>(() => filtersStore.read());
   const [groups, setGroups] = useState<readonly GroupSummary[]>([]);
   const [filterError, setFilterError] = useState<string | null>(null);
+  /** Local diagnostics filter/page state; neither is persisted (card 004 R2). */
+  const [diagnosticsQuery, setDiagnosticsQuery] = useState("");
+  const [diagnosticsPage, setDiagnosticsPage] = useState(1);
   const [state, setState] = useState<DashboardState>({
     status: "loading",
     metrics: null,
@@ -159,7 +168,17 @@ export function StatsDashboard({ client }: StatsDashboardProps) {
   const metrics = state.metrics;
   const modelRows = useMemo(() => modelChartRows(metrics?.models ?? []), [metrics]);
   const dailyRows = useMemo(() => dailyChartRows(metrics?.daily ?? []), [metrics]);
+  const sessionRows = useMemo(() => buildSessionTokenSeries(metrics?.sessions ?? []), [metrics]);
   const scanDiagnostics = metrics?.scanDiagnostics ?? [];
+  const filteredDiagnostics = useMemo(
+    () => filterScanDiagnostics(scanDiagnostics, diagnosticsQuery),
+    [scanDiagnostics, diagnosticsQuery],
+  );
+  const diagnosticsPageView = paginateScanDiagnostics(
+    filteredDiagnostics,
+    diagnosticsPage,
+    SCAN_DIAGNOSTICS_PAGE_SIZE,
+  );
   const tokenSummary = useMemo(() => summarizeModelTokens(metrics?.models ?? []), [metrics]);
   const cacheRatio = useMemo(() => cacheHitRatio(tokenSummary), [tokenSummary]);
   const dominant = useMemo(() => summarizeDominantModel(metrics?.models ?? []), [metrics]);
@@ -259,29 +278,101 @@ export function StatsDashboard({ client }: StatsDashboardProps) {
             />
           </section>
 
-          {scanDiagnostics.length > 0 ? (
-            <section className="glass-panel p-4" aria-labelledby="scan-diagnostics-title">
+          <section className="glass-panel p-4" aria-labelledby="scan-diagnostics-title">
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
               <h2 id="scan-diagnostics-title" className="text-sm font-semibold text-ink">
                 Scan diagnostics
               </h2>
-              <p className="mb-3 text-xs text-ink-muted">
-                Store and link notices from the read-only scan; file paths are masked.
+              <p className="text-xs text-ink-muted">
+                {diagnosticsCountLabel(scanDiagnostics.length)}
               </p>
-              <ul className="space-y-1 text-xs text-ink-soft">
-                {scanDiagnostics.map((summary: ScanDiagnosticSummary) => (
-                  <li key={`${summary.code}-${summary.file}`}>
-                    <span className="badge" data-tone="accent">
-                      {summary.code}
-                    </span>{" "}
-                    <span className="font-mono text-ink-muted">{summary.file}</span> —{" "}
-                    {formatCount(summary.count)}
-                  </li>
-                ))}
-              </ul>
-            </section>
-          ) : null}
+            </div>
+            <p className="mb-3 text-xs text-ink-muted">
+              Store and link notices from the read-only scan; file paths are masked. The notices
+              come from the whole scan and are not limited by the store or project scope.
+            </p>
 
-          <ChartPager dailyRows={dailyRows} modelRows={modelRows} />
+            {scanDiagnostics.length === 0 ? (
+              <p className="text-sm text-ink-muted">No scan diagnostics.</p>
+            ) : (
+              <>
+                <label htmlFor="scan-diagnostics-filter" className="sr-only">
+                  Filter scan diagnostics
+                </label>
+                <input
+                  id="scan-diagnostics-filter"
+                  type="search"
+                  className="glass-input mb-3 w-full px-3 py-1.5 text-sm sm:w-72"
+                  placeholder="Filter by code or file…"
+                  value={diagnosticsQuery}
+                  onChange={(event) => {
+                    setDiagnosticsQuery(event.target.value);
+                    // A new filter always starts at the first page.
+                    setDiagnosticsPage(1);
+                  }}
+                />
+
+                {filteredDiagnostics.length === 0 ? (
+                  <p className="text-sm text-ink-muted">No diagnostics match this filter.</p>
+                ) : (
+                  <>
+                    <ul className="space-y-1 text-xs text-ink-soft">
+                      {diagnosticsPageView.rows.map((summary: ScanDiagnosticSummary) => (
+                        <li key={`${summary.code}-${summary.file}`}>
+                          <span className="badge" data-tone="accent">
+                            {summary.code}
+                          </span>{" "}
+                          <span className="font-mono text-ink-muted">{summary.file}</span> —{" "}
+                          {formatCount(summary.count)}
+                        </li>
+                      ))}
+                    </ul>
+
+                    <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        className="glass-button"
+                        data-size="sm"
+                        disabled={!diagnosticsPageView.hasPrev}
+                        onClick={() =>
+                          setDiagnosticsPage((current) => Math.max(1, current - 1))
+                        }
+                      >
+                        Previous
+                      </button>
+                      <span className="text-xs text-ink-muted" role="status">
+                        {diagnosticsPageLabel(
+                          diagnosticsPageView.page,
+                          diagnosticsPageView.pageCount,
+                        )}
+                      </span>
+                      <button
+                        type="button"
+                        className="glass-button"
+                        data-size="sm"
+                        disabled={!diagnosticsPageView.hasNext}
+                        onClick={() =>
+                          setDiagnosticsPage((current) =>
+                            Math.min(diagnosticsPageView.pageCount, current + 1),
+                          )
+                        }
+                      >
+                        Next
+                      </button>
+                    </div>
+                  </>
+                )}
+              </>
+            )}
+          </section>
+
+          <ChartPager
+            dailyRows={dailyRows}
+            modelRows={modelRows}
+            sessionRows={sessionRows}
+            sessionsTruncated={metrics.sessionsTruncated}
+            sessionsTotal={metrics.sessionsTotal}
+          />
         </>
       ) : null}
     </div>

@@ -8,9 +8,12 @@ import {
   buildProjectGroups,
   createExpandedProjectsStore,
   createGroupingPreferenceStore,
+  createSessionsProjectPreferenceStore,
   groupFilterValue,
   nextSortState,
   projectGroupsCaption,
+  projectFilterOptions,
+  reconcileSessionsProject,
   SESSION_COLUMNS,
   tokenCellLabel,
   toggleExpandedProject,
@@ -19,6 +22,7 @@ import {
   type SessionSortState,
 } from "../lib/sessions.ts";
 import { pageBounds } from "../lib/trajectory.ts";
+import { ProjectMultiSelect } from "./ProjectMultiSelect.tsx";
 import { Toast } from "./Toast.tsx";
 
 /** Page size required by the phase spec. */
@@ -46,11 +50,20 @@ export const SESSION_PAGE_SIZE = 50;
  *   a navigation index).
  * - **Grouped-view refinements** (card 003 Phase 3): the card list lives in a
  *   focusable scroll region capped at ~10 collapsed header rows
- *   (`.project-group-region`) with a "N progetti" caption; the "View project"
- *   button is a sibling row of the header toggle, never a descendant; while a
- *   filter is active only the matching group card is rendered
- *   (`visibleProjectGroups`), and "Clear filter" restores the full list with
- *   the region scrolled back to the top.
+ *   (`.project-group-region`) with a "N progetti" caption; while a filter is
+ *   active only the matching group card is rendered (`visibleProjectGroups`),
+ *   and "Clear filter" restores the full list with the region scrolled back to
+ *   the top.
+ * - **Header action row** (card 004 R5): "View project" moved INTO the header
+ *   row, between the path label and the counts, as a standalone sibling of the
+ *   header toggle (`stopPropagation` preserved). The toggle keeps its own
+ *   `aria-expanded`/`aria-controls`; keyboard order is toggle → action.
+ * - **Project selector** (card 004 R6): one `ProjectMultiSelect` in `single`
+ *   mode reads/writes the same `projectFilter` the flat table, group cards and
+ *   "Clear filter" use, persisted under `vco.sessionsProject`. The grouped view
+ *   narrows through `visibleProjectGroups`; the flat view sends `project=` to
+ *   the server. A stored project missing from `/api/groups` falls back to no
+ *   selection (B14).
  * - **Mobile**: the sortable header row lives inside the `hidden md:block`
  *   table, so it is desktop-only; the card layout keeps the same sorted data.
  * - **Tokens**: numeric `formatCount(tokenTotal)`; the em dash appears only when
@@ -65,6 +78,7 @@ export function SessionList({ client, onSelect }: SessionListProps) {
   const groupRegionRef = useRef<HTMLDivElement | null>(null);
   const expandedStore = useMemo(() => createExpandedProjectsStore(), []);
   const groupingStore = useMemo(() => createGroupingPreferenceStore(), []);
+  const projectStore = useMemo(() => createSessionsProjectPreferenceStore(), []);
 
   const [page, setPage] = useState(1);
   const [sortState, setSortState] = useState<SessionSortState | null>(null);
@@ -72,7 +86,8 @@ export function SessionList({ client, onSelect }: SessionListProps) {
   const [expandedProjects, setExpandedProjects] = useState<ReadonlySet<string>>(
     () => expandedStore.read(),
   );
-  const [projectFilter, setProjectFilter] = useState<string | null>(null);
+  const [projectFilter, setProjectFilter] = useState<string | null>(() => projectStore.read());
+  const projectFilterRef = useRef<string | null>(projectFilter);
   const [reloadKey, setReloadKey] = useState(0);
   const [state, setState] = useState<ListState>({ status: "loading", page: null, error: null });
   const [groupsState, setGroupsState] = useState<GroupsState>({
@@ -103,18 +118,32 @@ export function SessionList({ client, onSelect }: SessionListProps) {
     };
   }, [client, page, sortState, projectFilter, reloadKey]);
 
+  // Mirror the filter into a ref so the group-load reconciliation below can
+  // read the latest value without re-running (and refetching) on every click.
   useEffect(() => {
-    if (!groupByProject) {
-      setGroupsState({ status: "idle", groups: [], error: null });
-      return;
-    }
+    projectFilterRef.current = projectFilter;
+  }, [projectFilter]);
+
+  useEffect(() => {
+    // Groups are fetched in BOTH views: the grouped accordion renders them and
+    // the single-project selector needs their labels/values. The selector is
+    // visible whether or not "Group by project" is active (card 004 R6).
     let cancelled = false;
     setGroupsState({ status: "loading", groups: [], error: null });
     client
       .groups()
       .then((groups) => {
-        if (!cancelled) {
-          setGroupsState({ status: "ready", groups: buildProjectGroups(groups), error: null });
+        if (cancelled) return;
+        const model = buildProjectGroups(groups);
+        setGroupsState({ status: "ready", groups: model, error: null });
+        // B14: drop a persisted project that this scan no longer reports, so
+        // both views fall back to no selection instead of filtering to empty.
+        const known = model.map((group) => groupFilterValue(group));
+        const resolved = reconcileSessionsProject(projectFilterRef.current, known);
+        if (resolved !== projectFilterRef.current) {
+          projectFilterRef.current = resolved;
+          setProjectFilter(resolved);
+          projectStore.write(resolved);
         }
       })
       .catch((error: unknown) => {
@@ -125,13 +154,17 @@ export function SessionList({ client, onSelect }: SessionListProps) {
     return () => {
       cancelled = true;
     };
-  }, [client, groupByProject, reloadKey]);
+  }, [client, projectStore, reloadKey]);
 
   const payload = state.page;
   const bounds = boundsFor(payload, page);
   // R7: while a project filter is active the accordion renders ONLY that group
   // card; the caption below still reports the total group count.
   const visibleGroups = visibleProjectGroups(groupsState.groups, projectFilter);
+  const projectOptions = useMemo(
+    () => projectFilterOptions(groupsState.groups),
+    [groupsState.groups],
+  );
 
   function retry(): void {
     setState({ status: "loading", page: null, error: null });
@@ -147,9 +180,8 @@ export function SessionList({ client, onSelect }: SessionListProps) {
     const next = !groupByProject;
     setGroupByProject(next);
     groupingStore.write(next);
-    // The group filter is a navigation aid for the accordion; drop it when the
-    // accordion is hidden so the table cannot silently stay filtered.
-    if (!next) setProjectFilter(null);
+    // The single-project selector stays visible in both views, so the filter
+    // survives the accordion toggle instead of silently changing the table.
   }
 
   function toggleGroup(key: string): void {
@@ -164,16 +196,25 @@ export function SessionList({ client, onSelect }: SessionListProps) {
     if (region !== null) region.scrollTop = 0;
   }
 
-  function filterByProject(group: ProjectGroup): void {
-    setProjectFilter(groupFilterValue(group));
+  /**
+   * ONE source of truth for the Sessions project filter (card 004 R6): the
+   * selector, the group-card "View project" action and "Clear filter" all write
+   * this same state and persist it under `vco.sessionsProject`.
+   */
+  function applyProjectFilter(next: string | null): void {
+    setProjectFilter(next);
+    projectFilterRef.current = next;
+    projectStore.write(next);
     setPage(1);
     resetGroupRegionScroll();
   }
 
+  function filterByProject(group: ProjectGroup): void {
+    applyProjectFilter(groupFilterValue(group));
+  }
+
   function clearProjectFilter(): void {
-    setProjectFilter(null);
-    setPage(1);
-    resetGroupRegionScroll();
+    applyProjectFilter(null);
   }
 
   return (
@@ -189,34 +230,45 @@ export function SessionList({ client, onSelect }: SessionListProps) {
               : `${formatCount(payload.total)} sessions · page ${bounds.page} of ${bounds.pageCount}`}
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            className="glass-button"
-            data-size="sm"
-            aria-pressed={groupByProject}
-            onClick={toggleGrouping}
-          >
-            Group by project
-          </button>
-          <button
-            type="button"
-            className="glass-button"
-            data-size="sm"
-            onClick={() => setPage((current) => Math.max(1, current - 1))}
-            disabled={state.status === "loading" || !bounds.hasPrev}
-          >
-            Previous
-          </button>
-          <button
-            type="button"
-            className="glass-button"
-            data-size="sm"
-            onClick={() => setPage((current) => current + 1)}
-            disabled={state.status === "loading" || !bounds.hasNext}
-          >
-            Next
-          </button>
+        <div className="flex flex-wrap items-end gap-2">
+          <ProjectMultiSelect
+            mode="single"
+            idPrefix="sessions-projects"
+            label="Project"
+            allLabel="All projects"
+            options={projectOptions}
+            selected={projectFilter === null ? [] : [projectFilter]}
+            onChange={(next) => applyProjectFilter(next[0] ?? null)}
+          />
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              className="glass-button"
+              data-size="sm"
+              aria-pressed={groupByProject}
+              onClick={toggleGrouping}
+            >
+              Group by project
+            </button>
+            <button
+              type="button"
+              className="glass-button"
+              data-size="sm"
+              onClick={() => setPage((current) => Math.max(1, current - 1))}
+              disabled={state.status === "loading" || !bounds.hasPrev}
+            >
+              Previous
+            </button>
+            <button
+              type="button"
+              className="glass-button"
+              data-size="sm"
+              onClick={() => setPage((current) => current + 1)}
+              disabled={state.status === "loading" || !bounds.hasNext}
+            >
+              Next
+            </button>
+          </div>
         </div>
       </div>
 
@@ -283,14 +335,19 @@ export function SessionList({ client, onSelect }: SessionListProps) {
                   const filtering = projectFilter === groupFilterValue(group);
                   return (
                     <li key={group.key} className="glass-raised overflow-hidden">
-                      <button
-                        type="button"
-                        className="flex w-full flex-wrap items-center justify-between gap-2 px-4 py-3 text-left transition-colors hover:bg-glass-raised"
-                        aria-expanded={expanded}
-                        aria-controls={panelId}
-                        onClick={() => toggleGroup(group.key)}
-                      >
-                        <span className="flex min-w-0 items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2 px-4 py-3">
+                        {/*
+                         * Header CONTENT row: the toggle owns only the path and
+                         * its disclosure state; the action and counts are
+                         * siblings. Keyboard order is toggle → action.
+                         */}
+                        <button
+                          type="button"
+                          className="flex min-w-0 flex-1 items-center gap-2 text-left transition-colors hover:text-ink"
+                          aria-expanded={expanded}
+                          aria-controls={panelId}
+                          onClick={() => toggleGroup(group.key)}
+                        >
                           <span aria-hidden="true" className="text-ink-muted">
                             {expanded ? "▾" : "▸"}
                           </span>
@@ -300,8 +357,29 @@ export function SessionList({ client, onSelect }: SessionListProps) {
                           >
                             {group.label}
                           </span>
-                        </span>
-                        <span className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-ink-muted">
+                        </button>
+
+                        {/*
+                         * R5/R6: the action is a STANDALONE button between the
+                         * path label and the counts, never nested in the
+                         * toggle. stopPropagation stays as belt-and-braces so
+                         * a future wrapper can never make this click toggle
+                         * the accordion.
+                         */}
+                        <button
+                          type="button"
+                          data-action="view-project"
+                          className="glass-button shrink-0"
+                          data-size="sm"
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            filterByProject(group);
+                          }}
+                        >
+                          {filtering ? "Filtering project" : "View project"}
+                        </button>
+
+                        <span className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-ink-muted sm:ml-auto">
                           <span>{formatCount(group.sessionCount)} sessions</span>
                           {group.firstActivityAt !== null ? (
                             <span>first {formatTimestamp(group.firstActivityAt)}</span>
@@ -310,47 +388,25 @@ export function SessionList({ client, onSelect }: SessionListProps) {
                             <span>last {formatTimestamp(group.lastActivityAt)}</span>
                           ) : null}
                         </span>
-                      </button>
+                      </div>
 
                       {expanded ? (
-                        <>
-                          {/*
-                           * R6: the action row is a SIBLING of the header
-                           * button, so a click can never toggle the accordion.
-                           * stopPropagation is belt-and-braces for any future
-                           * wrapper around the card.
-                           */}
-                          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-hairline px-4 py-2">
-                            <button
-                              type="button"
-                              data-action="view-project"
-                              className="glass-button"
-                              data-size="sm"
-                              onClick={(event) => {
-                                event.stopPropagation();
-                                filterByProject(group);
-                              }}
-                            >
-                              {filtering ? "Filtering project" : "View project"}
-                            </button>
-                            <p className="text-xs text-ink-muted">
-                              First page of {formatCount(group.sessionCount)} sessions.
-                            </p>
-                          </div>
-                          <div
-                            id={panelId}
-                            role="region"
-                            aria-label={`${group.label} sessions`}
-                            className="px-4 pb-3"
-                          >
-                            <ProjectGroupSessions
-                              client={client}
-                              group={group}
-                              sortState={sortState}
-                              onSelect={onSelect}
-                            />
-                          </div>
-                        </>
+                        <div
+                          id={panelId}
+                          role="region"
+                          aria-label={`${group.label} sessions`}
+                          className="border-t border-hairline px-4 pb-3 pt-2"
+                        >
+                          <p className="mb-2 text-xs text-ink-muted">
+                            First page of {formatCount(group.sessionCount)} sessions.
+                          </p>
+                          <ProjectGroupSessions
+                            client={client}
+                            group={group}
+                            sortState={sortState}
+                            onSelect={onSelect}
+                          />
+                        </div>
                       ) : null}
                     </li>
                   );
@@ -438,7 +494,7 @@ export function SessionList({ client, onSelect }: SessionListProps) {
                         className="text-left font-medium text-ink hover:text-accent-soft"
                         onClick={() => onSelect(session.id)}
                       >
-                        {sessionTitle(session)}
+                        {session.title}
                       </button>
                       <p className="mt-0.5 font-mono text-[0.7rem] text-ink-muted">
                         workspace {session.workspaceHash}
@@ -468,7 +524,7 @@ export function SessionList({ client, onSelect }: SessionListProps) {
                   className="glass-raised w-full p-4 text-left"
                   onClick={() => onSelect(session.id)}
                 >
-                  <span className="block font-medium text-ink">{sessionTitle(session)}</span>
+                  <span className="block font-medium text-ink">{session.title}</span>
                   <span className="mt-1 block font-mono text-[0.7rem] text-ink-muted">
                     workspace {session.workspaceHash}
                   </span>
@@ -513,11 +569,6 @@ interface GroupPageState {
   status: "loading" | "ready" | "error";
   page: SessionsPage | null;
   error: string | null;
-}
-
-function sessionTitle(session: RedactedSession): string {
-  const title = session.title.trim();
-  return title.length > 0 ? title : "Untitled session";
 }
 
 function modelSummary(session: RedactedSession): string {
@@ -605,10 +656,10 @@ function ProjectGroupSessions({ client, group, sortState, onSelect }: ProjectGro
             <button
               type="button"
               className="min-w-0 truncate text-left text-sm font-medium text-ink hover:text-accent-soft"
-              title={sessionTitle(session)}
+              title={session.title}
               onClick={() => onSelect(session.id)}
             >
-              {sessionTitle(session)}
+              {session.title}
             </button>
             <span className="text-xs text-ink-muted">
               {formatCount(session.requestCount)} requests · {tokenCellLabel(session.tokenTotal)}{" "}

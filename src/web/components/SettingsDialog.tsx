@@ -10,15 +10,21 @@ import {
 } from "@radix-ui/react-dialog";
 import * as Label from "@radix-ui/react-label";
 
-import type { GuardrailThresholds } from "../lib/apiTypes.ts";
+import type { ApiClient } from "../lib/api.ts";
+import type { GuardrailThresholds, StoreSummary } from "../lib/apiTypes.ts";
+import { formatCount } from "../lib/format.ts";
 import {
   createGroupingPreferenceStore,
   GROUP_BY_PROJECT_STORAGE_KEY,
 } from "../lib/sessions.ts";
 import {
+  ALL_STORES_VALUE,
+  getSelectedStore,
   getSettings,
   GUARDRAIL_BUDGETS,
+  putSelectedStore,
   putSettings,
+  resolveSelectedStore,
   type WebSettings,
 } from "../lib/settings.ts";
 
@@ -67,34 +73,69 @@ function parseDraft(draft: BudgetDraft): GuardrailThresholds | null {
 export interface SettingsDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /** Used to discover the origin stores for the Data source dropdown. */
+  client: ApiClient;
   /** Called after a successful save with the effective document. */
   onSaved?: (settings: WebSettings) => void;
 }
 
 /**
- * Settings editor: the four advisory guardrail budgets plus the project-grouping
- * default.
+ * Settings editor: the four advisory guardrail budgets, the project-grouping
+ * default and the global Data source scope.
  *
  * - Thresholds are stored by `lib/settings.ts` under `vco.settings`; the
  *   grouping toggle keeps its Phase 5 key (`vco.groupByProject`) and is written
  *   through `createGroupingPreferenceStore`, so the list picks it up on the next
- *   mount (the shell remounts the view after a save).
+ *   mount.
+ * - Data source (card 004 R4) lists `GET /api/stores` with each store's
+ *   unfiltered scan count. The selection persists under `vco.selectedStore` and
+ *   is applied ON SAVE — Cancel, Discard and Escape never change the scope. A
+ *   persisted key that no longer exists in the discovered list is reconciled to
+ *   `(all)` when the list loads (B14).
  * - Numeric inputs are labelled, `min=0`, and show one visible error line when
  *   validation fails; Radix supplies the focus trap and Escape close.
  */
-export function SettingsDialog({ open, onOpenChange, onSaved }: SettingsDialogProps) {
+export function SettingsDialog({ open, onOpenChange, client, onSaved }: SettingsDialogProps) {
   const [draft, setDraft] = useState<BudgetDraft>(() =>
     draftFromThresholds(getSettings().guardrails),
   );
   const [grouping, setGrouping] = useState(false);
+  const [store, setStore] = useState<string>(ALL_STORES_VALUE);
+  const [stores, setStores] = useState<readonly StoreSummary[] | null>(null);
+  const [storeError, setStoreError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open) return;
     setDraft(draftFromThresholds(getSettings().guardrails));
     setGrouping(createGroupingPreferenceStore().read());
+    setStore(getSelectedStore());
+    setStores(null);
+    setStoreError(null);
     setError(null);
-  }, [open]);
+
+    let cancelled = false;
+    client
+      .fetchStores()
+      .then((list) => {
+        if (cancelled) return;
+        setStores(list);
+        // B14: a stored key that is gone from the scan falls back to (all).
+        setStore((current) =>
+          resolveSelectedStore(
+            current,
+            list.map((entry) => entry.key),
+          ),
+        );
+      })
+      .catch(() => {
+        if (!cancelled) setStoreError("Could not load the origin-store list.");
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [open, client]);
 
   function updateBudget(budget: keyof GuardrailThresholds, value: string): void {
     setDraft((current) => ({ ...current, [budget]: value }));
@@ -109,6 +150,8 @@ export function SettingsDialog({ open, onOpenChange, onSaved }: SettingsDialogPr
     }
     const effective = putSettings({ guardrails: thresholds });
     createGroupingPreferenceStore().write(grouping);
+    // Apply moment pinned: the store scope changes only on a successful save.
+    putSelectedStore(store);
     setError(null);
     onSaved?.(effective);
     onOpenChange(false);
@@ -123,7 +166,7 @@ export function SettingsDialog({ open, onOpenChange, onSaved }: SettingsDialogPr
             <div>
               <DialogTitle className="text-lg font-semibold text-ink">Settings</DialogTitle>
               <DialogDescription className="mt-1 text-sm text-ink-soft">
-                Advisory budgets for the guardrail panel and the default list layout.
+                Advisory guardrail budgets, the default list layout and the global data source.
               </DialogDescription>
             </div>
             <DialogClose asChild>
@@ -190,6 +233,46 @@ export function SettingsDialog({ open, onOpenChange, onSaved }: SettingsDialogPr
                   Stored under <code className="font-mono">{GROUP_BY_PROJECT_STORAGE_KEY}</code>.
                 </p>
               </div>
+            </div>
+
+            <div className="glass-raised space-y-2 px-3 py-3">
+              <Label.Root
+                htmlFor="settings-store"
+                className="block text-sm font-medium text-ink-soft"
+              >
+                Data source
+              </Label.Root>
+              <p className="text-xs text-ink-muted">
+                Scope every dashboard surface to one origin store. Counts come from the current
+                scan and are not filtered; “(all)” removes the store filter. Exports always include
+                the complete dataset and are not limited by the store scope.
+              </p>
+              <select
+                id="settings-store"
+                name="selectedStore"
+                className="glass-input w-full px-3 py-2 text-sm"
+                value={store}
+                onChange={(event) => setStore(event.target.value)}
+              >
+                <option value={ALL_STORES_VALUE}>(all)</option>
+                {stores === null && store !== ALL_STORES_VALUE ? (
+                  <option value={store}>{store}</option>
+                ) : null}
+                {stores?.map((entry) => (
+                  <option key={entry.key} value={entry.key}>
+                    {entry.label} ({formatCount(entry.sessionCount)})
+                  </option>
+                ))}
+              </select>
+              {storeError !== null ? (
+                <p role="alert" className="text-xs text-danger">
+                  {storeError}
+                </p>
+              ) : null}
+              <p className="text-xs text-ink-muted">
+                The scope applies when you save and is stored under{" "}
+                <code className="font-mono">vco.selectedStore</code>.
+              </p>
             </div>
 
             {error !== null ? (

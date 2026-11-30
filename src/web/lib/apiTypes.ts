@@ -8,14 +8,19 @@
  * - `src/core/types.ts` → `RedactedSession`, `RedactedRequest`, `TokenUsage`,
  *   `RequestTiming`, `TokenTotals`, `TimingDistribution`, `ModelTiming`,
  *   `ModelUsage`, `DailyRequestCount`, `TopSession`, `AggregateMetrics`,
- *   `SessionMetrics`, and the diagnostic record from `src/adapter/types.ts`.
+ *   `SessionMetrics`, `SessionTokenSeriesPoint`, and the diagnostic record from
+ *   `src/adapter/types.ts`.
+ * - `src/adapter/types.ts` → `StoreKey` (plus `StoresResponse` from the server).
  * - `src/core/recommendations.ts`/`guardrails.ts` → `RecommendationRow`,
  *   `GuardrailThresholds`, `GuardrailBudget`, `GuardrailState`, `GuardrailRow`.
  * - `src/server/routes.ts` → the list/detail/groups/digest/recommendations/
  *   guardrails/rescan/export/login/health envelopes.
  *
  * Any change to those core shapes must be mirrored here in the same change.
- * This module carries types only; it performs no I/O and imports nothing.
+ * The module is deliberately I/O-free and imports nothing; the one runtime
+ * value below is the mirrored {@link STORE_LABELS} table (card 004 Phase 3),
+ * which `src/web` needs to render an origin-store label without importing
+ * `src/core`/`src/adapter` (DR-13).
  */
 
 /** Structural diagnostic codes emitted by the adapter (mirrors `AdapterDiagnosticCode`). */
@@ -47,6 +52,18 @@ export type CoreDiagnosticCode =
   | "unresolved-child-session"
   | "parent-cycle"
   | "store-session-deduped";
+
+/**
+ * Canonical origin-store key (card 004 Phase 1). Mirrors `StoreKey` in
+ * `src/adapter/types.ts`; `test/server.test.ts` pins the union against the core
+ * export so the two cannot drift.
+ */
+export type StoreKey =
+  | "editor-chat"
+  | "empty-window"
+  | "copilot-chat-store"
+  | "agent-host"
+  | "copilot-cli";
 
 /** Redacted, structural diagnostic (never carries storage string content). */
 export interface CoreDiagnostic {
@@ -101,6 +118,8 @@ export interface RedactedSession {
   hasTokenUsage: boolean;
   /** Sum of per-request token totals; `null` when no request has usage. */
   tokenTotal: number | null;
+  /** Origin-store key, or `null` when the session could not be tagged (DR-11). */
+  originStore: StoreKey | null;
   parentId: string | null;
   childIds: string[];
   diagnostics: CoreDiagnostic[];
@@ -161,7 +180,25 @@ export interface TopSession {
   requestCount: number;
 }
 
-/** Aggregate dashboard metrics (`GET /api/metrics`). */
+/**
+ * One point of the bounded per-session token series (`GET /api/metrics`).
+ * Mirrors `SessionTokenSeriesPoint` in `src/core/types.ts`.
+ */
+export interface SessionTokenSeriesPoint {
+  sessionId: string;
+  /** `createdAt`, else the earliest filtered request timestamp, else `null` (sorted last). */
+  startedAt: number | null;
+  tokenTotal: number | null;
+  requestCount: number;
+}
+
+/**
+ * Aggregate dashboard metrics (`GET /api/metrics`).
+ *
+ * The card 004 series fields are optional on this base shape so hand-built
+ * fixtures keep compiling; `MetricsResponse` re-declares them as required
+ * because the server always emits them.
+ */
 export interface AggregateMetrics {
   totals: {
     sessions: number;
@@ -172,6 +209,12 @@ export interface AggregateMetrics {
   models: ModelUsage[];
   timing: ModelTiming;
   topSessions: TopSession[];
+  /** Per-session token series, capped at 200, ascending by `startedAt`. */
+  sessions?: SessionTokenSeriesPoint[];
+  /** `true` when more than 200 series entries existed before the cap. */
+  sessionsTruncated?: boolean;
+  /** Number of series entries before the cap. */
+  sessionsTotal?: number;
 }
 
 /**
@@ -180,6 +223,48 @@ export interface AggregateMetrics {
  */
 export interface MetricsResponse extends AggregateMetrics {
   scanDiagnostics: ScanDiagnosticSummary[];
+  sessions: SessionTokenSeriesPoint[];
+  sessionsTruncated: boolean;
+  sessionsTotal: number;
+}
+
+/** One canonical store with its label and current-scan session count. */
+export interface StoreSummary {
+  key: StoreKey;
+  label: string;
+  sessionCount: number;
+}
+
+/** `GET /api/stores` response body (canonical order). */
+export interface StoresResponse {
+  stores: StoreSummary[];
+}
+
+/**
+ * Human labels for the canonical store keys (card 004 Phase 3).
+ *
+ * Deliberate mirror of `STORE_LABELS` in `src/adapter/types.ts` (re-exported by
+ * core): `src/web` may not import either module (DR-13). `test/server.test.ts`
+ * pins the mirrored keys against the core union so the two cannot drift.
+ */
+export const STORE_LABELS: Readonly<Record<StoreKey, string>> = {
+  "editor-chat": "Editor chat",
+  "empty-window": "Empty window",
+  "copilot-chat-store": "Copilot Chat db",
+  "agent-host": "Agent Host db",
+  "copilot-cli": "Copilot CLI",
+};
+
+/**
+ * Label for an origin-store key, or `null` when the key is absent/unknown.
+ * Tolerance matters for the trajectory header: an unrecognised key is omitted
+ * instead of rendered as a bare slug (DR-11).
+ */
+export function storeLabel(key: string | null | undefined): string | null {
+  if (key === null || key === undefined) return null;
+  return Object.prototype.hasOwnProperty.call(STORE_LABELS, key)
+    ? STORE_LABELS[key as StoreKey]
+    : null;
 }
 
 /**
@@ -198,6 +283,8 @@ export interface MetricsQuery {
   to?: string;
   /** Exact project group keys (path, or `(no project)`); empty means no filter. */
   project?: string[];
+  /** Single origin-store scope; absent/empty means all stores (card 004). */
+  store?: string;
 }
 
 /** Per-session metrics (`GET /api/sessions/:id` → `metrics`). */

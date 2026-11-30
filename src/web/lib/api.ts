@@ -34,6 +34,8 @@ import type {
   SessionsPage,
   SessionSort,
   SortDirection,
+  StoreSummary,
+  StoresResponse,
 } from "./apiTypes.ts";
 
 /** Path the client sends a user to when a request is unauthenticated. */
@@ -73,7 +75,9 @@ export interface ApiClient {
   /** Aggregate dashboard metrics plus the masked scan-diagnostic summary. */
   metrics(query?: MetricsQuery): Promise<MetricsResponse>;
   /** Project groups for the list accordion (`GET /api/groups`). */
-  groups(): Promise<GroupSummary[]>;
+  groups(query?: GroupsQuery): Promise<GroupSummary[]>;
+  /** Discovered origin stores with their current-scan session counts. */
+  fetchStores(): Promise<StoreSummary[]>;
   /** Ask the server to re-scan storage (`POST /api/rescan`, single-flight). */
   rescan(): Promise<RescanResponse>;
   /** Ask the server to render an export document (returned as text). */
@@ -119,13 +123,17 @@ export interface SessionsQuery {
   direction?: SortDirection;
   /** Exact project path, or `(no project)` for the synthetic group. */
   project?: string;
+  /** Single origin-store scope; absent/empty means all stores (card 004). */
+  store?: string;
 }
 
 /**
  * Serialise a sessions query without pulling in a router. Paging values are
  * integers the caller already controls; the sort/direction/project params are
  * encoded so a Windows path or the `(no project)` key round-trips exactly.
- * An empty `project` is omitted (it would match nothing).
+ * An empty `project` is omitted (it would match nothing). `store` composes with
+ * `project` as an independent axis: the store narrows first server-side, then
+ * the project filter.
  */
 export function sessionsPath(query: SessionsQuery = {}): string {
   const page = query.page;
@@ -140,10 +148,28 @@ export function sessionsPath(query: SessionsQuery = {}): string {
   if (query.direction !== undefined) {
     params.push(`direction=${encodeURIComponent(query.direction)}`);
   }
+  const store = query.store?.trim();
+  if (store !== undefined && store.length > 0) {
+    params.push(`store=${encodeURIComponent(store)}`);
+  }
   if (query.project !== undefined && query.project.length > 0) {
     params.push(`project=${encodeURIComponent(query.project)}`);
   }
   return `/api/sessions?${params.join("&")}`;
+}
+
+/** Query for `GET /api/groups` (`store` is the only narrowing param). */
+export interface GroupsQuery {
+  /** Single origin-store scope; absent/empty means all stores (card 004). */
+  store?: string;
+}
+
+/** `GET /api/groups` path; the bare route stays byte-identical with no scope. */
+export function groupsPath(query: GroupsQuery = {}): string {
+  const store = query.store?.trim();
+  return store === undefined || store.length === 0
+    ? "/api/groups"
+    : `/api/groups?store=${encodeURIComponent(store)}`;
 }
 
 /** Encode one session id into its detail path. */
@@ -208,11 +234,48 @@ export function metricsPath(query: MetricsQuery = {}): string {
   const params = new URLSearchParams();
   if (query.from !== undefined && query.from.length > 0) params.set("from", query.from);
   if (query.to !== undefined && query.to.length > 0) params.set("to", query.to);
+  const store = query.store?.trim();
+  if (store !== undefined && store.length > 0) params.set("store", store);
   for (const project of query.project ?? []) {
     if (project.length > 0) params.append("project", project);
   }
   const encoded = params.toString();
   return encoded.length === 0 ? "/api/metrics" : `/api/metrics?${encoded}`;
+}
+
+/**
+ * Apply one origin-store scope to an existing client (card 004 R4).
+ *
+ * The store is a GLOBAL filter: it must reach the metrics, sessions and groups
+ * surfaces with the same value even though those components own different
+ * query state. Wrapping the client once in the shell keeps the value in one
+ * place, leaves the Overview time/project filters and the Sessions tab project
+ * filter as independent axes (each still serialises its own param), and makes
+ * the three surfaces refetch together: a changed scope produces a new client
+ * identity, which is already a dependency of every fetch effect.
+ *
+ * An absent/blank store returns the original client unchanged, so the default
+ * `(all)` scope is byte-for-byte the pre-card-004 request surface.
+ */
+export function createStoreScopedClient(
+  client: ApiClient,
+  store: string | undefined,
+): ApiClient {
+  const scope = store?.trim();
+  if (scope === undefined || scope.length === 0) return client;
+
+  return {
+    ...client,
+    metrics(query: MetricsQuery = {}) {
+      return client.metrics({ ...query, store: query.store ?? scope });
+    },
+    sessions(query: SessionsQuery = {}) {
+      return client.sessions({ ...query, store: query.store ?? scope });
+    },
+    groups(query: GroupsQuery = {}) {
+      return client.groups({ ...query, store: query.store ?? scope });
+    },
+  };
 }
 
 function defaultNavigate(path: string): void {
@@ -290,8 +353,12 @@ export function createApiClient(config: ApiClientConfig = {}): ApiClient {
     metrics(query: MetricsQuery = {}) {
       return get<MetricsResponse>(metricsPath(query));
     },
-    groups() {
-      return get<GroupSummary[]>("/api/groups");
+    groups(query: GroupsQuery = {}) {
+      return get<GroupSummary[]>(groupsPath(query));
+    },
+    async fetchStores() {
+      const payload = await get<StoresResponse>("/api/stores");
+      return Array.isArray(payload.stores) ? payload.stores : [];
     },
     rescan() {
       return postEmpty<RescanResponse>("/api/rescan");

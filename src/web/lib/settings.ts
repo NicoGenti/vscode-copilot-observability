@@ -19,7 +19,11 @@
  */
 
 import type { GuardrailThresholds } from "./apiTypes.ts";
-import { resolveLocalStorage, type StorageLike } from "./sessions.ts";
+import {
+  createStringPreferenceStore,
+  resolveLocalStorage,
+  type StorageLike,
+} from "./sessions.ts";
 
 /** localStorage key holding the guardrail budgets (`vco.` namespace). */
 export const SETTINGS_STORAGE_KEY = "vco.settings";
@@ -174,4 +178,106 @@ export function putSettings(input: unknown, storage?: StorageLike | null): WebSe
   return storage === undefined
     ? defaultStore().write(input)
     : createSettingsStore(storage).write(input);
+}
+
+/* --------------------------------------------------------- selected store */
+
+/**
+ * Origin-store scope preference (card 004 Phase 2).
+ *
+ * `(all)` is the explicit sentinel for "no `store=` param" — the same value the
+ * Settings dropdown shows. A persisted value is a canonical store key
+ * (`editor-chat`, …); it is NOT a free-form project path. The selection is a
+ * GLOBAL axis: it composes with the Overview time/project filters and with the
+ * Sessions tab project filter, each as its own independent query parameter.
+ */
+export const ALL_STORES_VALUE = "(all)";
+
+/** localStorage key holding the selected origin store. */
+export const SELECTED_STORE_STORAGE_KEY = "vco.selectedStore";
+
+/**
+ * Normalise one stored/selected value. Absent, blank or whitespace-only values
+ * mean "all stores"; any other non-empty string is returned trimmed. Whether it
+ * still names a discovered store is decided by {@link resolveSelectedStore},
+ * which has the live `/api/stores` list (B14: a stale key must not silently
+ * empty every surface).
+ */
+export function normalizeSelectedStore(value: string | null | undefined): string {
+  if (value === null || value === undefined) return ALL_STORES_VALUE;
+  const trimmed = value.trim();
+  return trimmed.length === 0 || trimmed === ALL_STORES_VALUE ? ALL_STORES_VALUE : trimmed;
+}
+
+/**
+ * Reconcile a persisted store key against the stores the current scan reports.
+ *
+ * `null` means the store list has not loaded yet: the persisted key is trusted
+ * so the first request can already carry it (no unfiltered flash). Once the list
+ * is known, an unknown key — a store that disappeared after a rescope — falls
+ * back to `(all)` instead of filtering every surface to nothing (B14).
+ */
+export function resolveSelectedStore(
+  stored: string | null | undefined,
+  knownStoreKeys: readonly string[] | null,
+): string {
+  const normalized = normalizeSelectedStore(stored);
+  if (normalized === ALL_STORES_VALUE) return ALL_STORES_VALUE;
+  if (knownStoreKeys === null) return normalized;
+  return knownStoreKeys.includes(normalized) ? normalized : ALL_STORES_VALUE;
+}
+
+/** Load/save port for the selected origin store. */
+export interface SelectedStorePreferenceStore {
+  read(): string;
+  write(store: string): void;
+}
+
+/**
+ * Bind `vco.selectedStore` to one storage handle via the shared
+ * `createStringPreferenceStore` primitive. Missing/corrupt/blocked storage
+ * degrades to `(all)` and the in-memory copy keeps the choice for the page.
+ */
+export function createSelectedStorePreferenceStore(
+  storage: StorageLike | null | undefined = undefined,
+): SelectedStorePreferenceStore {
+  const target = createStringPreferenceStore(SELECTED_STORE_STORAGE_KEY, storage);
+  let memory = ALL_STORES_VALUE;
+
+  return {
+    read(): string {
+      const raw = target.read();
+      return raw === null ? memory : normalizeSelectedStore(raw);
+    },
+    write(store: string): void {
+      const next = normalizeSelectedStore(store);
+      memory = next;
+      target.write(next);
+    },
+  };
+}
+
+let sharedSelectedStore: SelectedStorePreferenceStore | null = null;
+
+function defaultSelectedStore(): SelectedStorePreferenceStore {
+  if (sharedSelectedStore === null) sharedSelectedStore = createSelectedStorePreferenceStore();
+  return sharedSelectedStore;
+}
+
+/**
+ * Read the selected store. A module-level default store is shared by the shell
+ * and the settings dialog, so a blocked-storage (in-memory) selection still
+ * reaches the data client within the current page.
+ */
+export function getSelectedStore(storage?: StorageLike | null): string {
+  return storage === undefined
+    ? defaultSelectedStore().read()
+    : createSelectedStorePreferenceStore(storage).read();
+}
+
+/** Persist a store selection and return the effective (normalised) value. */
+export function putSelectedStore(store: string, storage?: StorageLike | null): string {
+  const target = storage === undefined ? defaultSelectedStore() : createSelectedStorePreferenceStore(storage);
+  target.write(store);
+  return target.read();
 }

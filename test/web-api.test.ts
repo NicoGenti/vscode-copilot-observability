@@ -4,9 +4,12 @@ import { test } from "node:test";
 import {
   ApiError,
   createApiClient,
+  createStoreScopedClient,
   digestPath,
+  groupsPath,
   guardrailsPath,
   LOGIN_PATH,
+  metricsPath,
   recommendationsPath,
   sessionPath,
   sessionsPath,
@@ -270,4 +273,110 @@ test("a malformed error body falls back to http_error", async () => {
     assert.equal(error.code, "http_error");
     return true;
   });
+});
+
+/* --------------------------------------------------- store scope (card 004) */
+
+test("the three query builders serialise the same store param", () => {
+  const metrics = metricsPath({
+    from: "2026-01-01",
+    to: "2026-01-31",
+    store: "agent-host",
+    project: ["C:\\Work\\App"],
+  });
+  const metricsParams = new URLSearchParams(metrics.slice("/api/metrics?".length));
+  assert.equal(metricsParams.get("store"), "agent-host");
+  assert.deepEqual(metricsParams.getAll("project"), ["C:\\Work\\App"]);
+
+  const sessions = sessionsPath({
+    page: 2,
+    pageSize: 25,
+    store: "agent-host",
+    project: "(no project)",
+  });
+  const sessionParams = new URLSearchParams(sessions.slice("/api/sessions?".length));
+  assert.equal(sessionParams.get("store"), "agent-host");
+  assert.equal(sessionParams.get("project"), "(no project)");
+
+  assert.equal(groupsPath(), "/api/groups");
+  assert.equal(groupsPath({}), "/api/groups");
+  assert.equal(groupsPath({ store: "" }), "/api/groups");
+  assert.equal(groupsPath({ store: " agent-host " }), "/api/groups?store=agent-host");
+
+  // Absent/blank scopes stay byte-identical to the pre-card-004 routes.
+  assert.equal(metricsPath({ store: "" }), "/api/metrics");
+  assert.equal(sessionsPath({ store: "  " }), "/api/sessions?page=1&pageSize=50");
+});
+
+test("fetchStores() unwraps the /api/stores envelope", async () => {
+  const payload = {
+    stores: [
+      { key: "editor-chat", label: "Editor chat", sessionCount: 4 },
+      { key: "agent-host", label: "Agent Host db", sessionCount: 2 },
+    ],
+  };
+  const testHarness = harness(() => json(payload));
+  const client = createApiClient({ fetch: testHarness.fetch, navigate: () => undefined });
+
+  const stores = await client.fetchStores();
+
+  assert.equal(testHarness.calls[0]?.input, "/api/stores");
+  assert.equal(testHarness.calls[0]?.init?.method, "GET");
+  assert.deepEqual(stores, payload.stores);
+});
+
+test("createStoreScopedClient sends the shared store to all three surfaces", async () => {
+  const testHarness = harness((call) => {
+    if (call.input.startsWith("/api/metrics")) {
+      return json({
+        totals: { sessions: 0, requests: 0, activeDays: 0 },
+        daily: [],
+        models: [],
+        timing: {
+          totalElapsed: { count: 0, medianMs: null, p90Ms: null },
+          waitMs: { count: 0, medianMs: null, p90Ms: null },
+        },
+        topSessions: [],
+        scanDiagnostics: [],
+        sessions: [],
+        sessionsTruncated: false,
+        sessionsTotal: 0,
+      });
+    }
+    if (call.input.startsWith("/api/sessions")) {
+      return json({ sessions: [], total: 0, page: 1, pageSize: 50 });
+    }
+    return json([]);
+  });
+  const base = createApiClient({ fetch: testHarness.fetch, navigate: () => undefined });
+  const scoped = createStoreScopedClient(base, "agent-host");
+
+  await scoped.metrics({ from: "2026-01-01", project: ["C:\\Work\\App"] });
+  await scoped.sessions({ page: 2, project: "(no project)" });
+  await scoped.groups();
+
+  const urls = testHarness.calls.map((call) => call.input);
+  assert.equal(urls.length, 3);
+  for (const url of urls) {
+    assert.ok(url.includes("store=agent-host"), `${url} must carry the shared store`);
+  }
+  assert.ok(urls[0]?.includes("from=2026-01-01"), "the Overview range is preserved");
+  assert.ok(urls[0]?.includes("project=C%3A%5CWork%5CApp"));
+  assert.ok(urls[1]?.includes("project=(no%20project)"), "the Sessions project axis composes");
+});
+
+test("the store scope returns the base client when unset and yields to an explicit store", async () => {
+  const testHarness = harness((call) =>
+    call.input.startsWith("/api/sessions")
+      ? json({ sessions: [], total: 0, page: 1, pageSize: 50 })
+      : json([]),
+  );
+  const base = createApiClient({ fetch: testHarness.fetch, navigate: () => undefined });
+
+  assert.equal(createStoreScopedClient(base, undefined), base);
+  assert.equal(createStoreScopedClient(base, ""), base);
+
+  const scoped = createStoreScopedClient(base, "agent-host");
+  await scoped.sessions({ store: "copilot-cli" });
+  assert.ok(testHarness.calls[0]?.input.includes("store=copilot-cli"));
 });

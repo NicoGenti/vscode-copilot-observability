@@ -6,16 +6,23 @@ import { fileURLToPath } from "node:url";
 
 import type { StorageLike } from "../src/web/lib/sessions.ts";
 import {
+  ALL_STORES_VALUE,
+  createSelectedStorePreferenceStore,
   createSettingsStore,
   DEFAULT_GUARDRAIL_THRESHOLDS,
   DEFAULT_SETTINGS,
   defaultSettings,
+  getSelectedStore,
   getSettings,
   GUARDRAIL_BUDGETS,
   normalizeGuardrailThresholds,
+  normalizeSelectedStore,
   normalizeSettings,
   parseSettings,
+  putSelectedStore,
   putSettings,
+  resolveSelectedStore,
+  SELECTED_STORE_STORAGE_KEY,
   serializeSettings,
   SETTINGS_STORAGE_KEY,
 } from "../src/web/lib/settings.ts";
@@ -188,9 +195,64 @@ test("a corrupt stored document is treated as defaults", () => {
   assert.deepEqual(createSettingsStore(storage).read(), { ...DEFAULT_SETTINGS });
 });
 
+/* ------------------------------------------------ selected store (card 004) */
+
+test("selected store round-trips under vco.selectedStore and defaults to (all)", () => {
+  const storage = new MemoryStorage();
+  const store = createSelectedStorePreferenceStore(storage);
+
+  assert.equal(ALL_STORES_VALUE, "(all)");
+  assert.equal(SELECTED_STORE_STORAGE_KEY, "vco.selectedStore");
+  assert.equal(store.read(), ALL_STORES_VALUE, "absent storage means all stores");
+
+  store.write("agent-host");
+  assert.equal(storage.items.get(SELECTED_STORE_STORAGE_KEY), "agent-host");
+  assert.equal(createSelectedStorePreferenceStore(storage).read(), "agent-host");
+
+  store.write("  copilot-cli  ");
+  assert.equal(storage.items.get(SELECTED_STORE_STORAGE_KEY), "copilot-cli");
+
+  store.write("");
+  assert.equal(store.read(), ALL_STORES_VALUE);
+  assert.equal(storage.items.get(SELECTED_STORE_STORAGE_KEY), ALL_STORES_VALUE);
+});
+
+test("selected store tolerates corrupt values and blocked storage", () => {
+  assert.equal(normalizeSelectedStore(null), ALL_STORES_VALUE);
+  assert.equal(normalizeSelectedStore(undefined), ALL_STORES_VALUE);
+  assert.equal(normalizeSelectedStore("   "), ALL_STORES_VALUE);
+  assert.equal(normalizeSelectedStore("(all)"), ALL_STORES_VALUE);
+  assert.equal(normalizeSelectedStore(" editor-chat "), "editor-chat");
+
+  for (const storage of [BLOCKED_STORAGE, null]) {
+    const store = createSelectedStorePreferenceStore(storage);
+    assert.equal(store.read(), ALL_STORES_VALUE);
+    store.write("empty-window");
+    assert.equal(store.read(), "empty-window", "in-memory fallback still works");
+  }
+
+  const sharedStorage = new MemoryStorage();
+  assert.equal(putSelectedStore("agent-host", sharedStorage), "agent-host");
+  assert.equal(getSelectedStore(sharedStorage), "agent-host");
+});
+
+test("a stale store key falls back to (all) against the live /api/stores list (B14)", () => {
+  const known = ["editor-chat", "empty-window", "copilot-chat-store", "agent-host", "copilot-cli"];
+
+  assert.equal(resolveSelectedStore("agent-host", known), "agent-host");
+  assert.equal(resolveSelectedStore("deleted-store", known), ALL_STORES_VALUE);
+  assert.equal(resolveSelectedStore(null, known), ALL_STORES_VALUE);
+  assert.equal(
+    resolveSelectedStore("agent-host", null),
+    "agent-host",
+    "before the list loads the persisted key is trusted",
+  );
+  assert.equal(resolveSelectedStore("(all)", known), ALL_STORES_VALUE);
+});
+
 /* --------------------------------------------------------- component contract */
 
-test("SettingsDialog edits validated budgets and the grouping default", async () => {
+test("SettingsDialog edits validated budgets, the grouping default and Data source", async () => {
   const source = await readFile(
     join(WEB_ROOT, "components", "SettingsDialog.tsx"),
     "utf8",
@@ -202,6 +264,15 @@ test("SettingsDialog edits validated budgets and the grouping default", async ()
   assert.ok(source.includes("type=\"number\""));
   assert.ok(source.includes("aria-invalid"));
   assert.ok(source.includes("DialogTitle"));
+
+  // Card 004 R4: the global store dropdown, fetched from /api/stores.
+  assert.ok(source.includes("fetchStores"));
+  assert.ok(source.includes("Data source"));
+  assert.ok(source.includes("putSelectedStore"));
+  assert.ok(source.includes("resolveSelectedStore"));
+  assert.ok(source.includes("ALL_STORES_VALUE"));
+  assert.ok(source.includes("<select"));
+  assert.ok(source.includes('className="glass-input w-full px-3 py-2 text-sm"'));
   assert.equal(/localStorage|sessionStorage/.test(source), false);
 });
 
@@ -214,4 +285,19 @@ test("App exposes the rescan confirm flow with 409 handling", async () => {
   assert.ok(source.includes("409"));
   assert.ok(source.includes("aria-busy={rescanPending}"));
   assert.ok(source.includes("setRefreshToken"));
+});
+
+test("App wires one store-scoped client into every data surface (R4)", async () => {
+  const source = await readFile(join(WEB_ROOT, "App.tsx"), "utf8");
+
+  assert.ok(source.includes("createStoreScopedClient"));
+  assert.ok(source.includes("selectedStore"));
+  assert.ok(source.includes("fetchStores()"));
+  assert.ok(source.includes("resolveSelectedStore"));
+  assert.ok(source.includes("putSelectedStore"));
+  assert.ok(source.includes("setSelectedStore(getSelectedStore())"));
+  // The Overview is not remounted on a settings save (stale-while-revalidate).
+  assert.ok(source.includes("key={`overview-${refreshToken}`}"));
+  assert.equal(source.includes("overview-${refreshToken}-${settingsVersion}"), false);
+  assert.ok(source.includes("client={scopedClient}"));
 });

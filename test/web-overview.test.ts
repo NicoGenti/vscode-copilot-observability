@@ -10,7 +10,7 @@ import {
   metricsPath,
   type FetchLike,
 } from "../src/web/lib/api.ts";
-import type { ModelUsage, TokenTotals } from "../src/web/lib/apiTypes.ts";
+import type { ModelUsage, ScanDiagnosticSummary, TokenTotals } from "../src/web/lib/apiTypes.ts";
 import { formatAverageTokens } from "../src/web/lib/format.ts";
 import {
   averageTokensPerRequest,
@@ -20,14 +20,21 @@ import {
   createOverviewFiltersStore,
   customRangeFromInputs,
   defaultOverviewFilters,
+  diagnosticsCountLabel,
+  diagnosticsPageLabel,
+  filterProjectOptions,
+  filterScanDiagnostics,
   formatPercent,
   isRollingPresetId,
   isRunnerUpClose,
   METRICS_FILTER_ERROR_MESSAGES,
   metricsFilterErrorMessage,
   OVERVIEW_FILTERS_STORAGE_KEY,
+  paginateScanDiagnostics,
   parseStoredOverviewFilters,
+  projectMatchCountLabel,
   rollingRange,
+  SCAN_DIAGNOSTICS_PAGE_SIZE,
   serializeOverviewFilters,
   summarizeDominantModel,
   summarizeModelTokens,
@@ -407,11 +414,12 @@ test("StatsDashboard sends one filtered metrics request and the four KPI cards",
   assert.equal(/localStorage|sessionStorage/.test(source), false);
 });
 
-test("ChartPager pages both chart groups with labelled arrow buttons", async () => {
+test("ChartPager pages all three chart groups with labelled arrow buttons", async () => {
   const source = await readFile(join(WEB_ROOT, "components", "ChartPager.tsx"), "utf8");
 
   assert.ok(source.includes('"Attività"'));
   assert.ok(source.includes('"Modelli"'));
+  assert.ok(source.includes('"Sessioni"'));
   assert.ok(source.includes('aria-label="Show previous chart group"'));
   assert.ok(source.includes('aria-label="Show next chart group"'));
   assert.ok(source.includes("No daily activity recorded yet."));
@@ -588,13 +596,263 @@ test("StatsDashboard keeps previous metrics while refetching (F14)", async () =>
   );
 });
 
-test("ProjectMultiSelect trigger is labelled by the visible Projects label (F10)", async () => {
+test("ProjectMultiSelect trigger is labelled by the label and the live summary (F10/N1)", async () => {
   const source = await readFile(
     join(WEB_ROOT, "components", "ProjectMultiSelect.tsx"),
     "utf8",
   );
-  assert.ok(source.includes('aria-labelledby="overview-projects-label"'));
-  assert.ok(source.includes('id="overview-projects-label"'));
+  assert.ok(
+    source.includes("aria-labelledby={`${idPrefix}-label ${idPrefix}-summary`}"),
+  );
+  assert.ok(source.includes("id={`${idPrefix}-label`}"));
+  assert.ok(source.includes("id={`${idPrefix}-summary`}"));
   assert.ok(source.includes("aria-expanded={open}"));
-  assert.ok(source.includes('aria-controls="overview-projects-panel"'));
+  assert.ok(source.includes("aria-controls={`${idPrefix}-panel`}"));
+  assert.ok(
+    source.includes('idPrefix = "overview-projects"'),
+    "the Overview keeps its historical id prefix by default",
+  );
+});
+
+test("ProjectMultiSelect single mode emits one value and renders radios (card 004 R6)", async () => {
+  const source = await readFile(
+    join(WEB_ROOT, "components", "ProjectMultiSelect.tsx"),
+    "utf8",
+  );
+
+  assert.ok(source.includes('mode = "multiple"'));
+  assert.ok(source.includes('type={mode === "single" ? "radio" : "checkbox"}'));
+  assert.ok(source.includes("onChange([value])"));
+  assert.ok(source.includes("collapse()"), "a single selection closes the popover");
+  assert.ok(source.includes('selectedLabels[0] ?? "1 project"'));
+  assert.ok(source.includes('role={mode === "single" ? "radiogroup" : "group"}'));
+  // Search and the selected set are still shared with multiple mode.
+  assert.ok(source.includes("filterProjectOptions(options, query)"));
+  assert.ok(source.includes("const selectedSet = new Set(selected)"));
+});
+
+/* ------------------------------------------- R1 project search (card 004) */
+
+test("project search filters by case-insensitive path substring and counts matches", () => {
+  const options = [
+    { value: "C:\\Work\\Alpha", label: "C:\\Work\\Alpha", sessionCount: 4 },
+    { value: "C:\\Work\\Beta", label: "C:\\Work\\Beta", sessionCount: 2 },
+    { value: "(no project)", label: "(no project)", sessionCount: 1 },
+  ];
+
+  const all = filterProjectOptions(options, "");
+  assert.deepEqual(
+    all.visible.map((option) => option.label),
+    ["C:\\Work\\Alpha", "C:\\Work\\Beta", "(no project)"],
+  );
+  assert.equal(all.matchCount, 3);
+
+  const beta = filterProjectOptions(options, "  bEtA ");
+  assert.deepEqual(
+    beta.visible.map((option) => option.value),
+    ["C:\\Work\\Beta", "(no project)"],
+    "(no project) stays visible even though it does not match",
+  );
+  assert.equal(beta.matchCount, 1, "the pinned row is not counted as a query match");
+  assert.equal(projectMatchCountLabel(beta.matchCount), "1 corrispondenza");
+
+  const none = filterProjectOptions(options, "zzz");
+  assert.deepEqual(
+    none.visible.map((option) => option.value),
+    ["(no project)"],
+  );
+  assert.equal(none.matchCount, 0);
+  assert.equal(projectMatchCountLabel(none.matchCount), "0 corrispondenze");
+  assert.equal(projectMatchCountLabel(1_200), "1,200 corrispondenze");
+  assert.equal(projectMatchCountLabel(Number.NaN), "0 corrispondenze");
+});
+
+test("project search never touches selection state (hidden checked options survive)", async () => {
+  const source = await readFile(
+    join(WEB_ROOT, "components", "ProjectMultiSelect.tsx"),
+    "utf8",
+  );
+
+  // The query is local and the checked set comes from the `selected` prop.
+  assert.ok(source.includes("const [query, setQuery] = useState(\"\")"));
+  assert.ok(source.includes("filterProjectOptions(options, query)"));
+  assert.ok(source.includes("const selectedSet = new Set(selected)"));
+  assert.ok(source.includes("checked={selectedSet.has(option.value)}"));
+  // Closing (pointer/Escape/trigger) clears the non-persisted query.
+  assert.equal((source.match(/setQuery\(""\)/g) ?? []).length >= 3, true);
+  assert.ok(source.includes('type="search"'));
+  assert.ok(source.includes("Nessuna corrispondenza."));
+  assert.ok(source.includes("aria-live=\"polite\""));
+  assert.equal(/localStorage|sessionStorage/.test(source), false);
+});
+
+/* --------------------------------------- R2 diagnostics filter/paging */
+
+function diagnostic(
+  code: ScanDiagnosticSummary["code"],
+  file: string,
+  count = 1,
+): ScanDiagnosticSummary {
+  return { code, file, count };
+}
+
+test("diagnostics filter matches code OR masked file, case-insensitively", () => {
+  const rows = [
+    diagnostic("json-parse-error", "location aaaa1111"),
+    diagnostic("sqlite-open-error", "location bbbb2222"),
+    diagnostic("oversized-file", "location CCCC3333"),
+  ];
+
+  assert.deepEqual(filterScanDiagnostics(rows, ""), rows);
+  assert.deepEqual(
+    filterScanDiagnostics(rows, "SQLITE").map((row) => row.code),
+    ["sqlite-open-error"],
+  );
+  assert.deepEqual(
+    filterScanDiagnostics(rows, "cccc").map((row) => row.code),
+    ["oversized-file"],
+  );
+  assert.deepEqual(filterScanDiagnostics(rows, "not-there"), []);
+  // The input array is never mutated.
+  assert.equal(rows.length, 3);
+});
+
+test("diagnostics pagination clamps the page and reports the Italian counter", () => {
+  const rows = Array.from({ length: 25 }, (_, index) =>
+    diagnostic("json-parse-error", `location ${index}`, index + 1),
+  );
+
+  assert.equal(SCAN_DIAGNOSTICS_PAGE_SIZE, 10);
+
+  const first = paginateScanDiagnostics(rows, 1, SCAN_DIAGNOSTICS_PAGE_SIZE);
+  assert.equal(first.rows.length, 10);
+  assert.equal(first.page, 1);
+  assert.equal(first.pageCount, 3);
+  assert.equal(first.hasPrev, false);
+  assert.equal(first.hasNext, true);
+
+  const third = paginateScanDiagnostics(rows, 3, SCAN_DIAGNOSTICS_PAGE_SIZE);
+  assert.equal(third.rows.length, 5);
+  assert.equal(third.hasPrev, true);
+  assert.equal(third.hasNext, false);
+
+  // Out-of-range requests are clamped, never rendered empty.
+  assert.equal(paginateScanDiagnostics(rows, 0, 10).page, 1);
+  assert.equal(paginateScanDiagnostics(rows, 99, 10).page, 3);
+  assert.equal(paginateScanDiagnostics(rows, Number.NaN, 10).page, 1);
+
+  const empty = paginateScanDiagnostics([], 4, 10);
+  assert.deepEqual(empty.rows, []);
+  assert.equal(empty.page, 1);
+  assert.equal(empty.pageCount, 1, "the counter never says 'di 0'");
+  assert.equal(empty.hasPrev, false);
+  assert.equal(empty.hasNext, false);
+
+  assert.equal(diagnosticsPageLabel(1, 3), "Pagina 1 di 3");
+  assert.equal(diagnosticsPageLabel(3, 3), "Pagina 3 di 3");
+});
+
+test("diagnostics total header line uses the English notice/notices copy", () => {
+  assert.equal(diagnosticsCountLabel(0), "0 notices");
+  assert.equal(diagnosticsCountLabel(1), "1 notice");
+  assert.equal(diagnosticsCountLabel(2_400), "2,400 notices");
+  assert.equal(diagnosticsCountLabel(Number.NaN), "0 notices");
+});
+
+test("StatsDashboard wires the diagnostics filter, page reset and distinct empty states", async () => {
+  const source = await readFile(join(WEB_ROOT, "components", "StatsDashboard.tsx"), "utf8");
+
+  assert.ok(source.includes("filterScanDiagnostics(scanDiagnostics, diagnosticsQuery)"));
+  assert.ok(source.includes("paginateScanDiagnostics"));
+  assert.ok(source.includes("SCAN_DIAGNOSTICS_PAGE_SIZE"));
+  assert.ok(source.includes("setDiagnosticsPage(1)"), "a filter change resets to page 1");
+  assert.ok(source.includes("diagnosticsCountLabel(scanDiagnostics.length)"));
+  assert.ok(source.includes("diagnosticsPageLabel("));
+  assert.ok(source.includes("No diagnostics match this filter."));
+  assert.ok(source.includes('id="scan-diagnostics-filter"'));
+  assert.ok(source.includes("disabled={!diagnosticsPageView.hasPrev}"));
+  assert.ok(source.includes("disabled={!diagnosticsPageView.hasNext}"));
+  // No new disclosure pattern (F11): the section stays a plain non-collapsible panel.
+  // The slice starts at the diagnostics title so the earlier `<ChartPager` import
+  // cannot collapse it to an empty (always-passing) string.
+  const disclosureRegion = source.slice(
+    source.indexOf("scan-diagnostics-title"),
+    source.indexOf("<ChartPager", source.indexOf("scan-diagnostics-title")),
+  );
+  assert.ok(
+    disclosureRegion.includes('id="scan-diagnostics-title"'),
+    "the guarded region is the real panel, not an empty slice",
+  );
+  assert.equal(/aria-expanded|aria-controls/.test(disclosureRegion), false);
+
+  // F2: the panel renders unconditionally on a ready dashboard and owns TWO
+  // distinct empty states — zero diagnostics and a filter that matches none.
+  const panelStart = source.indexOf(
+    '<section className="glass-panel p-4" aria-labelledby="scan-diagnostics-title">',
+  );
+  const panelEnd = source.indexOf("<ChartPager", panelStart);
+  assert.ok(panelStart >= 0 && panelEnd > panelStart, "the diagnostics panel precedes the charts");
+  assert.ok(
+    source.indexOf("{metrics !== null ? (") < panelStart,
+    "the panel lives inside the ready-dashboard block, not behind a diagnostics guard",
+  );
+  const panel = source.slice(panelStart, panelEnd);
+  assert.equal(
+    panel.includes("{scanDiagnostics.length > 0 ? ("),
+    false,
+    "the section must not be wrapped in a length>0 guard",
+  );
+  assert.ok(panel.includes('id="scan-diagnostics-title"'), "the header is always rendered");
+  assert.ok(panel.includes("diagnosticsCountLabel(scanDiagnostics.length)"));
+
+  const zeroBranch = panel.slice(
+    panel.indexOf("scanDiagnostics.length === 0 ? ("),
+    panel.indexOf(") : ("),
+  );
+  assert.ok(
+    zeroBranch.includes("No scan diagnostics."),
+    "zero diagnostics render the zero-state line",
+  );
+  assert.equal(
+    zeroBranch.includes('id="scan-diagnostics-filter"'),
+    false,
+    "no filter input when there is nothing to filter",
+  );
+  assert.equal(
+    zeroBranch.includes("diagnosticsPageView"),
+    false,
+    "no pager when there is nothing to page",
+  );
+
+  const diagnosticsBranch = panel.slice(panel.indexOf(") : ("));
+  assert.ok(diagnosticsBranch.includes('id="scan-diagnostics-filter"'));
+  assert.ok(
+    diagnosticsBranch.includes("filteredDiagnostics.length === 0 ? ("),
+    "the filter-empty branch is separate from the zero-diagnostics branch",
+  );
+  assert.ok(diagnosticsBranch.includes("No diagnostics match this filter."));
+  assert.ok(diagnosticsBranch.includes("diagnosticsPageView"));
+});
+
+/* --------------------------------------- R3 third chart group contract */
+
+test("ChartPager's Sessioni group uses a null-safe line and a truncation hint", async () => {
+  const source = await readFile(join(WEB_ROOT, "components", "ChartPager.tsx"), "utf8");
+
+  assert.ok(source.includes("Token per sessione"));
+  assert.ok(source.includes("No session token usage recorded yet."));
+  assert.ok(source.includes("dataKey=\"tokenTotal\""));
+  assert.ok(source.includes("connectNulls={false}"));
+  assert.ok(source.includes('"no usage"'), "a null token total must read as no usage");
+  assert.ok(source.includes("sessionsTruncated"));
+  assert.ok(source.includes("sessionRows.length"));
+  assert.ok(source.includes("sessionsTotal"));
+  assert.ok(source.includes("Showing first"));
+  // F1: the 200-point series is the OLDEST slice (ascending startedAt), so the
+  // truncated tail is the newer sessions.
+  assert.ok(source.includes("newer sessions are omitted from this series."));
+  assert.equal(source.includes("older sessions are omitted from this series."), false);
+  // The x axis is the unique session index with an MM-DD tick label.
+  assert.ok(source.includes('dataKey="index"'));
+  assert.ok(source.includes("sessionLabels.get"));
 });

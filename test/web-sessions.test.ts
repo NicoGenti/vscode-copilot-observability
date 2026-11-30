@@ -16,14 +16,19 @@ import {
   buildProjectGroups,
   createExpandedProjectsStore,
   createGroupingPreferenceStore,
+  createSessionsProjectPreferenceStore,
   EXPANDED_PROJECTS_STORAGE_KEY,
   GROUP_BY_PROJECT_STORAGE_KEY,
   groupFilterValue,
   nextSortState,
   NO_PROJECT_KEY,
+  normalizeSessionsProject,
   parseExpandedProjects,
+  projectFilterOptions,
   projectGroupsCaption,
+  reconcileSessionsProject,
   serializeExpandedProjects,
+  SESSIONS_PROJECT_STORAGE_KEY,
   sessionGroupKey,
   tokenCellLabel,
   toggleExpandedProject,
@@ -474,6 +479,66 @@ test("blocked storage keeps the grouping toggle in memory", () => {
   }
 });
 
+/* --------------------------------- Sessions project selector (card 004 R6) */
+
+test("Sessions project preference round-trips under vco.sessionsProject", () => {
+  assert.equal(SESSIONS_PROJECT_STORAGE_KEY, "vco.sessionsProject");
+
+  const storage = new MemoryStorage();
+  const store = createSessionsProjectPreferenceStore(storage);
+  assert.equal(store.read(), null, "no selection by default");
+
+  store.write("C:\\work\\app");
+  assert.equal(storage.items.get(SESSIONS_PROJECT_STORAGE_KEY), "C:\\work\\app");
+  assert.equal(createSessionsProjectPreferenceStore(storage).read(), "C:\\work\\app");
+
+  store.write(NO_PROJECT_KEY);
+  assert.equal(createSessionsProjectPreferenceStore(storage).read(), NO_PROJECT_KEY);
+
+  store.write(null);
+  assert.equal(storage.items.get(SESSIONS_PROJECT_STORAGE_KEY), "");
+  assert.equal(createSessionsProjectPreferenceStore(storage).read(), null);
+});
+
+test("Sessions project preference tolerates blank and blocked storage", () => {
+  assert.equal(normalizeSessionsProject(null), null);
+  assert.equal(normalizeSessionsProject("   "), null);
+  assert.equal(normalizeSessionsProject("  C:\\work\\app "), "C:\\work\\app");
+
+  const storage = new MemoryStorage();
+  storage.setItem(SESSIONS_PROJECT_STORAGE_KEY, "   ");
+  assert.equal(createSessionsProjectPreferenceStore(storage).read(), null);
+
+  for (const blocked of [BLOCKED_STORAGE, null]) {
+    const store = createSessionsProjectPreferenceStore(blocked);
+    assert.equal(store.read(), null);
+    store.write("C:\\work\\app");
+    assert.equal(store.read(), "C:\\work\\app", "in-memory fallback still filters");
+  }
+});
+
+test("a stale Sessions project falls back to no selection against /api/groups (B14)", () => {
+  const known = ["C:\\work\\app", NO_PROJECT_KEY];
+  assert.equal(reconcileSessionsProject("C:\\work\\app", known), "C:\\work\\app");
+  assert.equal(reconcileSessionsProject(NO_PROJECT_KEY, known), NO_PROJECT_KEY);
+  assert.equal(reconcileSessionsProject("C:\\work\\removed", known), null);
+  assert.equal(reconcileSessionsProject(null, known), null);
+  // Before the group list loads the persisted choice is trusted (no flash).
+  assert.equal(reconcileSessionsProject("C:\\work\\app", null), "C:\\work\\app");
+});
+
+test("projectFilterOptions uses the same ?project= values as the accordion", () => {
+  const model = buildProjectGroups([
+    groupFixture({ key: "c:\\work\\app", projectPath: "C:\\Work\\App", sessionCount: 3 }),
+    groupFixture({ key: NO_PROJECT_KEY, projectPath: null, sessionCount: 1 }),
+  ]);
+
+  assert.deepEqual(projectFilterOptions(model), [
+    { value: "C:\\Work\\App", label: "C:\\Work\\App", sessionCount: 3 },
+    { value: NO_PROJECT_KEY, label: NO_PROJECT_KEY, sessionCount: 1 },
+  ]);
+});
+
 /* ------------------------------------------------- component contract (static) */
 
 test("SessionList owns no storage access and exposes the a11y contract", async () => {
@@ -522,11 +587,14 @@ test("SessionList isolates the filtered group and resets scroll on clear (R7)", 
   assert.ok(/visibleGroups\.map\(/.test(source));
   assert.equal(/groupsState\.groups\.map\(/.test(source), false, "other groups are not rendered");
 
-  // Clear (and select) puts the region back on its first row.
+  // Clear (and select) goes through the shared writer, which resets the row.
   assert.ok(source.includes("region.scrollTop = 0"));
   const clearStart = source.indexOf("function clearProjectFilter");
   const clearBody = source.slice(clearStart, source.indexOf("\n  }", clearStart));
-  assert.ok(clearBody.includes("resetGroupRegionScroll()"));
+  assert.ok(clearBody.includes("applyProjectFilter(null)"));
+  const applyStart = source.indexOf("function applyProjectFilter");
+  const applyBody = source.slice(applyStart, source.indexOf("\n  }", applyStart));
+  assert.ok(applyBody.includes("resetGroupRegionScroll()"));
 
   // The existing banner + Clear filter control survive untouched.
   assert.ok(source.includes("Clear filter"));
@@ -549,7 +617,73 @@ test("the View project button is a sibling row outside the header anchor (R6)", 
   assert.ok(actionStart > headerEnd, "View project must be a sibling of the header button");
   const actionMarkup = source.slice(actionStart, source.indexOf("</button>", actionStart));
   assert.ok(actionMarkup.includes("stopPropagation()"));
-  assert.ok(actionMarkup.includes('className="glass-button"'), "keeps its own affordance");
+  assert.ok(actionMarkup.includes("glass-button"), "keeps its own affordance");
+});
+
+test("the group header row places the action between path and counts (R5)", async () => {
+  const source = await readFile(join(WEB_ROOT, "components", "SessionList.tsx"), "utf8");
+
+  const headerRow = source.indexOf('className="flex flex-wrap items-center gap-2 px-4 py-3"');
+  const toggle = source.indexOf("aria-expanded={expanded}");
+  const action = source.indexOf('data-action="view-project"');
+  const counts = source.indexOf(
+    "{formatCount(group.sessionCount)} sessions</span>",
+    action,
+  );
+
+  assert.ok(headerRow >= 0, "header content row not found");
+  assert.ok(headerRow < toggle, "row owns the toggle");
+  assert.ok(toggle < action, "toggle comes before the action (keyboard order)");
+  assert.ok(action < counts, "action sits between the path and the counts");
+
+  // The action is a standalone button, never nested in the toggle.
+  const toggleEnd = source.indexOf("</button>", toggle);
+  const toggleMarkup = source.slice(toggle, toggleEnd);
+  assert.equal(toggleMarkup.includes("data-action"), false);
+  assert.ok(source.includes("aria-controls={panelId}"), "toggle keeps its panel contract");
+  assert.ok(source.includes("aria-expanded={expanded}"));
+});
+
+test("SessionList wires one single-select project filter across both views (R6)", async () => {
+  const source = await readFile(join(WEB_ROOT, "components", "SessionList.tsx"), "utf8");
+
+  // Same persisted store primitive, single-select variant of the shared panel.
+  assert.ok(source.includes("createSessionsProjectPreferenceStore"));
+  assert.ok(source.includes('mode="single"'));
+  assert.ok(source.includes('idPrefix="sessions-projects"'));
+  assert.ok(source.includes("selected={projectFilter === null ? [] : [projectFilter]}"));
+  assert.ok(source.includes("applyProjectFilter(next[0] ?? null)"));
+
+  // ONE source of truth: selector, View project and Clear all write it.
+  assert.ok(source.includes("applyProjectFilter(groupFilterValue(group))"));
+  assert.ok(source.includes("applyProjectFilter(null)"));
+  assert.ok(source.includes("projectStore.write(next)"));
+
+  // The flat list sends the same value and refetches when it changes.
+  assert.ok(source.includes("if (projectFilter !== null) query.project = projectFilter;"));
+  assert.ok(source.includes("[client, page, sortState, projectFilter, reloadKey]"));
+
+  // Grouped view reuses the card-003 filter; stale keys reconcile via B14.
+  assert.ok(source.includes("visibleProjectGroups(groupsState.groups, projectFilter)"));
+  assert.ok(source.includes("reconcileSessionsProject(projectFilterRef.current, known)"));
+});
+
+test("session titles render verbatim, with no UI trim or fallback (F3)", async () => {
+  const list = await readFile(join(WEB_ROOT, "components", "SessionList.tsx"), "utf8");
+  const trajectory = await readFile(join(WEB_ROOT, "components", "SessionTrajectory.tsx"), "utf8");
+
+  for (const source of [list, trajectory]) {
+    // Core `redactTitle` is the only title authority: it keeps padding and
+    // always emits a label, so the UI neither trims nor invents one.
+    assert.equal(source.includes("Untitled session"), false, "no defensive fallback label");
+    assert.equal(source.includes(".title.trim()"), false, "the title is never trimmed in the UI");
+    assert.equal(source.includes("sessionTitle("), false, "the dead helper is gone");
+  }
+  // Both surfaces render the field as-is.
+  assert.ok(list.includes("{session.title}"));
+  assert.ok(list.includes("title={session.title}"));
+  assert.ok(trajectory.includes("{session.title}"));
+  assert.ok(trajectory.includes("title={session.title}"));
 });
 
 test("no component under src/web/components reads browser storage directly", async () => {

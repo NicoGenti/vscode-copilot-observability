@@ -4,9 +4,10 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import type { RedactedRequest, TokenUsage } from "../src/web/lib/apiTypes.ts";
+import type { RedactedRequest, SessionTokenSeriesPoint, TokenUsage } from "../src/web/lib/apiTypes.ts";
 import {
   buildContextGrowthSeries,
+  buildSessionTokenSeries,
   buildTokenDistributionSeries,
   hasContextPoints,
   hasDistributionPoints,
@@ -176,7 +177,6 @@ test("non-finite counters become null while recorded ones survive", () => {
 });
 
 /* ------------------------------------------------------------- predicates */
-
 test("usage/predicate helpers distinguish absent counters from recorded ones", () => {
   assert.equal(hasUsage([request({ id: "a" }), request({ id: "b" })]), false);
   assert.equal(
@@ -234,4 +234,93 @@ test("SessionTrajectory hosts the Phase 6 panels without logging the digest", as
   assert.ok(source.includes("<SessionCharts requests={detail.requests} />"));
   assert.equal(/console\./.test(source), false, "digest/clipboard text must never be logged");
   assert.equal(/localStorage|sessionStorage/.test(source), false);
+});
+
+/* --------------------------------------- overview per-session series (R3) */
+
+function seriesPoint(
+  overrides: Partial<SessionTokenSeriesPoint> & { sessionId: string },
+): SessionTokenSeriesPoint {
+  return {
+    startedAt: null,
+    tokenTotal: null,
+    requestCount: 0,
+    ...overrides,
+  };
+}
+
+test("session series sorts ascending by start with unstarted sessions last", () => {
+  const series = buildSessionTokenSeries([
+    seriesPoint({ sessionId: "undated-b" }),
+    seriesPoint({ sessionId: "late", startedAt: Date.UTC(2026, 0, 5, 10, 30) }),
+    seriesPoint({ sessionId: "early", startedAt: Date.UTC(2025, 11, 1, 8, 0) }),
+    seriesPoint({ sessionId: "undated-a" }),
+    seriesPoint({ sessionId: "tie-b", startedAt: Date.UTC(2026, 0, 5, 10, 30) }),
+    seriesPoint({ sessionId: "tie-a", startedAt: Date.UTC(2026, 0, 5, 10, 30) }),
+  ]);
+
+  assert.deepEqual(
+    series.map((point) => point.sessionId),
+    ["early", "late", "tie-a", "tie-b", "undated-a", "undated-b"],
+  );
+  assert.deepEqual(
+    series.map((point) => point.index),
+    [1, 2, 3, 4, 5, 6],
+  );
+
+  // Unstarted sessions tick as an em dash and keep an honest tooltip label.
+  const undated = series.at(-1);
+  assert.equal(undated?.label, "—");
+  assert.equal(undated?.startedLabel, "start date n/a");
+  assert.equal(undated?.startedAt, null);
+});
+
+test("session series keeps a null token total as a gap, never zero", () => {
+  const series = buildSessionTokenSeries([
+    seriesPoint({
+      sessionId: "with-usage",
+      startedAt: Date.UTC(2026, 0, 5, 10, 30),
+      tokenTotal: 1_234,
+      requestCount: 7,
+    }),
+    seriesPoint({
+      sessionId: "no-usage",
+      startedAt: Date.UTC(2026, 0, 6, 9, 15),
+      tokenTotal: null,
+      requestCount: 2,
+    }),
+    seriesPoint({
+      sessionId: "zero-usage",
+      startedAt: Date.UTC(2026, 0, 7, 9, 15),
+      tokenTotal: 0,
+      requestCount: 1,
+    }),
+  ]);
+
+  assert.deepEqual(
+    series.map((point) => point.tokenTotal),
+    [1_234, null, 0],
+  );
+  assert.equal(series[0]?.label, "01-05");
+  assert.equal(series[0]?.startedLabel, "2026-01-05 10:30 UTC");
+  assert.equal(series[1]?.startedLabel, "2026-01-06 09:15 UTC");
+  assert.equal(series[2]?.tokenTotal, 0, "a recorded zero stays a real zero");
+});
+
+test("session series tolerates non-finite counters and never mutates input", () => {
+  const input = [
+    seriesPoint({
+      sessionId: "a",
+      startedAt: Date.UTC(2026, 0, 1),
+      tokenTotal: Number.POSITIVE_INFINITY,
+      requestCount: Number.NaN,
+    }),
+  ];
+
+  const series = buildSessionTokenSeries(input);
+
+  assert.equal(series[0]?.tokenTotal, null);
+  assert.equal(series[0]?.requestCount, 0);
+  assert.equal(input[0]?.tokenTotal, Number.POSITIVE_INFINITY, "input is untouched");
+  assert.deepEqual(buildSessionTokenSeries([]), []);
 });

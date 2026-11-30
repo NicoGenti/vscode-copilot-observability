@@ -6,10 +6,16 @@ import {
   Trigger as TabsTrigger,
 } from "@radix-ui/react-tabs";
 
-import { ApiError, createApiClient, LOGIN_PATH } from "./lib/api.ts";
+import { ApiError, createApiClient, createStoreScopedClient, LOGIN_PATH } from "./lib/api.ts";
 import { errorMessage, formatCount } from "./lib/format.ts";
 import { loginWithUrlToken } from "./lib/login.ts";
 import { decideShortcut } from "./lib/shortcuts.ts";
+import {
+  ALL_STORES_VALUE,
+  getSelectedStore,
+  putSelectedStore,
+  resolveSelectedStore,
+} from "./lib/settings.ts";
 import { ExportBar } from "./components/ExportBar.tsx";
 import { LoginPage } from "./components/LoginPage.tsx";
 import { SessionList } from "./components/SessionList.tsx";
@@ -73,6 +79,13 @@ export function App() {
   const [refreshToken, setRefreshToken] = useState(0);
   /** Bumped after a settings save; remounts views so new defaults apply. */
   const [settingsVersion, setSettingsVersion] = useState(0);
+  /**
+   * Global origin-store scope (card 004 R4). Lifted to the shell because the
+   * Sessions tab must also be scoped without owning the selection: one scoped
+   * client is shared by every data surface, and a changed scope produces a new
+   * client identity, which each fetch effect already depends on.
+   */
+  const [selectedStore, setSelectedStore] = useState<string>(() => getSelectedStore());
 
   /** Client-side "navigate to /login": renders the login screen in place. */
   const handleNavigate = useCallback((path: string) => {
@@ -89,6 +102,14 @@ export function App() {
   }, []);
 
   const client = useMemo(() => createApiClient({ navigate: handleNavigate }), [handleNavigate]);
+  const scopedClient = useMemo(
+    () =>
+      createStoreScopedClient(
+        client,
+        selectedStore === ALL_STORES_VALUE ? undefined : selectedStore,
+      ),
+    [client, selectedStore],
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -127,6 +148,35 @@ export function App() {
       cancelled = true;
     };
   }, [client, bootAttempt, replaceUrl]);
+
+  // B14: reconcile the persisted store scope against the stores this scan
+  // reports. A key that no longer exists falls back to `(all)` instead of
+  // silently filtering every surface to empty. Discovery is advisory: a failed
+  // call leaves the persisted scope in place and Settings retries on open.
+  useEffect(() => {
+    if (phase !== "dashboard") return;
+    let cancelled = false;
+    client
+      .fetchStores()
+      .then((stores) => {
+        if (cancelled) return;
+        const persisted = getSelectedStore();
+        const resolved = resolveSelectedStore(
+          persisted,
+          stores.map((store) => store.key),
+        );
+        if (resolved !== persisted) {
+          putSelectedStore(resolved);
+          setSelectedStore(resolved);
+        }
+      })
+      .catch(() => {
+        // Keep the persisted selection; the next Settings open reconciles it.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [phase, client, refreshToken]);
 
   // Global shortcuts: the listener stays tiny; the whole matrix is the pure
   // `decideShortcut` function. Nothing fires while a dialog or text field owns
@@ -347,23 +397,26 @@ export function App() {
           </TabsList>
 
           <TabsContent value="overview" className="focus-visible:outline-none">
-            <StatsDashboard
-              key={`overview-${refreshToken}-${settingsVersion}`}
-              client={client}
-            />
+            {/*
+             * Deliberately NOT keyed by settingsVersion: a settings save must
+             * not remount the Overview. A changed Data source updates
+             * `scopedClient`, and StatsDashboard's fetch effect then revalidates
+             * in place while keeping the previous cards rendered (card 003 F14).
+             */}
+            <StatsDashboard key={`overview-${refreshToken}`} client={scopedClient} />
           </TabsContent>
 
           <TabsContent value="sessions" className="focus-visible:outline-none">
             {selectedSessionId === null ? (
               <SessionList
                 key={`sessions-${refreshToken}-${settingsVersion}`}
-                client={client}
+                client={scopedClient}
                 onSelect={setSelectedSessionId}
               />
             ) : (
               <SessionTrajectory
                 key={`detail-${selectedSessionId}-${refreshToken}-${settingsVersion}`}
-                client={client}
+                client={scopedClient}
                 sessionId={selectedSessionId}
                 onBack={() => setSelectedSessionId(null)}
                 onSelect={setSelectedSessionId}
@@ -380,7 +433,11 @@ export function App() {
         <SettingsDialog
           open={dialog === "settings"}
           onOpenChange={(open) => setDialog(open ? "settings" : null)}
+          client={client}
           onSaved={() => {
+            // The dialog wrote vco.selectedStore at save time; re-read it so the
+            // new scope reaches the shared client on the same tick.
+            setSelectedStore(getSelectedStore());
             setSettingsVersion((version) => version + 1);
             setToast({ tone: "success", message: "Settings saved." });
           }}

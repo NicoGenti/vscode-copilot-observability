@@ -5,6 +5,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import type { RedactedRequest, TokenUsage } from "../src/web/lib/apiTypes.ts";
+import { storeLabel } from "../src/web/lib/apiTypes.ts";
 import { formatTokens } from "../src/web/lib/format.ts";
 import {
   createDetailDensityPreferenceStore,
@@ -191,6 +192,7 @@ test("buildTrajectory projects the disclosure fields without aliasing usage", ()
   ]);
 
   const [first, second] = rows;
+  assert.equal(first?.sessionId, "session-1");
   assert.equal(first?.firstProgressMs, 120);
   assert.equal(first?.elapsedMs, 900);
   assert.equal(first?.waitMs, 30);
@@ -313,6 +315,7 @@ test("SessionTrajectory discloses every request metadata field per row (R10)", a
 
   for (const label of [
     "Request ID",
+    "Session ID",
     "Timestamp",
     "Model",
     "First progress",
@@ -330,6 +333,30 @@ test("SessionTrajectory discloses every request metadata field per row (R10)", a
 
   // Full id only inside the panel; the row keeps its truncated display.
   assert.ok(source.includes('label="Request ID" value={row.id} mono'));
+  assert.ok(source.includes('label="Session ID" value={row.sessionId} mono'));
   assert.ok(source.includes('className="truncate font-mono text-ink-soft" title={row.id}'));
   assert.ok(source.includes("formatDuration(row.firstProgressMs)"));
+});
+
+test("SessionTrajectory adds the sessionId row and the mirror-labelled store (R7)", async () => {
+  const source = await readFile(
+    join(WEB_ROOT, "components", "SessionTrajectory.tsx"),
+    "utf8",
+  );
+
+  assert.ok(source.includes('import { storeLabel } from "../lib/apiTypes.ts"'));
+  assert.ok(source.includes("const originStoreLabel = storeLabel(session.originStore)"));
+  assert.ok(source.includes("· store {originStoreLabel}"));
+  assert.ok(source.includes('label="Session ID" value={row.sessionId} mono'));
+});
+
+test("storeLabel mirrors canonical labels and omits unknown keys", () => {
+  assert.equal(storeLabel("editor-chat"), "Editor chat");
+  assert.equal(storeLabel("empty-window"), "Empty window");
+  assert.equal(storeLabel("copilot-chat-store"), "Copilot Chat db");
+  assert.equal(storeLabel("agent-host"), "Agent Host db");
+  assert.equal(storeLabel("copilot-cli"), "Copilot CLI");
+  assert.equal(storeLabel("retired-store"), null, "tolerance: unknown keys are omitted");
+  assert.equal(storeLabel(null), null);
+  assert.equal(storeLabel(undefined), null);
 });

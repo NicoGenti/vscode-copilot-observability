@@ -10,6 +10,8 @@ export interface TrajectoryRow {
   /** 1-based position after chronological sorting. */
   index: number;
   id: string;
+  /** Owning session id (redundant-but-explicit disclosure, card 004 R7). */
+  sessionId: string;
   timestamp: number | null;
   modelId: string;
   /** Time to first progress, when the storage class reported it. */
@@ -74,6 +76,7 @@ export function buildTrajectory(requests: readonly RedactedRequest[]): Trajector
   return sortRequestsByTime(requests).map((request, position) => ({
     index: position + 1,
     id: request.id,
+    sessionId: request.sessionId,
     timestamp: request.timestamp,
     modelId: request.modelId,
     firstProgressMs: request.timing.firstProgressMs,

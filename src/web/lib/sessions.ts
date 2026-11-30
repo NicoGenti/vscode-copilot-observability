@@ -170,6 +170,29 @@ export function projectGroupsCaption(count: number): string {
   return `${formatCount(total)} ${total === 1 ? "progetto" : "progetti"}`;
 }
 
+/** One single-select project option: exact `?project=` value plus display data. */
+export interface ProjectFilterOption {
+  value: string;
+  label: string;
+  sessionCount: number;
+}
+
+/**
+ * Project selector options for the Sessions tab (card 004 R6), derived from the
+ * same `ProjectGroup` model the accordion renders. `value` is
+ * {@link groupFilterValue}, so the selector, "View project" and the flat
+ * `?project=` request always agree.
+ */
+export function projectFilterOptions(
+  groups: readonly ProjectGroup[],
+): ProjectFilterOption[] {
+  return groups.map((group) => ({
+    value: groupFilterValue(group),
+    label: group.label,
+    sessionCount: group.sessionCount,
+  }));
+}
+
 /**
  * Groups the accordion should render.
  *
@@ -374,6 +397,70 @@ export function createStringPreferenceStore(
       } catch {
         // Preferences are best-effort; the caller keeps an in-memory copy.
       }
+    },
+  };
+}
+
+/**
+ * Sessions tab single-project selection (card 004 R6).
+ *
+ * The stored value is the exact `?project=` string the flat list and the
+ * grouped view both filter on (a display path, or `(no project)`) — never a
+ * case-folded group key, so a persisted selection can never drift from the
+ * server contract (N5). Absent/blank means "no selection".
+ */
+export const SESSIONS_PROJECT_STORAGE_KEY = "vco.sessionsProject";
+
+/** Normalise a stored/selected value: blank or absent means no selection. */
+export function normalizeSessionsProject(value: string | null | undefined): string | null {
+  if (value === null || value === undefined) return null;
+  const trimmed = value.trim();
+  return trimmed.length === 0 ? null : trimmed;
+}
+
+/**
+ * B14-style reconciliation for the Sessions selector: once `/api/groups` is
+ * known, a stored project that no longer exists falls back to no selection
+ * instead of filtering both views to an empty group. `null` means the group
+ * list has not loaded yet, so the persisted value is trusted for the first
+ * request (no unfiltered flash).
+ */
+export function reconcileSessionsProject(
+  stored: string | null | undefined,
+  knownProjectValues: readonly string[] | null,
+): string | null {
+  const normalized = normalizeSessionsProject(stored);
+  if (normalized === null || knownProjectValues === null) return normalized;
+  return knownProjectValues.includes(normalized) ? normalized : null;
+}
+
+/** Load/save port for the Sessions tab project selection. */
+export interface SessionsProjectPreferenceStore {
+  read(): string | null;
+  write(project: string | null): void;
+}
+
+/**
+ * Bind `vco.sessionsProject` to one storage handle. The store is tolerant by
+ * construction: missing/blank/corrupt values read as no selection, and a
+ * blocked storage keeps the choice in memory for the current page. Clearing
+ * writes an empty string because the shared `StorageLike` port has no remove.
+ */
+export function createSessionsProjectPreferenceStore(
+  storage: StorageLike | null | undefined = undefined,
+): SessionsProjectPreferenceStore {
+  const target = createStringPreferenceStore(SESSIONS_PROJECT_STORAGE_KEY, storage);
+  let memory: string | null = null;
+
+  return {
+    read(): string | null {
+      const raw = target.read();
+      return raw === null ? memory : normalizeSessionsProject(raw);
+    },
+    write(project: string | null): void {
+      const next = normalizeSessionsProject(project);
+      memory = next;
+      target.write(next ?? "");
     },
   };
 }
