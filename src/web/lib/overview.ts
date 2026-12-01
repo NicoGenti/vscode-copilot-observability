@@ -24,7 +24,6 @@ import type {
   MetricsQuery,
   ModelTiming,
   ModelUsage,
-  ScanDiagnosticSummary,
 } from "./apiTypes.ts";
 import { formatCount, formatDuration } from "./format.ts";
 import { createStringPreferenceStore, NO_PROJECT_KEY, type StorageLike } from "./sessions.ts";
@@ -350,69 +349,6 @@ export function projectMatchCountLabel(count: number): string {
 }
 
 /* ----------------------------------------------------- scan diagnostics */
-
-/** Client-side page size for the scan-diagnostics list (card 004 R2). */
-export const SCAN_DIAGNOSTICS_PAGE_SIZE = 10;
-
-/**
- * Filter masked scan-diagnostic buckets by a case-insensitive substring of the
- * `code` OR the masked `file` reference. A blank query keeps every row and the
- * input order stable (the server already aggregated the buckets).
- */
-export function filterScanDiagnostics(
-  diagnostics: readonly ScanDiagnosticSummary[],
-  query: string,
-): ScanDiagnosticSummary[] {
-  const needle = query.trim().toLowerCase();
-  if (needle.length === 0) return [...diagnostics];
-  return diagnostics.filter(
-    (diagnostic) =>
-      diagnostic.code.toLowerCase().includes(needle) ||
-      diagnostic.file.toLowerCase().includes(needle),
-  );
-}
-
-/** One clamped page of diagnostics. */
-export interface DiagnosticsPage<T> {
-  readonly rows: T[];
-  /** 1-based page actually rendered (clamped into range). */
-  readonly page: number;
-  /** At least 1, even for an empty list, so the counter never says "di 0". */
-  readonly pageCount: number;
-  readonly hasPrev: boolean;
-  readonly hasNext: boolean;
-}
-
-/**
- * Clamp `page` into `[1, pageCount]` and slice one page. `pageCount` is the
- * minimum 1 so the `Pagina X di Y` counter stays grammatical for an empty
- * filtered set; a nonsense page size degrades to 1 instead of dividing by zero.
- */
-export function paginateScanDiagnostics<T>(
-  rows: readonly T[],
-  page: number,
-  pageSize: number = SCAN_DIAGNOSTICS_PAGE_SIZE,
-): DiagnosticsPage<T> {
-  const safeSize =
-    Number.isFinite(pageSize) && pageSize >= 1 ? Math.trunc(pageSize) : 1;
-  const total = rows.length;
-  const pageCount = Math.max(1, Math.ceil(total / safeSize));
-  const requested = Number.isFinite(page) ? Math.trunc(page) : 1;
-  const current = Math.min(pageCount, Math.max(1, requested));
-  const start = (current - 1) * safeSize;
-  return {
-    rows: rows.slice(start, start + safeSize),
-    page: current,
-    pageCount,
-    hasPrev: current > 1,
-    hasNext: current < pageCount,
-  };
-}
-
-/** Italian pagination counter pinned by the card: "Pagina X di Y". */
-export function diagnosticsPageLabel(page: number, pageCount: number): string {
-  return `Pagina ${formatCount(page)} di ${formatCount(pageCount)}`;
-}
 
 /** Total header line, matching the English section-header count style ("N notices"). */
 export function diagnosticsCountLabel(count: number): string {

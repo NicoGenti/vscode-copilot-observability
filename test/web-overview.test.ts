@@ -13,7 +13,6 @@ import {
 import type {
   ModelTiming,
   ModelUsage,
-  ScanDiagnosticSummary,
   TokenTotals,
 } from "../src/web/lib/apiTypes.ts";
 import { formatAverageTokens } from "../src/web/lib/format.ts";
@@ -26,9 +25,7 @@ import {
   customRangeFromInputs,
   defaultOverviewFilters,
   diagnosticsCountLabel,
-  diagnosticsPageLabel,
   filterProjectOptions,
-  filterScanDiagnostics,
   formatPercent,
   isRollingPresetId,
   isRunnerUpClose,
@@ -36,11 +33,9 @@ import {
   METRICS_FILTER_ERROR_MESSAGES,
   metricsFilterErrorMessage,
   OVERVIEW_FILTERS_STORAGE_KEY,
-  paginateScanDiagnostics,
   parseStoredOverviewFilters,
   projectMatchCountLabel,
   rollingRange,
-  SCAN_DIAGNOSTICS_PAGE_SIZE,
   serializeOverviewFilters,
   summarizeDominantModel,
   summarizeModelTokens,
@@ -690,72 +685,6 @@ test("project search never touches selection state (hidden checked options survi
   assert.ok(source.includes("Nessuna corrispondenza."));
   assert.ok(source.includes("aria-live=\"polite\""));
   assert.equal(/localStorage|sessionStorage/.test(source), false);
-});
-
-/* --------------------------------------- R2 diagnostics filter/paging */
-
-function diagnostic(
-  code: ScanDiagnosticSummary["code"],
-  file: string,
-  count = 1,
-): ScanDiagnosticSummary {
-  return { code, file, count };
-}
-
-test("diagnostics filter matches code OR masked file, case-insensitively", () => {
-  const rows = [
-    diagnostic("json-parse-error", "location aaaa1111"),
-    diagnostic("sqlite-open-error", "location bbbb2222"),
-    diagnostic("oversized-file", "location CCCC3333"),
-  ];
-
-  assert.deepEqual(filterScanDiagnostics(rows, ""), rows);
-  assert.deepEqual(
-    filterScanDiagnostics(rows, "SQLITE").map((row) => row.code),
-    ["sqlite-open-error"],
-  );
-  assert.deepEqual(
-    filterScanDiagnostics(rows, "cccc").map((row) => row.code),
-    ["oversized-file"],
-  );
-  assert.deepEqual(filterScanDiagnostics(rows, "not-there"), []);
-  // The input array is never mutated.
-  assert.equal(rows.length, 3);
-});
-
-test("diagnostics pagination clamps the page and reports the Italian counter", () => {
-  const rows = Array.from({ length: 25 }, (_, index) =>
-    diagnostic("json-parse-error", `location ${index}`, index + 1),
-  );
-
-  assert.equal(SCAN_DIAGNOSTICS_PAGE_SIZE, 10);
-
-  const first = paginateScanDiagnostics(rows, 1, SCAN_DIAGNOSTICS_PAGE_SIZE);
-  assert.equal(first.rows.length, 10);
-  assert.equal(first.page, 1);
-  assert.equal(first.pageCount, 3);
-  assert.equal(first.hasPrev, false);
-  assert.equal(first.hasNext, true);
-
-  const third = paginateScanDiagnostics(rows, 3, SCAN_DIAGNOSTICS_PAGE_SIZE);
-  assert.equal(third.rows.length, 5);
-  assert.equal(third.hasPrev, true);
-  assert.equal(third.hasNext, false);
-
-  // Out-of-range requests are clamped, never rendered empty.
-  assert.equal(paginateScanDiagnostics(rows, 0, 10).page, 1);
-  assert.equal(paginateScanDiagnostics(rows, 99, 10).page, 3);
-  assert.equal(paginateScanDiagnostics(rows, Number.NaN, 10).page, 1);
-
-  const empty = paginateScanDiagnostics([], 4, 10);
-  assert.deepEqual(empty.rows, []);
-  assert.equal(empty.page, 1);
-  assert.equal(empty.pageCount, 1, "the counter never says 'di 0'");
-  assert.equal(empty.hasPrev, false);
-  assert.equal(empty.hasNext, false);
-
-  assert.equal(diagnosticsPageLabel(1, 3), "Pagina 1 di 3");
-  assert.equal(diagnosticsPageLabel(3, 3), "Pagina 3 di 3");
 });
 
 test("diagnostics total header line uses the English notice/notices copy", () => {
