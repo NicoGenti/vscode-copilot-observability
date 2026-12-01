@@ -40,6 +40,7 @@ import type {
   RawMessage,
   RawRequestResult,
   RawRequestRow,
+  RawResponseEntry,
   RawSession,
   RawSessionStateEvent,
   RawSessionStateSession,
@@ -1603,10 +1604,19 @@ function buildRequestRow(
   const message = asRecord(request.message);
   if (message !== undefined) row.message = message as unknown as RawMessage;
 
-  if (Array.isArray(request.response)) row.response = request.response;
+  // Wholesale retention (DR-11): every response entry — and every key inside
+  // it — is kept verbatim. Only the *type* narrows to the Phase 0-verified
+  // union; nothing is filtered, coerced or decoded here. A drifted entry keeps
+  // its unmodelled keys instead of being dropped.
+  if (Array.isArray(request.response)) {
+    row.response = request.response as unknown as RawResponseEntry[];
+  }
 
   const requestResult = asRecord(request.result);
   if (requestResult !== undefined) {
+    // Same wholesale rule for `result`: `metadata.toolCallRounds` (and any
+    // unmodelled key beside it) is retained exactly as stored; the typed round
+    // views are a lens over the payload, not a projection of it.
     row.result = requestResult as unknown as RawRequestResult;
   }
 
@@ -1728,16 +1738,29 @@ export { STORE_KEYS, STORE_LABELS } from "./types.ts";
 export type { StoreKey } from "./types.ts";
 export type {
   RawInputState,
+  RawLegacyResponseEntry,
   RawMessage,
   RawMessagePart,
   RawModelMetadata,
+  RawReasoningMetadata,
+  RawReasoningResponseEntry,
   RawRequestMetadata,
   RawRequestResult,
   RawRequestSummary,
   RawRequestTimings,
   RawResponseEntry,
+  RawRoundThinking,
   RawSelectedModel,
   RawSummaryUsage,
+  RawTechnicalResponseEntry,
+  RawTechnicalResponseEntryKind,
+  RawTextCarrier,
   RawTokenUsageDetails,
+  RawToolCall,
+  RawToolCallRound,
+  RawToolCallRoundBase,
+  RawToolCallRoundClassA,
+  RawToolCallRoundClassB,
+  RawToolInvocationResponseEntry,
   RawToolSpecificData,
 } from "./types.ts";

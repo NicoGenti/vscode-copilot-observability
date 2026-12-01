@@ -1,0 +1,95 @@
+{
+  "__schemaVersion": 3,
+  "__originStore": "editor-chat",
+  "version": 3,
+  "sessionId": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+  "creationDate": 1730200300000,
+  "lastMessageDate": 1730200360000,
+  "customTitle": "<synthetic thinking title>",
+  "isImported": false,
+  "initialLocation": "<synthetic thinking location>",
+  "requesterUsername": "<synthetic requester>",
+  "responderUsername": "<synthetic responder>",
+  "requests": [
+    {
+      "requestId": "req-thinking-1",
+      "timestamp": 1730200300000,
+      "modelId": "synthetic-model-thinking",
+      "message": {
+        "text": "<synthetic thinking prompt>",
+        "parts": [
+          {
+            "kind": "text",
+            "text": "<synthetic text part>",
+            "range": {},
+            "editorRange": {}
+          }
+        ]
+      },
+      "response": [
+        {
+          "kind": "thinking",
+          "id": "<synthetic-thinking-entry-1>",
+          "value": "<synthetic reasoning text>",
+          "metadata": {
+            "vscodeReasoningDone": true,
+            "stopReason": "<synthetic stop reason>"
+          },
+          "generatedTitle": "<synthetic thinking title>"
+        },
+        {
+          "kind": "thinking",
+          "id": "<synthetic-thinking-entry-2>",
+          "value": []
+        },
+        {
+          "value": "<synthetic thinking follow-up response>",
+          "supportThemeIcons": false,
+          "supportHtml": false
+        }
+      ],
+      "result": {
+        "metadata": {
+          "agentId": "<synthetic-agent>",
+          "toolCallRounds": [
+            {
+              "id": "<synthetic-thinking-round-1>",
+              "response": "<synthetic round response>",
+              "toolCalls": [
+                {
+                  "name": "<synthetic-tool-name>",
+                  "arguments": "{}",
+                  "id": "<synthetic-tool-call>"
+                }
+              ],
+              "toolInputRetry": 0,
+              "thinking": {
+                "id": "<synthetic-round-thinking-1>",
+                "text": "<synthetic round reasoning text>",
+                "encrypted": "<synthetic-encrypted-blob>",
+                "tokens": 42
+              }
+            },
+            {
+              "id": "<synthetic-thinking-round-2>",
+              "response": "<synthetic round response 2>",
+              "toolCalls": [
+                {
+                  "name": "<synthetic-tool-name-2>",
+                  "arguments": "{}",
+                  "id": "<synthetic-tool-call-2>"
+                }
+              ],
+              "toolInputRetry": 0,
+              "thinking": {
+                "id": "<synthetic-round-thinking-2>",
+                "text": []
+              }
+            }
+          ]
+        }
+      },
+      "timeSpentWaiting": 6
+    }
+  ]
+}

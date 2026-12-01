@@ -1,0 +1,72 @@
+{
+  "__schemaVersion": 3,
+  "__originStore": "editor-chat",
+  "version": 3,
+  "sessionId": "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+  "creationDate": 1730200200000,
+  "lastMessageDate": 1730200260000,
+  "customTitle": "<synthetic tool call rounds title>",
+  "isImported": false,
+  "initialLocation": "<synthetic tool call rounds location>",
+  "requesterUsername": "<synthetic requester>",
+  "responderUsername": "<synthetic responder>",
+  "requests": [
+    {
+      "requestId": "req-tool-call-rounds-1",
+      "timestamp": 1730200200000,
+      "modelId": "synthetic-model-rounds",
+      "message": {
+        "text": "<synthetic rounds prompt>",
+        "parts": [
+          {
+            "kind": "text",
+            "text": "<synthetic text part>",
+            "range": {},
+            "editorRange": {}
+          }
+        ]
+      },
+      "response": [
+        {
+          "value": "<synthetic rounds response>",
+          "supportThemeIcons": false,
+          "supportHtml": false
+        }
+      ],
+      "result": {
+        "metadata": {
+          "agentId": "<synthetic-agent>",
+          "toolCallRounds": [
+            {
+              "id": "<synthetic-round-1>",
+              "response": "<synthetic round response 1>",
+              "toolCalls": [
+                {
+                  "name": "<synthetic-tool-name-1>",
+                  "arguments": "{\"synthetic\":1}",
+                  "id": "<synthetic-tool-call-1>"
+                }
+              ],
+              "toolInputRetry": 0,
+              "statefulMarker": "<synthetic-stateful-marker>"
+            },
+            {
+              "id": "<synthetic-round-2>",
+              "response": "<synthetic round response 2>",
+              "toolCalls": [
+                {
+                  "name": "<synthetic-tool-name-2>",
+                  "arguments": "{\"synthetic\":2}",
+                  "id": "<synthetic-tool-call-2>"
+                }
+              ],
+              "toolInputRetry": 1,
+              "summary": "<synthetic round summary>"
+            }
+          ]
+        }
+      },
+      "timeSpentWaiting": 12
+    }
+  ]
+}

@@ -1,0 +1,91 @@
+{
+  "__schemaVersion": 3,
+  "__originStore": "editor-chat",
+  "version": 3,
+  "sessionId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+  "creationDate": 1730200000000,
+  "lastMessageDate": 1730200060000,
+  "customTitle": "<synthetic response entries title>",
+  "isImported": false,
+  "initialLocation": "<synthetic response entries location>",
+  "requesterUsername": "<synthetic requester>",
+  "responderUsername": "<synthetic responder>",
+  "requests": [
+    {
+      "requestId": "req-response-entries-1",
+      "timestamp": 1730200000000,
+      "modelId": "synthetic-model-response-entries",
+      "message": {
+        "text": "<synthetic prompt for response entries>",
+        "parts": [
+          {
+            "kind": "text",
+            "text": "<synthetic text part>",
+            "range": {},
+            "editorRange": {}
+          }
+        ]
+      },
+      "response": [
+        {
+          "value": "<synthetic legacy markdown response>",
+          "supportThemeIcons": true,
+          "supportHtml": false,
+          "baseUri": {}
+        },
+        {
+          "kind": "toolInvocationSerialized",
+          "toolCallId": "<synthetic-tool-call-1>",
+          "toolId": "<synthetic-tool-1>",
+          "source": {},
+          "isComplete": true,
+          "isConfirmed": {},
+          "invocationMessage": "<synthetic invocation message>",
+          "pastTenseMessage": {},
+          "generatedTitle": "<synthetic tool title>",
+          "presentation": "<synthetic presentation>",
+          "resultDetails": [],
+          "toolSpecificData": {},
+          "fromSubAgent": true
+        },
+        {
+          "kind": "mcpServersStarting",
+          "didStartServerIds": [
+            "<synthetic-server-id>"
+          ]
+        },
+        {
+          "kind": "prepareToolInvocation",
+          "toolName": "<synthetic-tool-name>"
+        },
+        {
+          "kind": "inlineReference",
+          "inlineReference": {},
+          "resolveId": "<synthetic-resolve-id>",
+          "name": "<synthetic reference name>"
+        },
+        {
+          "kind": "undoStop",
+          "id": "<synthetic-undo-stop-1>"
+        },
+        {
+          "kind": "codeblockUri",
+          "uri": {},
+          "isEdit": false
+        },
+        {
+          "kind": "textEditGroup",
+          "uri": {},
+          "edits": [],
+          "done": true
+        }
+      ],
+      "result": {
+        "metadata": {
+          "agentId": "<synthetic-agent>"
+        }
+      },
+      "timeSpentWaiting": 8
+    }
+  ]
+}

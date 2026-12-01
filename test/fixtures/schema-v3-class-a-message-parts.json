@@ -1,0 +1,56 @@
+{
+  "__schemaVersion": 3,
+  "__originStore": "editor-chat",
+  "version": 3,
+  "sessionId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+  "creationDate": 1730200100000,
+  "lastMessageDate": 1730200160000,
+  "customTitle": "<synthetic message parts title>",
+  "isImported": false,
+  "initialLocation": "<synthetic message parts location>",
+  "requesterUsername": "<synthetic requester>",
+  "responderUsername": "<synthetic responder>",
+  "requests": [
+    {
+      "requestId": "req-message-parts-1",
+      "timestamp": 1730200100000,
+      "modelId": "synthetic-model-message-parts",
+      "message": {
+        "text": "<synthetic prompt with parts>",
+        "parts": [
+          {
+            "kind": "text",
+            "text": "<synthetic text part>",
+            "range": {},
+            "editorRange": {}
+          },
+          {
+            "kind": "subcommand",
+            "command": {},
+            "range": {},
+            "editorRange": {}
+          },
+          {
+            "kind": "agent",
+            "agent": {},
+            "range": {},
+            "editorRange": {}
+          }
+        ]
+      },
+      "response": [
+        {
+          "value": "<synthetic message parts response>",
+          "supportThemeIcons": false,
+          "supportHtml": false
+        }
+      ],
+      "result": {
+        "metadata": {
+          "agentId": "<synthetic-agent>"
+        }
+      },
+      "timeSpentWaiting": 4
+    }
+  ]
+}

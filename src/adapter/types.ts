@@ -62,12 +62,171 @@ export interface RawToolSpecificData {
   terminalToolSessionId?: string;
 }
 
-/** One `response[]` entry; `fromSubAgent` marks a sub-agent turn. */
-export interface RawResponseEntry {
-  kind?: string;
-  value?: string;
-  fromSubAgent?: boolean;
+/**
+ * Text carried by a displayable carrier.
+ *
+ * Phase 0 verified exactly two variants on disk: a plain string, or an empty
+ * array (`value: []` / `thinking.text: []`, used when the provider had no
+ * text). A non-empty array was never observed. The empty array is retained
+ * as-is (no string coercion); consumers treat it as "no text".
+ */
+export type RawTextCarrier = string | [];
+
+/** Reasoning metadata observed on `kind: "thinking"` response entries. */
+export interface RawReasoningMetadata {
+  vscodeReasoningDone?: boolean;
+  stopReason?: string;
 }
+
+/**
+ * Legacy response entry: no `kind`, markdown-flavoured `value` string.
+ *
+ * The key set is the Phase 0 verdict (docs/content-display-policy.md § 2.2).
+ * `baseUri`/`uris`/`supportAlertSyntax`/`isTrusted` inner shapes were not
+ * verified, so they stay `unknown` and are never read; they are declared only
+ * so retention of the full legacy key set is visible.
+ */
+export interface RawLegacyResponseEntry {
+  kind?: undefined;
+  value?: string;
+  supportThemeIcons?: boolean;
+  supportHtml?: boolean;
+  baseUri?: unknown;
+  uris?: unknown;
+  supportAlertSyntax?: unknown;
+  isTrusted?: unknown;
+}
+
+/**
+ * `kind: "thinking"` response entry — reasoning TEXT carrier #1 (the other is
+ * {@link RawRoundThinking.text}). Nothing else carries reasoning text.
+ */
+export interface RawReasoningResponseEntry {
+  kind: "thinking";
+  id?: string;
+  /** Reasoning text; `[]` is the verified "no text" marker. */
+  value?: RawTextCarrier;
+  metadata?: RawReasoningMetadata;
+  generatedTitle?: string;
+}
+
+/**
+ * `kind: "toolInvocationSerialized"` response entry.
+ *
+ * `fromSubAgent` is Class A only (Phase 0): it never appears on Class B
+ * entries nor on any other carrier, so it is declared here and nowhere else.
+ */
+export interface RawToolInvocationResponseEntry {
+  kind: "toolInvocationSerialized";
+  toolCallId?: string;
+  toolId?: string;
+  /** Sub-agent turn marker, verified on this carrier in Class A only. */
+  fromSubAgent?: boolean;
+  invocationMessage?: string;
+  generatedTitle?: string;
+  presentation?: string;
+  isComplete?: boolean;
+  isConfirmed?: unknown;
+  source?: unknown;
+  pastTenseMessage?: unknown;
+  resultDetails?: unknown;
+  toolSpecificData?: unknown;
+}
+
+/**
+ * Every remaining Phase 0-verified typed carrier (technical rows, never prose).
+ *
+ * The verified kind set is recorded in docs/content-display-policy.md § 2.2.
+ * Payload keys beyond `value`/`id` are retained verbatim by the wholesale
+ * extraction but are intentionally not modelled here. The `elicitation(Serialized)`
+ * pair from the verdict is deliberately not narrowed: the verdict recorded the
+ * pair without pinning a literal kind spelling, and such entries are still
+ * retained at runtime (DR-11).
+ */
+export type RawTechnicalResponseEntryKind =
+  | "textEditGroup"
+  | "codeblockUri"
+  | "inlineReference"
+  | "prepareToolInvocation"
+  | "mcpServersStarting"
+  | "undoStop"
+  | "progressTaskSerialized"
+  | "progressMessage"
+  | "confirmation"
+  | "warning"
+  | "autoModeResolution"
+  | "disabledClaudeHooks";
+
+/** One verified technical carrier; `value` is `string` or the empty array. */
+export interface RawTechnicalResponseEntry {
+  kind: RawTechnicalResponseEntryKind;
+  id?: string;
+  value?: RawTextCarrier;
+}
+
+/** One `response[]` entry, one of the Phase 0-verified carriers. */
+export type RawResponseEntry =
+  | RawLegacyResponseEntry
+  | RawReasoningResponseEntry
+  | RawToolInvocationResponseEntry
+  | RawTechnicalResponseEntry;
+
+/** One `toolCalls[]` element of a tool-call round. */
+export interface RawToolCall {
+  name?: string;
+  /**
+   * JSON-encoded arguments string exactly as stored. Decoding belongs to the
+   * display layer; the adapter never parses or re-encodes it here.
+   */
+  arguments?: string;
+  id?: string;
+}
+
+/**
+ * Round-level reasoning block — reasoning TEXT carrier #2 via `text`.
+ *
+ * `encrypted` is an opaque provider blob (66 occurrences on disk) that is
+ * never displayable and never decoded; it is retained only so retention is
+ * lossless (docs/content-display-policy.md § 2.3).
+ */
+export interface RawRoundThinking {
+  id?: string;
+  /** Reasoning text; `[]` is the verified "no text" marker. */
+  text?: RawTextCarrier;
+  encrypted?: string;
+  tokens?: number;
+}
+
+/**
+ * Fields Phase 0 verified on every `toolCallRounds[]` element.
+ *
+ * All optional on purpose (DR-11): a drifted element yields a typed partial,
+ * never a throw. `id`/`response`/`toolCalls`/`toolInputRetry` were present on
+ * every real round; the remaining fields appeared per storage class.
+ */
+export interface RawToolCallRoundBase {
+  id?: string;
+  response?: string;
+  toolCalls?: RawToolCall[];
+  toolInputRetry?: number;
+  thinking?: RawRoundThinking;
+  /** Retained but display-neutral; the display decision lands in later phases. */
+  statefulMarker?: string;
+}
+
+/** Class A tool-call round; `summary` was verified on Class A only. */
+export interface RawToolCallRoundClassA extends RawToolCallRoundBase {
+  summary?: string;
+}
+
+/** Class B tool-call round; `timestamp`/`modelId` were verified on Class B only. */
+export interface RawToolCallRoundClassB extends RawToolCallRoundBase {
+  timestamp?: number;
+  modelId?: string;
+}
+
+/** One `result.metadata.toolCallRounds[]` element (Phase 0-verified shapes). */
+export type RawToolCallRound = RawToolCallRoundClassA | RawToolCallRoundClassB;
 
 /** `result.metadata` for a request; usage fields appear only in Class B. */
 export interface RawRequestMetadata {
@@ -78,7 +237,7 @@ export interface RawRequestMetadata {
   subAgentInvocationId?: string;
   /** Parent/child linkage: spawned session / terminal session hints. */
   toolSpecificData?: RawToolSpecificData;
-  toolCallRounds?: unknown[];
+  toolCallRounds?: RawToolCallRound[];
   promptTokens?: number;
   outputTokens?: number;
   summaries?: RawRequestSummary[];
@@ -130,7 +289,7 @@ export interface RawSnapshotRequest {
   timestamp?: number;
   modelId?: string;
   message?: RawMessage;
-  response?: unknown[];
+  response?: RawResponseEntry[];
   result?: RawRequestResult;
   timeSpentWaiting?: number;
   vote?: number;
@@ -246,7 +405,7 @@ export interface RawRequestRow extends RawFileRef {
   timestamp?: number;
   modelId?: string;
   message?: RawMessage;
-  response?: unknown[];
+  response?: RawResponseEntry[];
   result?: RawRequestResult;
   timeSpentWaiting?: number;
   vote?: number;
