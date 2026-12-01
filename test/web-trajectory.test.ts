@@ -10,6 +10,7 @@ import {
   formatTimestamp,
   shortModel,
 } from "../src/web/lib/format.ts";
+import { cacheHitRatio, formatPercent } from "../src/web/lib/overview.ts";
 import {
   buildTrajectory,
   formatRequestCache,
@@ -20,6 +21,7 @@ import {
   requestTokenSum,
   requestTokenTotal,
   requestThroughput,
+  sessionCacheRatio,
   sessionFirstRequestAt,
   sessionLastRequestAt,
   sessionP90ElapsedMs,
@@ -234,6 +236,31 @@ test("formatRequestCache delegates to formatPercent with em-dash fallback", () =
   assert.equal(formatRequestCache(null), "—");
   assert.equal(formatRequestCache(0.25), "25.0%");
   assert.equal(formatRequestCache(0), "0.0%");
+});
+
+test("sessionCacheRatio mirrors the Overview cache-hit ratio for the session aggregate", () => {
+  const totals = (promptTokens: number, cachedTokens: number) => ({
+    promptTokens,
+    outputTokens: 0,
+    totalTokens: promptTokens,
+    cachedTokens,
+    reasoningTokens: 0,
+  });
+
+  assert.equal(sessionCacheRatio(null), null, "absent usage renders the placeholder");
+  assert.equal(sessionCacheRatio(totals(0, 5)), null, "zero denominator is never a ratio");
+  assert.equal(sessionCacheRatio(totals(-10, 5)), null, "negative denominator is invalid");
+  assert.equal(sessionCacheRatio(totals(200, 50)), 0.25, "cached / prompt (R1/R3)");
+  assert.equal(
+    sessionCacheRatio(totals(200, 50)),
+    cacheHitRatio(totals(200, 50)),
+    "delegates to the Overview ratio (R3)",
+  );
+  assert.equal(sessionCacheRatio(totals(200, 0)), 0, "genuine zero is not a placeholder");
+
+  // Rendered seam: the tile formats through formatPercent (R2/R3).
+  assert.equal(formatPercent(sessionCacheRatio(null)), "—");
+  assert.equal(formatPercent(sessionCacheRatio(totals(200, 50))), "25.0%");
 });
 
 test("requestThroughput returns null when inputs are missing or the interval is non-positive", () => {

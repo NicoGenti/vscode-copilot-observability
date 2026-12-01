@@ -410,6 +410,26 @@ test("SessionTrajectory surfaces session span, p90 timing, and per-model token b
   );
 });
 
+test("SessionTrajectory shows the session-level Cache hit ratio tile next to Cached (006)", async () => {
+  const source = await readFile(
+    join(WEB_ROOT, "components", "SessionTrajectory.tsx"),
+    "utf8",
+  );
+
+  const tokenMarker = 'aria-label="Token distribution"';
+  const tokenStart = source.indexOf(tokenMarker);
+  assert.notEqual(tokenStart, -1, "Token distribution marker missing");
+  const tokenRegion = source.slice(tokenStart);
+
+  assert.ok(tokenRegion.includes('label="Cache hit ratio"'), "Cache hit ratio tile missing (R1)");
+  assert.ok(tokenRegion.includes("sessionCacheRatio"), "sessionCacheRatio not used at render site");
+  assert.ok(tokenRegion.includes("formatPercent"), "formatPercent not used at render site (R3)");
+  assert.ok(tokenRegion.includes("lg:grid-cols-6"), "token grid must widen to six columns");
+
+  // The tile lives inside the existing Advanced-gated section: no new block.
+  assert.equal(source.match(/\{advanced \? \(/g)?.length, 2);
+});
+
 test("SessionTrajectory adds the sessionId row and the mirror-labelled store (R7)", async () => {
   const source = await readFile(
     join(WEB_ROOT, "components", "SessionTrajectory.tsx"),

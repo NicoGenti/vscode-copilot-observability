@@ -21,6 +21,7 @@ import {
   shortModel,
   timestampIso,
 } from "../lib/format.ts";
+import { formatPercent } from "../lib/overview.ts";
 import { getSettings } from "../lib/settings.ts";
 import {
   createDetailDensityPreferenceStore,
@@ -35,6 +36,7 @@ import {
   requestThroughput,
   requestTokenBreakdown,
   requestTokenSum,
+  sessionCacheRatio,
   sessionFirstRequestAt,
   sessionLastRequestAt,
   sessionP90ElapsedMs,
@@ -64,12 +66,24 @@ function VoteBadge({ vote }: { vote: number | null }) {
   );
 }
 
-/** One KPI-style card for the Advanced token distribution (R8). */
-function TokenMetricCard({ label, value }: { label: string; value: number | null }) {
+/**
+ * One KPI-style card for the Advanced token distribution (R8). `value` is
+ * token-formatted; `text` carries an already-formatted non-token readout
+ * (e.g. the Cache hit ratio percentage) and wins when present.
+ */
+function TokenMetricCard({
+  label,
+  value,
+  text,
+}: {
+  label: string;
+  value?: number | null;
+  text?: string;
+}) {
   return (
     <div className="glass-raised p-3">
       <p className="text-xs uppercase tracking-wide text-ink-muted">{label}</p>
-      <p className="mt-1 text-xl font-semibold text-ink">{formatTokens(value)}</p>
+      <p className="mt-1 text-xl font-semibold text-ink">{text ?? formatTokens(value)}</p>
     </div>
   );
 }
@@ -976,10 +990,14 @@ export function SessionTrajectory({
 
       {advanced ? (
         <section aria-label="Token distribution">
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
             <TokenMetricCard label="Prompt" value={tokenBreakdown.promptTokens} />
             <TokenMetricCard label="Output" value={tokenBreakdown.outputTokens} />
             <TokenMetricCard label="Cached" value={tokenBreakdown.cachedTokens} />
+            <TokenMetricCard
+              label="Cache hit ratio"
+              text={formatPercent(sessionCacheRatio(metrics?.usage ?? null))}
+            />
             <TokenMetricCard label="Reasoning" value={tokenBreakdown.reasoningTokens} />
             <TokenMetricCard label="Total" value={tokenBreakdown.totalTokens} />
           </div>

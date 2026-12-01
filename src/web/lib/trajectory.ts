@@ -3,8 +3,13 @@
  * components so the ordering and usage rules are unit-testable.
  */
 
-import type { RedactedRequest, SessionMetrics, TokenUsage } from "./apiTypes.ts";
-import { formatPercent } from "./overview.ts";
+import type {
+  RedactedRequest,
+  SessionMetrics,
+  TokenTotals,
+  TokenUsage,
+} from "./apiTypes.ts";
+import { cacheHitRatio, formatPercent } from "./overview.ts";
 
 /** One rendered timeline row. */
 export interface TrajectoryRow {
@@ -219,6 +224,22 @@ export function requestCacheRatio(usage: TokenUsage | null): number | null {
 /** One decimal percentage (e.g. "25.0%"), or "—" for an absent ratio. */
 export function formatRequestCache(ratio: number | null): string {
   return formatPercent(ratio);
+}
+
+/**
+ * Cache-hit ratio for a whole session, from the aggregate `detail.metrics.usage`:
+ * `cachedTokens / promptTokens`, delegating to the Overview `cacheHitRatio` so the
+ * detail tile and the Overview card share one formula (R3).
+ *
+ * Returns `null` for absent usage or a non-positive prompt-token total, so the
+ * tile renders the em-dash placeholder instead of `NaN`/`Infinity`; a genuine
+ * `cachedTokens` of `0` over positive prompt tokens stays `0` (a real `0.0%`).
+ */
+export function sessionCacheRatio(usage: TokenTotals | null): number | null {
+  if (usage === null) return null;
+  const ratio = cacheHitRatio(usage);
+  if (!Number.isFinite(ratio)) return null;
+  return ratio;
 }
 
 /**
