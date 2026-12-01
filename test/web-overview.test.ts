@@ -10,7 +10,12 @@ import {
   metricsPath,
   type FetchLike,
 } from "../src/web/lib/api.ts";
-import type { ModelUsage, ScanDiagnosticSummary, TokenTotals } from "../src/web/lib/apiTypes.ts";
+import type {
+  ModelTiming,
+  ModelUsage,
+  ScanDiagnosticSummary,
+  TokenTotals,
+} from "../src/web/lib/apiTypes.ts";
 import { formatAverageTokens } from "../src/web/lib/format.ts";
 import {
   averageTokensPerRequest,
@@ -27,6 +32,7 @@ import {
   formatPercent,
   isRollingPresetId,
   isRunnerUpClose,
+  latencyProfile,
   METRICS_FILTER_ERROR_MESSAGES,
   metricsFilterErrorMessage,
   OVERVIEW_FILTERS_STORAGE_KEY,
@@ -759,79 +765,128 @@ test("diagnostics total header line uses the English notice/notices copy", () =>
   assert.equal(diagnosticsCountLabel(Number.NaN), "0 notices");
 });
 
-test("StatsDashboard wires the diagnostics filter, page reset and distinct empty states", async () => {
+test("latency profile formats median and p90 for elapsed and wait (007)", () => {
+  const timing: ModelTiming = {
+    totalElapsed: { count: 12, medianMs: 1_500, p90Ms: 8_120 },
+    waitMs: { count: 9, medianMs: 220, p90Ms: 1_500 },
+  };
+
+  assert.deepEqual(latencyProfile(timing), {
+    elapsedMedian: "1.5s",
+    elapsedP90: "8.1s",
+    waitMedian: "220ms",
+    waitP90: "1.5s",
+  });
+});
+
+test("latency profile degrades to the em dash without data (007)", () => {
+  const empty = {
+    elapsedMedian: "—",
+    elapsedP90: "—",
+    waitMedian: "—",
+    waitP90: "—",
+  };
+
+  assert.deepEqual(latencyProfile(undefined), empty);
+  assert.deepEqual(latencyProfile(null), empty);
+
+  const missingValues: ModelTiming = {
+    totalElapsed: { count: 0, medianMs: null, p90Ms: null },
+    waitMs: { count: 4, medianMs: Number.NaN, p90Ms: -1 },
+  };
+  assert.deepEqual(latencyProfile(missingValues), empty);
+});
+
+test("StatsDashboard renders the latency card from the existing metrics fetch (007)", async () => {
   const source = await readFile(join(WEB_ROOT, "components", "StatsDashboard.tsx"), "utf8");
 
-  assert.ok(source.includes("filterScanDiagnostics(scanDiagnostics, diagnosticsQuery)"));
-  assert.ok(source.includes("paginateScanDiagnostics"));
-  assert.ok(source.includes("SCAN_DIAGNOSTICS_PAGE_SIZE"));
-  assert.ok(source.includes("setDiagnosticsPage(1)"), "a filter change resets to page 1");
-  assert.ok(source.includes("diagnosticsCountLabel(scanDiagnostics.length)"));
-  assert.ok(source.includes("diagnosticsPageLabel("));
-  assert.ok(source.includes("No diagnostics match this filter."));
-  assert.ok(source.includes('id="scan-diagnostics-filter"'));
-  assert.ok(source.includes("disabled={!diagnosticsPageView.hasPrev}"));
-  assert.ok(source.includes("disabled={!diagnosticsPageView.hasNext}"));
-  // No new disclosure pattern (F11): the section stays a plain non-collapsible panel.
-  // The slice starts at the diagnostics title so the earlier `<ChartPager` import
-  // cannot collapse it to an empty (always-passing) string.
-  const disclosureRegion = source.slice(
-    source.indexOf("scan-diagnostics-title"),
-    source.indexOf("<ChartPager", source.indexOf("scan-diagnostics-title")),
+  // One and only one metrics request feeds the card (no extra latency call).
+  assert.equal(source.match(/\.metrics\(/g)?.length, 1);
+  assert.ok(source.includes("latencyProfile(metrics?.timing)"), "reads the fetched timing");
+  assert.ok(source.includes('aria-labelledby="latency-profile-title"'));
+  assert.ok(source.includes('id="latency-profile-title"'));
+  assert.ok(source.includes("Latency profile"));
+  for (const label of ["Median elapsed", "p90 elapsed", "Median wait", "p90 wait"]) {
+    assert.ok(source.includes(`label="${label}"`), `missing latency tile: ${label}`);
+  }
+  for (const value of [
+    "latency.elapsedMedian",
+    "latency.elapsedP90",
+    "latency.waitMedian",
+    "latency.waitP90",
+  ]) {
+    assert.ok(source.includes(value), `missing latency value: ${value}`);
+  }
+  // P3-3: every tile names its sample count, and the subtitle admits sampling.
+  const helper = source.slice(
+    source.indexOf("function latencySampleHint"),
+    source.indexOf("function MetricCard"),
+  );
+  assert.ok(helper.includes("formatCount("), "counts are locale-grouped");
+  assert.ok(helper.includes('"—"'), "missing counts degrade to the em dash");
+  assert.equal(helper.includes("samples"), true);
+  assert.ok(
+    source.includes("latencySampleHint(metrics.timing.totalElapsed.count)"),
+    "elapsed tiles expose the elapsed sample count",
   );
   assert.ok(
-    disclosureRegion.includes('id="scan-diagnostics-title"'),
-    "the guarded region is the real panel, not an empty slice",
+    source.includes("latencySampleHint(metrics.timing.waitMs.count)"),
+    "wait tiles expose the wait sample count",
   );
-  assert.equal(/aria-expanded|aria-controls/.test(disclosureRegion), false);
+  assert.ok(source.includes("with timing"), "the subtitle states the sampling basis");
 
-  // F2: the panel renders unconditionally on a ready dashboard and owns TWO
-  // distinct empty states — zero diagnostics and a filter that matches none.
-  const panelStart = source.indexOf(
-    '<section className="glass-panel p-4" aria-labelledby="scan-diagnostics-title">',
+  // DR-7: surfaces and ink tokens are asserted on the latency section slice, so
+  // an unrelated section cannot satisfy the contrast contract. The flat panel
+  // itself uses glass-panel; the glass-raised layer lives in MetricCard.
+  const titleAnchor = source.indexOf('aria-labelledby="latency-profile-title"');
+  const card = source.slice(
+    source.lastIndexOf("<section", titleAnchor),
+    source.indexOf("<ChartPager"),
   );
-  const panelEnd = source.indexOf("<ChartPager", panelStart);
-  assert.ok(panelStart >= 0 && panelEnd > panelStart, "the diagnostics panel precedes the charts");
-  assert.ok(
-    source.indexOf("{metrics !== null ? (") < panelStart,
-    "the panel lives inside the ready-dashboard block, not behind a diagnostics guard",
-  );
-  const panel = source.slice(panelStart, panelEnd);
-  assert.equal(
-    panel.includes("{scanDiagnostics.length > 0 ? ("),
-    false,
-    "the section must not be wrapped in a length>0 guard",
-  );
-  assert.ok(panel.includes('id="scan-diagnostics-title"'), "the header is always rendered");
-  assert.ok(panel.includes("diagnosticsCountLabel(scanDiagnostics.length)"));
+  assert.ok(card.includes("glass-panel"), "the panel keeps the glass surface");
+  assert.ok(card.includes("text-ink-muted"), "muted copy uses the ink token");
+  assert.ok(card.includes("text-ink"), "the title uses the ink token");
+  assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(card), false, "no raw hex colors in the panel");
+  assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(source), false, "no raw hex colors");
+});
 
-  const zeroBranch = panel.slice(
-    panel.indexOf("scanDiagnostics.length === 0 ? ("),
-    panel.indexOf(") : ("),
-  );
-  assert.ok(
-    zeroBranch.includes("No scan diagnostics."),
-    "zero diagnostics render the zero-state line",
-  );
-  assert.equal(
-    zeroBranch.includes('id="scan-diagnostics-filter"'),
-    false,
-    "no filter input when there is nothing to filter",
-  );
-  assert.equal(
-    zeroBranch.includes("diagnosticsPageView"),
-    false,
-    "no pager when there is nothing to page",
-  );
+test("StatsDashboard replaces the Scan diagnostics list with a header count line (007)", async () => {
+  const source = await readFile(join(WEB_ROOT, "components", "StatsDashboard.tsx"), "utf8");
 
-  const diagnosticsBranch = panel.slice(panel.indexOf(") : ("));
-  assert.ok(diagnosticsBranch.includes('id="scan-diagnostics-filter"'));
-  assert.ok(
-    diagnosticsBranch.includes("filteredDiagnostics.length === 0 ? ("),
-    "the filter-empty branch is separate from the zero-diagnostics branch",
+  // No list surface survives: the heading, the list markers, the filter input,
+  // the pager and its empty-filter copy are all gone.
+  assert.equal(source.includes("Scan diagnostics"), false);
+  assert.equal(source.includes("scan-diagnostics"), false);
+  assert.equal(source.includes("scan-diagnostics-filter"), false);
+  assert.equal(source.includes("diagnosticsPageView"), false);
+  assert.equal(source.includes("No diagnostics match this filter."), false);
+  assert.equal(source.includes("filterScanDiagnostics"), false);
+  assert.equal(source.includes("paginateScanDiagnostics"), false);
+  assert.equal(source.includes("diagnosticsQuery"), false);
+
+  // P2-1(a): ONE muted line in the latency panel header renders the helper's
+  // own copy ("N notices"), as a JSX expression over the fetched payload.
+  assert.match(
+    source,
+    /import\s*\{[\s\S]*?diagnosticsCountLabel,[\s\S]*?\}\s*from "\.\.\/lib\/overview\.ts"/,
+    "the count label comes from the shared overview helper",
   );
-  assert.ok(diagnosticsBranch.includes("No diagnostics match this filter."));
-  assert.ok(diagnosticsBranch.includes("diagnosticsPageView"));
+  const header = source.slice(
+    source.indexOf('aria-labelledby="latency-profile-title"'),
+    source.indexOf("<ChartPager"),
+  );
+  assert.match(
+    header,
+    /diagnosticsCountLabel\(\s*metrics\??\.scanDiagnostics\.length\s*\)/,
+    "the count reads the fetched scan diagnostics",
+  );
+  assert.equal(header.includes("{diagnosticsCountLabel("), true, "the call is a JSX expression");
+  assert.equal(header.includes('"diagnosticsCountLabel('), false, "the call is not a raw string");
+  assert.equal(
+    header.match(/text-ink-muted/g)?.length,
+    2,
+    "subtitle and count line are both muted",
+  );
 });
 
 /* --------------------------------------- R3 third chart group contract */

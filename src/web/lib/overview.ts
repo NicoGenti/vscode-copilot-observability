@@ -22,10 +22,11 @@ import { ApiError } from "./api.ts";
 import type {
   MetricsFilterErrorCode,
   MetricsQuery,
+  ModelTiming,
   ModelUsage,
   ScanDiagnosticSummary,
 } from "./apiTypes.ts";
-import { formatCount } from "./format.ts";
+import { formatCount, formatDuration } from "./format.ts";
 import { createStringPreferenceStore, NO_PROJECT_KEY, type StorageLike } from "./sessions.ts";
 
 const DAY_MS = 86_400_000;
@@ -549,6 +550,31 @@ export function cacheHitRatio(summary: TokenSummary | null): number | null {
 export function formatPercent(ratio: number | null): string {
   if (ratio === null || !Number.isFinite(ratio)) return "—";
   return `${(ratio * 100).toFixed(1)}%`;
+}
+
+/* ----------------------------------------------------------------- latency */
+
+/** The four formatted Overview latency tiles (card 007). */
+export interface LatencyProfile {
+  readonly elapsedMedian: string;
+  readonly elapsedP90: string;
+  readonly waitMedian: string;
+  readonly waitP90: string;
+}
+
+/**
+ * Project `metrics.timing` into the four latency tiles: median and p90 for the
+ * total elapsed time and for the wait time. A missing `ModelTiming` (payload
+ * without matching requests) or a null/non-finite distribution value degrades
+ * to the house em dash, never "NaN" or a fabricated 0.
+ */
+export function latencyProfile(timing: ModelTiming | null | undefined): LatencyProfile {
+  return {
+    elapsedMedian: formatDuration(timing?.totalElapsed?.medianMs),
+    elapsedP90: formatDuration(timing?.totalElapsed?.p90Ms),
+    waitMedian: formatDuration(timing?.waitMs?.medianMs),
+    waitP90: formatDuration(timing?.waitMs?.p90Ms),
+  };
 }
 
 /**

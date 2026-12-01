@@ -6,9 +6,14 @@ import type {
   GroupSummary,
   MetricsResponse,
   ModelUsage,
-  ScanDiagnosticSummary,
 } from "../lib/apiTypes.ts";
-import { errorMessage, formatAverageTokens, formatCount, formatTokens, shortModel } from "../lib/format.ts";
+import {
+  errorMessage,
+  formatAverageTokens,
+  formatCount,
+  formatTokens,
+  shortModel,
+} from "../lib/format.ts";
 import { buildSessionTokenSeries } from "../lib/chart-data.ts";
 import {
   averageTokensPerRequest,
@@ -17,13 +22,10 @@ import {
   cacheHitRatio,
   createOverviewFiltersStore,
   diagnosticsCountLabel,
-  diagnosticsPageLabel,
-  filterScanDiagnostics,
   formatPercent,
   isRunnerUpClose,
+  latencyProfile,
   metricsFilterErrorMessage,
-  paginateScanDiagnostics,
-  SCAN_DIAGNOSTICS_PAGE_SIZE,
   summarizeDominantModel,
   summarizeModelTokens,
   type DominantModelSummary,
@@ -61,6 +63,19 @@ function dominantModelHint(summary: DominantModelSummary | null): string {
   return leader;
 }
 
+/**
+ * Sample-count subline for a latency tile (card 007 P3-3): the number of timed
+ * requests behind the distribution, so a p90 over a handful of samples is not
+ * mistaken for a stable figure. Absent or non-positive counts degrade to the
+ * house em dash instead of a fabricated zero.
+ */
+function latencySampleHint(count: number | null | undefined): string {
+  if (count === null || count === undefined || !Number.isFinite(count)) return "—";
+  const total = Math.round(count);
+  if (total < 1) return "—";
+  return `from ${formatCount(total)} ${total === 1 ? "sample" : "samples"}`;
+}
+
 function MetricCard({ label, value, hint }: { label: string; value: string; hint?: string }) {
   return (
     <div className="glass-raised p-4">
@@ -88,9 +103,6 @@ export function StatsDashboard({ client }: StatsDashboardProps) {
   const [filters, setFilters] = useState<OverviewFilters>(() => filtersStore.read());
   const [groups, setGroups] = useState<readonly GroupSummary[]>([]);
   const [filterError, setFilterError] = useState<string | null>(null);
-  /** Local diagnostics filter/page state; neither is persisted (card 004 R2). */
-  const [diagnosticsQuery, setDiagnosticsQuery] = useState("");
-  const [diagnosticsPage, setDiagnosticsPage] = useState(1);
   const [state, setState] = useState<DashboardState>({
     status: "loading",
     metrics: null,
@@ -169,16 +181,7 @@ export function StatsDashboard({ client }: StatsDashboardProps) {
   const modelRows = useMemo(() => modelChartRows(metrics?.models ?? []), [metrics]);
   const dailyRows = useMemo(() => dailyChartRows(metrics?.daily ?? []), [metrics]);
   const sessionRows = useMemo(() => buildSessionTokenSeries(metrics?.sessions ?? []), [metrics]);
-  const scanDiagnostics = metrics?.scanDiagnostics ?? [];
-  const filteredDiagnostics = useMemo(
-    () => filterScanDiagnostics(scanDiagnostics, diagnosticsQuery),
-    [scanDiagnostics, diagnosticsQuery],
-  );
-  const diagnosticsPageView = paginateScanDiagnostics(
-    filteredDiagnostics,
-    diagnosticsPage,
-    SCAN_DIAGNOSTICS_PAGE_SIZE,
-  );
+  const latency = useMemo(() => latencyProfile(metrics?.timing), [metrics]);
   const tokenSummary = useMemo(() => summarizeModelTokens(metrics?.models ?? []), [metrics]);
   const cacheRatio = useMemo(() => cacheHitRatio(tokenSummary), [tokenSummary]);
   const dominant = useMemo(() => summarizeDominantModel(metrics?.models ?? []), [metrics]);
@@ -278,92 +281,42 @@ export function StatsDashboard({ client }: StatsDashboardProps) {
             />
           </section>
 
-          <section className="glass-panel p-4" aria-labelledby="scan-diagnostics-title">
-            <div className="flex flex-wrap items-baseline justify-between gap-2">
-              <h2 id="scan-diagnostics-title" className="text-sm font-semibold text-ink">
-                Scan diagnostics
+          <section className="glass-panel p-4" aria-labelledby="latency-profile-title">
+            <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
+              <h2 id="latency-profile-title" className="text-sm font-semibold text-ink">
+                Latency profile
               </h2>
-              <p className="text-xs text-ink-muted">
-                {diagnosticsCountLabel(scanDiagnostics.length)}
-              </p>
+              <div className="text-right">
+                <p className="text-xs text-ink-muted">
+                  Median and p90 over the filtered requests with timing.
+                </p>
+                <p className="mt-1 text-xs text-ink-muted">
+                  {diagnosticsCountLabel(metrics.scanDiagnostics.length)}
+                </p>
+              </div>
             </div>
-            <p className="mb-3 text-xs text-ink-muted">
-              Store and link notices from the read-only scan; file paths are masked. The notices
-              come from the whole scan and are not limited by the store or project scope.
-            </p>
-
-            {scanDiagnostics.length === 0 ? (
-              <p className="text-sm text-ink-muted">No scan diagnostics.</p>
-            ) : (
-              <>
-                <label htmlFor="scan-diagnostics-filter" className="sr-only">
-                  Filter scan diagnostics
-                </label>
-                <input
-                  id="scan-diagnostics-filter"
-                  type="search"
-                  className="glass-input mb-3 w-full px-3 py-1.5 text-sm sm:w-72"
-                  placeholder="Filter by code or file…"
-                  value={diagnosticsQuery}
-                  onChange={(event) => {
-                    setDiagnosticsQuery(event.target.value);
-                    // A new filter always starts at the first page.
-                    setDiagnosticsPage(1);
-                  }}
-                />
-
-                {filteredDiagnostics.length === 0 ? (
-                  <p className="text-sm text-ink-muted">No diagnostics match this filter.</p>
-                ) : (
-                  <>
-                    <ul className="space-y-1 text-xs text-ink-soft">
-                      {diagnosticsPageView.rows.map((summary: ScanDiagnosticSummary) => (
-                        <li key={`${summary.code}-${summary.file}`}>
-                          <span className="badge" data-tone="accent">
-                            {summary.code}
-                          </span>{" "}
-                          <span className="font-mono text-ink-muted">{summary.file}</span> —{" "}
-                          {formatCount(summary.count)}
-                        </li>
-                      ))}
-                    </ul>
-
-                    <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-                      <button
-                        type="button"
-                        className="glass-button"
-                        data-size="sm"
-                        disabled={!diagnosticsPageView.hasPrev}
-                        onClick={() =>
-                          setDiagnosticsPage((current) => Math.max(1, current - 1))
-                        }
-                      >
-                        Previous
-                      </button>
-                      <span className="text-xs text-ink-muted" role="status">
-                        {diagnosticsPageLabel(
-                          diagnosticsPageView.page,
-                          diagnosticsPageView.pageCount,
-                        )}
-                      </span>
-                      <button
-                        type="button"
-                        className="glass-button"
-                        data-size="sm"
-                        disabled={!diagnosticsPageView.hasNext}
-                        onClick={() =>
-                          setDiagnosticsPage((current) =>
-                            Math.min(diagnosticsPageView.pageCount, current + 1),
-                          )
-                        }
-                      >
-                        Next
-                      </button>
-                    </div>
-                  </>
-                )}
-              </>
-            )}
+            <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+              <MetricCard
+                label="Median elapsed"
+                value={latency.elapsedMedian}
+                hint={latencySampleHint(metrics.timing.totalElapsed.count)}
+              />
+              <MetricCard
+                label="p90 elapsed"
+                value={latency.elapsedP90}
+                hint={latencySampleHint(metrics.timing.totalElapsed.count)}
+              />
+              <MetricCard
+                label="Median wait"
+                value={latency.waitMedian}
+                hint={latencySampleHint(metrics.timing.waitMs.count)}
+              />
+              <MetricCard
+                label="p90 wait"
+                value={latency.waitP90}
+                hint={latencySampleHint(metrics.timing.waitMs.count)}
+              />
+            </div>
           </section>
 
           <ChartPager
