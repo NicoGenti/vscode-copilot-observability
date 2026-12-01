@@ -17,8 +17,12 @@ Apple-style glass look. Findings can be exported to HTML, Markdown or JSON.
   dashboard and strips the token from the address bar. The token file remains
   as a copy/paste fallback and is deleted on graceful shutdown. The browser
   keeps only an HTTP-only session cookie.
-- **Redacted output.** Chat message bodies, usernames and titles are replaced by
-  deterministic placeholders before any API response or export is produced.
+- **Redacted identifiers, local content.** Usernames, titles and identifiers are
+  replaced by deterministic placeholders before any API response or export is
+  produced. Your own prompt and response text is retained and shown only to you,
+  on this machine, behind the loopback + authentication gate; it is never logged
+  and never sent anywhere. The authoritative policy is
+  [`docs/content-display-policy.md`](docs/content-display-policy.md).
 
 ## Requirements
 
