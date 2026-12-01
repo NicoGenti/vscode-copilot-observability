@@ -135,6 +135,21 @@ const RAW_FIXTURE_STRINGS = [
   "<generated responder>",
 ];
 
+/**
+ * Identity fields only (card 009 Phase 6): chat content is now INCLUDED in
+ * exports by default, so the prompt/response probes moved out of this list.
+ */
+const IDENTITY_FIXTURE_STRINGS = [
+  "<synthetic location>",
+  "<synthetic requester>",
+  "<synthetic responder>",
+  "<synthetic future>",
+  "synthetic-agent",
+  "<generated location>",
+  "<generated requester>",
+  "<generated responder>",
+];
+
 const TOKEN_PREFIX = "vscode-copilot-observability-token-";
 const TOKEN_PATTERN = /^[0-9a-f]{64}$/;
 
@@ -996,6 +1011,19 @@ test("returns a redacted session trajectory with metrics, or 404", async () => {
   assert.equal(body.requests[0]?.sessionId, SESSION_CLASS_A);
   assert.equal(body.metrics.sessionId, SESSION_CLASS_A);
   assert.equal(body.metrics.requestCount, 1);
+  // Card 009 Phase 4: content is an explicit `?content=1` opt-in, so the
+  // DEFAULT detail payload is back to the pre-card posture — no content key and
+  // no prompt/response/round/reasoning text (the strict pin restored from the
+  // Phase 3 interim widening). The full carrier assertions live in
+  // test/server-content.test.ts.
+  const detailBody = JSON.parse(detail.text) as { requests: Array<Record<string, unknown>> };
+  for (const request of detailBody.requests) {
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(request, "content"),
+      false,
+      "default detail must not expose a content field",
+    );
+  }
   assertNoRawFixtureStrings(detail.text);
 
   const missing = await request("/api/sessions/does-not-exist", { cookie: sessionCookie });
@@ -1454,7 +1482,24 @@ test("exports redacted HTML, Markdown and JSON through the core exporters", asyn
     assert.ok(envelope.filename.endsWith(expected.extension));
     assert.ok(envelope.contentType.startsWith(expected.contentType));
     assert.ok(envelope.body.length > 0);
-    assertNoRawFixtureStrings(envelope.body);
+    // Card 009 Phase 6 (owner decision 2026-12-02): content is included in all
+    // three formats by default. Identity fields stay keyed; HTML escapes the
+    // content text, so the presence probe differs per format.
+    if (expected.format !== "json") {
+      for (const raw of IDENTITY_FIXTURE_STRINGS) {
+        assert.equal(
+          envelope.body.includes(raw),
+          false,
+          `response leaked raw fixture string: ${raw}`,
+        );
+      }
+      const probe = expected.format === "html" ? "&lt;synthetic prompt" : "<synthetic prompt";
+      assert.equal(
+        envelope.body.includes(probe),
+        true,
+        `${expected.format} export carries request content by default`,
+      );
+    }
 
     if (expected.format === "json") {
       const payload = JSON.parse(envelope.body) as {
@@ -1463,6 +1508,11 @@ test("exports redacted HTML, Markdown and JSON through the core exporters", asyn
       };
       assert.equal(payload.formatVersion, 2);
       assert.equal(payload.sessions.length, EXPECTED_SESSIONS);
+      assert.equal(
+        envelope.body.includes("<synthetic location>"),
+        false,
+        "the location posture is unchanged in JSON",
+      );
     }
   }
 

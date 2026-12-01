@@ -6,6 +6,13 @@
  * message bodies cannot reach a response. Static serving reads `dist/ui` (or a
  * configured UI directory) and never `src/web` source (module boundary).
  *
+ * Chat content (card 009 Phase 4, `docs/content-display-policy.md` § 3/§ 6):
+ * `GET /api/sessions/:id` returns NO content by default. Content is an explicit
+ * opt-in — `?content=1` adds bounded per-request previews, and the paged
+ * `GET /api/sessions/:id/requests/:requestId/content` sub-route serves one text
+ * carrier at a time. Both surfaces read the same already-redacted payload, so
+ * DR-3's single egress gate is unchanged.
+ *
  * Authentication model (DR-6):
  * - `GET /login` serves the static login shell without a cookie.
  * - The static shell (`GET /` and the hashed `/ui/*` assets) is public so the
@@ -33,9 +40,6 @@ import {
   DEFAULT_GUARDRAILS,
   evaluateGuardrails,
   evaluateRecommendations,
-  exportHtml,
-  exportJson,
-  exportMarkdown,
   foldProjectPath,
   NO_PROJECT_KEY,
   runScan,
@@ -48,9 +52,12 @@ import type {
   GuardrailThresholds,
   MetricsFilter,
   NormalizedScan,
+  RedactedRequest,
+  RedactedRequestContent,
   RedactedSession,
   StoreKey,
 } from "../core/index.ts";
+import { composeExportDocument, stripExportContent } from "./export-policy.ts";
 
 /** Cookie name exchanged by `POST /login`. */
 export const SESSION_COOKIE_NAME = "session";
@@ -60,6 +67,24 @@ const SESSION_COOKIE_MAX_AGE_SECONDS = 86_400;
 const MAX_BODY_BYTES = 1024 * 1024;
 const DEFAULT_PAGE_SIZE = 50;
 const MAX_PAGE_SIZE = 500;
+
+/**
+ * Content preview/paging constants (card 009 Phase 4). Canonical values live in
+ * `docs/content-display-policy.md` § 6; this file cites them instead of
+ * restating the rationale.
+ *
+ * - `CONTENT_PREVIEW_CHARS` bounds each text carrier in a `?content=1` preview.
+ * - `CONTENT_MAX_RESPONSE_ENTRIES` bounds the response entries AND tool-call
+ *   rounds one request preview returns, mirroring `DEFAULT_PAGE_SIZE`; the
+ *   honest pre-cap count is always reported beside the bounded array.
+ * - `CONTENT_PAGE_CHARS` / `CONTENT_PAGE_CHARS_MAX` are the default and the
+ *   ceiling for one page of the content sub-route (clamped via
+ *   `clampInteger`, the paging precedent above).
+ */
+export const CONTENT_PREVIEW_CHARS = 4_000;
+export const CONTENT_MAX_RESPONSE_ENTRIES = 50;
+export const CONTENT_PAGE_CHARS = 16_000;
+export const CONTENT_PAGE_CHARS_MAX = 64_000;
 const UI_MOUNT = "/ui/";
 const DAY_MS = 86_400_000;
 
@@ -470,13 +495,27 @@ async function handleApi(
     return;
   }
 
+  // Paged content sub-route (card 009 Phase 4). It is matched BEFORE the detail
+  // route and AFTER the other nested routes, following the existing precedent.
+  // The request id is the same redacted `requests[].id` the detail payload
+  // serves, never a new id scheme.
+  const content = /^\/api\/sessions\/([^/]+)\/requests\/([^/]+)\/content$/.exec(pathname);
+  if (content !== null) {
+    if (method !== "GET") {
+      sendMethodNotAllowed(response);
+      return;
+    }
+    handleRequestContent(context, content[1] ?? "", content[2] ?? "", request, response);
+    return;
+  }
+
   const detail = /^\/api\/sessions\/([^/]+)$/.exec(pathname);
   if (detail !== null) {
     if (method !== "GET") {
       sendMethodNotAllowed(response);
       return;
     }
-    handleSessionDetail(context, detail[1] ?? "", response);
+    handleSessionDetail(context, detail[1] ?? "", request, response);
     return;
   }
 
@@ -657,11 +696,372 @@ async function handleRescan(context: RouteContext, response: ServerResponse): Pr
   }
 }
 
+/* ------------------------------------------------------------- chat content */
+
+/**
+ * Bounded preview of one text carrier. `text` is never longer than
+ * `CONTENT_PREVIEW_CHARS`; `totalChars` is the EXACT retained source length,
+ * so a truncation is always visible instead of silent (DR-11 honesty).
+ */
+export interface ContentTextPreview {
+  text: string;
+  totalChars: number;
+  truncated: boolean;
+}
+
+/** One prompt part; `kind` is the raw verified kind, `text` is absent for kinds without a body. */
+export interface ContentPromptPartPreview {
+  kind: string | null;
+  text: ContentTextPreview | null;
+}
+
+/**
+ * One response carrier preview. Only the verified fields are projected (the
+ * retained row keeps every key, but the wire shape stays explicit):
+ * `kind` is `null` for a legacy kind-less entry, `value` is `null` when the
+ * carrier holds no displayable string, and `fromSubAgent` marks a sub-agent
+ * turn (it rides the entry, never a separate channel).
+ */
+export interface ContentResponseEntryPreview {
+  index: number;
+  kind: string | null;
+  fromSubAgent: boolean;
+  toolId: string | null;
+  invocationMessage: ContentTextPreview | null;
+  value: ContentTextPreview | null;
+}
+
+/** One tool call inside a round; `arguments` stays the stored JSON string (inert). */
+export interface ContentToolCallPreview {
+  name: string | null;
+  arguments: ContentTextPreview | null;
+}
+
+/**
+ * One tool-call round preview (Phase 0-verified shape, policy § 2.3).
+ *
+ * `toolCallCount` is the EXACT count before this view's cap and
+ * `toolCallsTruncated` is `true` only when the array was actually cut, mirroring
+ * the entries/rounds honesty pattern (DR-11).
+ */
+export interface ContentRoundPreview {
+  index: number;
+  response: ContentTextPreview | null;
+  thinking: ContentTextPreview | null;
+  toolCalls: ContentToolCallPreview[];
+  toolCallCount: number;
+  toolCallsTruncated: boolean;
+}
+
+/**
+ * Per-request content preview for `GET /api/sessions/:id?content=1`.
+ *
+ * `responseEntryCount` / `toolCallRoundCount` are the EXACT counts before the
+ * per-view cap; when `…Truncated` is `true` the UI renders the house
+ * `from N entries` label (formatting lives in `src/web`, matching the
+ * `from N samples` precedent). Reasoning text rides its two verified carriers
+ * (`kind: "thinking"` entries and `round.thinking`) instead of a duplicate
+ * top-level list. Absent values stay `null` so the UI can render the em dash.
+ */
+export interface ContentPreview {
+  promptText: ContentTextPreview | null;
+  promptParts: ContentPromptPartPreview[];
+  promptPartCount: number;
+  promptPartsTruncated: boolean;
+  responseEntries: ContentResponseEntryPreview[];
+  responseEntryCount: number;
+  responseEntriesTruncated: boolean;
+  toolCallRounds: ContentRoundPreview[];
+  toolCallRoundCount: number;
+  toolCallRoundsTruncated: boolean;
+}
+
+/** The parts accepted by the paged content sub-route. */
+export type ContentPart = "prompt" | "response" | "invocation" | "round";
+
+/**
+ * One page of a single text carrier (`GET /api/sessions/:id/requests/:id/content`).
+ *
+ * Char paging: `offset` and `limit` are the APPLIED values after clamping,
+ * `totalChars` is exact, and `nextOffset` is the cursor for the next page (or
+ * `null` at the end), so `load more` semantics are explicit rather than
+ * inferred from the text length.
+ */
+export interface RequestContentPage {
+  sessionId: string;
+  requestId: string;
+  part: ContentPart;
+  index: number;
+  offset: number;
+  limit: number;
+  text: string;
+  totalChars: number;
+  hasMore: boolean;
+  nextOffset: number | null;
+}
+
+/** Detail request row without content: the default (back-compatible) shape. */
+type ContentlessRequest = Omit<RedactedRequest, "content">;
+
+/** Detail request row with a bounded preview: the `?content=1` shape. */
+type PreviewedRequest = ContentlessRequest & { content: ContentPreview | null };
+
+/** One retained response entry, as mirrored by the redacted content type. */
+type ContentEntry = RedactedRequestContent["responseEntries"][number];
+
+/** One retained tool-call round. */
+type ContentRound = RedactedRequestContent["toolCallRounds"][number];
+
+/**
+ * Project one redacted request to the default (content-free) wire row. The
+ * `content` key is omitted entirely, never set to `null`, so a consumer that
+ * never asks for content sees the exact pre-card-009 shape.
+ */
+function withoutContent(request: RedactedRequest): ContentlessRequest {
+  return {
+    id: request.id,
+    sessionId: request.sessionId,
+    timestamp: request.timestamp,
+    modelId: request.modelId,
+    timing: request.timing,
+    waitMs: request.waitMs,
+    usage: request.usage,
+    vote: request.vote,
+  };
+}
+
+/** Project one redacted request to the `?content=1` preview row. */
+function withContentPreview(request: RedactedRequest): PreviewedRequest {
+  return { ...withoutContent(request), content: previewRequestContent(request.content) };
+}
+
+/** Bound one carrier: exact size plus the truncated text when it exceeds the cap. */
+function previewContentText(value: string | null): ContentTextPreview | null {
+  if (value === null || value.length === 0) return null;
+  const truncated = value.length > CONTENT_PREVIEW_CHARS;
+  return {
+    text: truncated ? value.slice(0, CONTENT_PREVIEW_CHARS) : value,
+    totalChars: value.length,
+    truncated,
+  };
+}
+
+/** Build the bounded preview for one request's retained content. */
+function previewRequestContent(content: RedactedRequestContent | null): ContentPreview | null {
+  if (content === null) return null;
+  const entries = content.responseEntries;
+  const rounds = content.toolCallRounds;
+  const parts = content.promptParts;
+  return {
+    promptText: previewContentText(content.promptText),
+    promptParts: parts.slice(0, CONTENT_MAX_RESPONSE_ENTRIES).map((part) => ({
+      kind: part.kind,
+      text: previewContentText(part.text),
+    })),
+    promptPartCount: parts.length,
+    promptPartsTruncated: parts.length > CONTENT_MAX_RESPONSE_ENTRIES,
+    responseEntries: entries
+      .slice(0, CONTENT_MAX_RESPONSE_ENTRIES)
+      .map((entry, index) => previewResponseEntry(entry, index)),
+    responseEntryCount: entries.length,
+    responseEntriesTruncated: entries.length > CONTENT_MAX_RESPONSE_ENTRIES,
+    toolCallRounds: rounds
+      .slice(0, CONTENT_MAX_RESPONSE_ENTRIES)
+      .map((round, index) => previewToolRound(round, index)),
+    toolCallRoundCount: rounds.length,
+    toolCallRoundsTruncated: rounds.length > CONTENT_MAX_RESPONSE_ENTRIES,
+  };
+}
+
+function previewResponseEntry(entry: ContentEntry, index: number): ContentResponseEntryPreview {
+  return {
+    index,
+    kind: "kind" in entry && typeof entry.kind === "string" ? entry.kind : null,
+    fromSubAgent: "fromSubAgent" in entry && entry.fromSubAgent === true,
+    toolId: "toolId" in entry && typeof entry.toolId === "string" ? entry.toolId : null,
+    invocationMessage:
+      "invocationMessage" in entry && typeof entry.invocationMessage === "string"
+        ? previewContentText(entry.invocationMessage)
+        : null,
+    value:
+      "value" in entry && typeof entry.value === "string"
+        ? previewContentText(entry.value)
+        : null,
+  };
+}
+
+function previewToolRound(round: ContentRound, index: number): ContentRoundPreview {
+  const calls = round.toolCalls ?? [];
+  return {
+    index,
+    response: previewContentText(typeof round.response === "string" ? round.response : null),
+    thinking: previewContentText(
+      typeof round.thinking?.text === "string" ? round.thinking.text : null,
+    ),
+    toolCalls: calls.slice(0, CONTENT_MAX_RESPONSE_ENTRIES).map((call) => ({
+      name: typeof call.name === "string" && call.name.length > 0 ? call.name : null,
+      arguments: typeof call.arguments === "string" ? previewContentText(call.arguments) : null,
+    })),
+    toolCallCount: calls.length,
+    toolCallsTruncated: calls.length > CONTENT_MAX_RESPONSE_ENTRIES,
+  };
+}
+
+/** Parse `part=`; an absent value defaults to the prompt carrier. */
+function parseContentPart(value: string | null): ContentPart | null {
+  if (value === null || value.length === 0) return "prompt";
+  return value === "prompt" ||
+    value === "response" ||
+    value === "invocation" ||
+    value === "round"
+    ? value
+    : null;
+}
+
+/**
+ * Resolve one text carrier. `null` means the selector names nothing (unknown
+ * index), which the handler reports as a structural 404.
+ *
+ * - `prompt`: the single prompt carrier (`promptText`, else the joined parts);
+ *   `index` must be 0.
+ * - `response`: `responseEntries[index]`; its `value` string, or `""` when the
+ *   carrier has no displayable text.
+ * - `invocation`: `responseEntries[index]`; its `invocationMessage` string, or
+ *   `""` when the carrier has none (mirrors the `response` contract, so every
+ *   previewed invocation label has a real path to its full text).
+ * - `round`: `toolCallRounds[index]` flattened in source order — response,
+ *   reasoning text, then each tool call name and JSON arguments — separated by
+ *   a blank line, so the whole round stays reachable through paging.
+ */
+function resolveContentCarrier(
+  content: RedactedRequestContent,
+  part: ContentPart,
+  index: number,
+): string | null {
+  switch (part) {
+    case "prompt": {
+      if (index !== 0) return null;
+      if (content.promptText !== null) return content.promptText;
+      return content.promptParts
+        .map((candidate) => candidate.text ?? "")
+        .filter((text) => text.length > 0)
+        .join("\n");
+    }
+    case "response": {
+      const entry = content.responseEntries[index];
+      if (entry === undefined) return null;
+      return "value" in entry && typeof entry.value === "string" ? entry.value : "";
+    }
+    case "invocation": {
+      const entry = content.responseEntries[index];
+      if (entry === undefined) return null;
+      return "invocationMessage" in entry && typeof entry.invocationMessage === "string"
+        ? entry.invocationMessage
+        : "";
+    }
+    case "round": {
+      const round = content.toolCallRounds[index];
+      if (round === undefined) return null;
+      const segments: string[] = [];
+      if (typeof round.response === "string" && round.response.length > 0) {
+        segments.push(round.response);
+      }
+      if (typeof round.thinking?.text === "string" && round.thinking.text.length > 0) {
+        segments.push(round.thinking.text);
+      }
+      for (const call of round.toolCalls ?? []) {
+        if (typeof call.name === "string" && call.name.length > 0) segments.push(call.name);
+        if (typeof call.arguments === "string" && call.arguments.length > 0) {
+          segments.push(call.arguments);
+        }
+      }
+      return segments.join("\n\n");
+    }
+  }
+}
+
+/**
+ * `GET /api/sessions/:id/requests/:requestId/content` (card 009 Phase 4).
+ *
+ * Serves one text carrier per call, char-paged with `offset`/`limit`
+ * (`clampInteger` precedent). The request must belong to the session and the
+ * request id is the redacted `requests[].id` the detail payload serves. Errors
+ * are structural only: no id, length or content is echoed back (DR-2).
+ */
+function handleRequestContent(
+  context: RouteContext,
+  sessionId: string,
+  requestId: string,
+  request: IncomingMessage,
+  response: ServerResponse,
+): void {
+  const payload = buildViewData(context.normalized);
+  const session = payload.sessions.find((candidate) => candidate.id === sessionId);
+  if (session === undefined) {
+    sendJson(response, 404, { error: "not_found" });
+    return;
+  }
+
+  const target = payload.requests.find(
+    (candidate) => candidate.id === requestId && candidate.sessionId === sessionId,
+  );
+  if (target === undefined || target.content === null) {
+    sendJson(response, 404, { error: "not_found" });
+    return;
+  }
+
+  const url = new URL(request.url ?? "/", "http://localhost");
+  const part = parseContentPart(url.searchParams.get("part"));
+  if (part === null) {
+    sendJson(response, 404, { error: "not_found" });
+    return;
+  }
+
+  const index = clampInteger(url.searchParams.get("index"), 0, 0, Number.MAX_SAFE_INTEGER);
+  const source = resolveContentCarrier(target.content, part, index);
+  if (source === null) {
+    sendJson(response, 404, { error: "not_found" });
+    return;
+  }
+
+  const totalChars = source.length;
+  const offset = Math.min(
+    clampInteger(url.searchParams.get("offset"), 0, 0, Number.MAX_SAFE_INTEGER),
+    totalChars,
+  );
+  const limit = clampInteger(
+    url.searchParams.get("limit"),
+    CONTENT_PAGE_CHARS,
+    1,
+    CONTENT_PAGE_CHARS_MAX,
+  );
+  const text = source.slice(offset, offset + limit);
+  const hasMore = offset + text.length < totalChars;
+
+  const body: RequestContentPage = {
+    sessionId,
+    requestId,
+    part,
+    index,
+    offset,
+    limit,
+    text,
+    totalChars,
+    hasMore,
+    nextOffset: hasMore ? offset + text.length : null,
+  };
+  sendJson(response, 200, body);
+}
+
 function handleSessionDetail(
   context: RouteContext,
   sessionId: string,
+  request: IncomingMessage,
   response: ServerResponse,
 ): void {
+  const url = new URL(request.url ?? "/", "http://localhost");
+  // Content is an explicit opt-in: only the literal `content=1` enables it.
+  const includeContent = url.searchParams.get("content") === "1";
   const payload = buildViewData(context.normalized);
   const session = payload.sessions.find((candidate) => candidate.id === sessionId);
   if (session === undefined) {
@@ -672,7 +1072,11 @@ function handleSessionDetail(
   const normalizedSession = context.normalized.sessions.find(
     (candidate) => candidate.id === sessionId,
   );
-  const requests = payload.requests.filter((candidate) => candidate.sessionId === sessionId);
+  const requests = payload.requests
+    .filter((candidate) => candidate.sessionId === sessionId)
+    .map((candidate) =>
+      includeContent ? withContentPreview(candidate) : withoutContent(candidate),
+    );
   const metrics =
     normalizedSession === undefined
       ? null
@@ -898,6 +1302,14 @@ function maxNullable(left: number | null, right: number | null): number | null {
   return Math.max(left, right);
 }
 
+/**
+ * Content inclusion modes accepted by POST /api/export (card 009 Phase 6,
+ * docs/content-display-policy.md § 4). include is the default; omit strips
+ * content before the exporters run. Exported for the web mirror pin, like
+ * ContentPart.
+ */
+export type ExportContentMode = "include" | "omit";
+
 async function handleExport(
   context: RouteContext,
   request: IncomingMessage,
@@ -933,6 +1345,15 @@ async function handleExport(
     return;
   }
 
+  // Card 009 Phase 6: HTML/Markdown/JSON include content by default (owner
+  // decision 2026-12-02); the structural-only flag is explicit and validated
+  // exactly like format/scope above, with no echo of the client value.
+  const contentMode = record.content === undefined ? "include" : record.content;
+  if (contentMode !== "include" && contentMode !== "omit") {
+    sendJson(response, 400, { error: "invalid_content" });
+    return;
+  }
+
   let payload: ExportPayload;
   if (scope === "session") {
     const sessionId = record.sessionId;
@@ -956,12 +1377,11 @@ async function handleExport(
     payload = buildViewData(context.normalized);
   }
 
-  const body =
-    format === "html"
-      ? exportHtml(payload)
-      : format === "markdown"
-        ? exportMarkdown(payload)
-        : exportJson(payload);
+  // Card 009 Phase 6: apply the export content policy (default include, 64 000
+  // chars per carrier with honest markers, structural-only omit) and render
+  // through the core exporters, which still re-apply the DR-3 export gate.
+  const exported = contentMode === "omit" ? stripExportContent(payload) : payload;
+  const body = composeExportDocument(format, exported);
   const contentType =
     format === "html"
       ? "text/html; charset=utf-8"
