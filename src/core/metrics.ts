@@ -41,6 +41,16 @@ export type MetricsSession = Pick<
 >;
 
 /**
+ * The request fields every aggregate/metrics consumer reads.
+ *
+ * Structural on purpose: the outbound `RedactedRequest` satisfies it too
+ * because content is never read here, so the SAME computation accepts internal
+ * and already-redacted requests (card 009 Phase 3 keeps the content-free
+ * metrics path unchanged).
+ */
+export type MetricsRequest = Omit<Request, "content">;
+
+/**
  * Aggregate dashboard metrics.
  *
  * When `filter` supplies bounds, both sessions and requests are narrowed BEFORE
@@ -51,7 +61,7 @@ export type MetricsSession = Pick<
  */
 export function computeMetrics(
   sessions: readonly MetricsSession[],
-  requests: readonly Request[],
+  requests: readonly MetricsRequest[],
   filter: MetricsFilter = {},
 ): AggregateMetrics {
   const { fromMs, toMs, projectKeys } = filter;
@@ -107,9 +117,9 @@ export function computeMetrics(
  */
 function computeSessionSeries(
   sessions: readonly MetricsSession[],
-  requests: readonly Request[],
+  requests: readonly MetricsRequest[],
 ): { entries: SessionTokenSeriesPoint[]; truncated: boolean; total: number } {
-  const requestsBySession = new Map<string, Request[]>();
+  const requestsBySession = new Map<string, MetricsRequest[]>();
   for (const request of requests) {
     const bucket = requestsBySession.get(request.sessionId);
     if (bucket === undefined) requestsBySession.set(request.sessionId, [request]);
@@ -147,7 +157,7 @@ function compareSessionSeries(
   return left.startedAt - right.startedAt || left.sessionId.localeCompare(right.sessionId);
 }
 
-function minRequestTimestamp(requests: readonly Request[]): number | null {
+function minRequestTimestamp(requests: readonly MetricsRequest[]): number | null {
   let earliest: number | null = null;
   for (const request of requests) {
     if (!isFiniteNumber(request.timestamp)) continue;
@@ -206,7 +216,7 @@ function sessionInWindow(
  * (counted in totals, omitted from day buckets).
  */
 function requestInWindow(
-  request: Request,
+  request: MetricsRequest,
   fromMs: number | undefined,
   toMs: number | undefined,
 ): boolean {
@@ -225,7 +235,7 @@ function requestInWindow(
  */
 export function computeSessionMetrics(
   session: Pick<Session, "id" | "tokenTotal">,
-  requests: readonly Request[],
+  requests: readonly MetricsRequest[],
 ): SessionMetrics {
   const own = requests.filter((request) => request.sessionId === session.id);
   const daily = computeDaily(own);
@@ -255,7 +265,7 @@ export function computeSessionMetrics(
  */
 export function computeSessionTokenTotals(
   sessions: readonly Session[],
-  requests: readonly Request[],
+  requests: readonly MetricsRequest[],
 ): SessionTokenTotal[] {
   return sessions.map((session) => {
     const own = requests.filter((request) => request.sessionId === session.id);
@@ -269,7 +279,7 @@ export function computeSessionTokenTotals(
 }
 
 /** UTC day buckets: epoch-ms -> `YYYY-MM-DD` using `toISOString`. */
-function computeDaily(requests: readonly Request[]): DailyRequestCount[] {
+function computeDaily(requests: readonly MetricsRequest[]): DailyRequestCount[] {
   const counts = new Map<string, number>();
   for (const request of requests) {
     const day = utcDay(request.timestamp);
@@ -281,8 +291,8 @@ function computeDaily(requests: readonly Request[]): DailyRequestCount[] {
     .map(([date, requestsInDay]) => ({ date, requests: requestsInDay }));
 }
 
-function computeModelUsage(requests: readonly Request[]): ModelUsage[] {
-  const groups = new Map<string, Request[]>();
+function computeModelUsage(requests: readonly MetricsRequest[]): ModelUsage[] {
+  const groups = new Map<string, MetricsRequest[]>();
   for (const request of requests) {
     const bucket = groups.get(request.modelId);
     if (bucket === undefined) groups.set(request.modelId, [request]);
@@ -303,14 +313,14 @@ function computeModelUsage(requests: readonly Request[]): ModelUsage[] {
     );
 }
 
-function computeModelTiming(requests: readonly Request[]): ModelTiming {
+function computeModelTiming(requests: readonly MetricsRequest[]): ModelTiming {
   return {
     totalElapsed: distribution(requests.map((request) => request.timing.totalElapsedMs)),
     waitMs: distribution(requests.map((request) => request.waitMs)),
   };
 }
 
-function computeTopSessions(requests: readonly Request[]): TopSession[] {
+function computeTopSessions(requests: readonly MetricsRequest[]): TopSession[] {
   const counts = new Map<string, number>();
   for (const request of requests) {
     counts.set(request.sessionId, (counts.get(request.sessionId) ?? 0) + 1);
@@ -357,7 +367,7 @@ function medianOfSorted(samples: readonly number[]): number {
  * request in the group carried usage at all (Class A-only data). A counter that
  * no request reported contributes `0`.
  */
-function sumUsage(requests: readonly Request[]): TokenTotals | null {
+function sumUsage(requests: readonly MetricsRequest[]): TokenTotals | null {
   const usages = requests
     .map((request) => request.usage)
     .filter((usage): usage is TokenUsage => usage !== null);
@@ -396,7 +406,7 @@ function sumPresent(values: readonly (number | null)[]): number | null {
  * back to `promptTokens + outputTokens` with a missing counter counted as 0, so
  * a usage-bearing session always has a numeric total (`0` is meaningful).
  */
-function computeTokenTotal(requests: readonly Request[]): number | null {
+function computeTokenTotal(requests: readonly MetricsRequest[]): number | null {
   let seen = false;
   let total = 0;
   for (const request of requests) {

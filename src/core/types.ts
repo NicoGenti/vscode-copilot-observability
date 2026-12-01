@@ -6,11 +6,25 @@
  * type are internal to `src/core`; every outbound shape (API payload or export)
  * is produced by `redact.ts` (DR-2, DR-3).
  *
- * No chat message bodies are retained at all: normalization deliberately drops
- * `message`/`response` so there is nothing to leak downstream.
+ * Display amendment (card 009 Phase 3, owner-approved 2026-12-02,
+ * `docs/content-display-policy.md`): the v1 statement "No chat message bodies
+ * are retained at all" is SUPERSEDED FOR DISPLAY ONLY. `Request.content` now
+ * retains the user's own prompt, response entries (including sub-agent turns),
+ * tool-call rounds and any reasoning text actually persisted; `redact.ts`
+ * emits that content VERBATIM for the same-user, local, loopback+authenticated
+ * view (DR-3's single gate is unchanged — content adds volume through it, it
+ * does not widen it). Everything else keeps its posture: identifiers, titles,
+ * locations and usernames are still hashed/verbatim exactly as before, and
+ * DR-2's absolute log prohibition holds — content never enters a log, an error
+ * message, a stack trace, a diagnostic or a URL value.
  */
 
-import type { AdapterDiagnostic, AdapterStats } from "../adapter/types.ts";
+import type {
+  AdapterDiagnostic,
+  AdapterStats,
+  RawResponseEntry,
+  RawToolCallRound,
+} from "../adapter/types.ts";
 
 /**
  * Current shape version for every exported payload.
@@ -31,6 +45,98 @@ export type Redactable = string & { readonly __redactable: unique symbol };
 export function asRedactable(value: string): Redactable {
   return value as Redactable;
 }
+
+/**
+ * Deep re-tag of every general `string` in an adapter-verified carrier as
+ * `Redactable` content (card 009 Phase 3).
+ *
+ * Literal discriminants (`kind: "thinking"`, `"toolInvocationSerialized"`, …)
+ * are preserved so the mapped union stays a discriminated union. Branding is
+ * compile-time only — the runtime value is the adapter row verbatim, so
+ * normalization stays lossless.
+ */
+export type ContentString<T> = T extends string
+  ? string extends T
+    ? Redactable
+    : T
+  : T extends readonly (infer U)[]
+    ? Array<ContentString<U>>
+    : T extends object
+      ? { [K in keyof T]: ContentString<T[K]> }
+      : T;
+
+/**
+ * Deep plain-string mirror of a branded content type: the SAME structure with
+ * every `Redactable` replaced by `string`, used for the outbound shape.
+ */
+export type PlainContent<T> = T extends Redactable
+  ? string
+  : T extends readonly (infer U)[]
+    ? Array<PlainContent<U>>
+    : T extends object
+      ? { [K in keyof T]: PlainContent<T[K]> }
+      : T;
+
+/**
+ * Re-tag an adapter carrier as internal content. The content analogue of
+ * {@link asRedactable} and the only place content branding is applied.
+ */
+export function asRequestContent<T>(value: T): ContentString<T> {
+  return value as ContentString<T>;
+}
+
+/**
+ * One ordered `message.parts[]` summary. `kind` keeps the raw verified kind
+ * (`text`, `dynamic`, `subcommand`, `agent`, `slash`); `text` is absent for
+ * kinds that carry no body.
+ */
+export interface RequestContentPart {
+  kind: string | null;
+  text: Redactable | null;
+}
+
+/**
+ * One retained `response[]` entry, restricted to the Phase 0-verified carriers
+ * (`docs/content-display-policy.md` § 2.2).
+ *
+ * The shape mirrors the adapter's `RawResponseEntry` field-for-field: core does
+ * NOT rename or re-alias the adapter Phase 2 contract, it only re-brands every
+ * string as `Redactable`. The one naming note is that the plan's content field
+ * is `responseEntries` (below), while the adapter calls the array `response`;
+ * the element shape keeps the adapter name.
+ */
+export type RequestContentEntry = ContentString<RawResponseEntry>;
+
+/**
+ * One retained `result.metadata.toolCallRounds[]` element, Phase 0-verified
+ * shape (`docs/content-display-policy.md` § 2.3). As with
+ * {@link RequestContentEntry}, the adapter's `RawToolCallRound` remains the
+ * source of truth and core only re-brands its strings.
+ */
+export type RequestContentRound = ContentString<RawToolCallRound>;
+
+/**
+ * Chat content retained for the same-user local display (card 009 Phase 3).
+ *
+ * Lossless by design: this model does not truncate or cap. Server-side preview
+ * and paging constants (`CONTENT_PREVIEW_CHARS`, `CONTENT_PAGE_CHARS`) are a
+ * Phase 4 concern (`docs/content-display-policy.md` § 6).
+ */
+export interface RequestContent {
+  /** `message.text`, else the joined `parts[].text` (policy § 2.1). */
+  promptText: Redactable | null;
+  /** Ordered `message.parts[]` summaries (policy § 2.1). */
+  promptParts: RequestContentPart[];
+  /** `response[]` entries, including the `fromSubAgent` marker (§ 2.2). */
+  responseEntries: RequestContentEntry[];
+  /** Tool-call rounds (§ 2.3). */
+  toolCallRounds: RequestContentRound[];
+  /** Reasoning bodies from the two verified carriers, in source order (§ 2.5). */
+  reasoningText: Redactable[];
+}
+
+/** Plain-string mirror of {@link RequestContent}: the outbound content shape. */
+export type RedactedRequestContent = PlainContent<RequestContent>;
 
 /** Adapter diagnostics survive normalization unchanged inside sessions. */
 export type CoreDiagnostic = AdapterDiagnostic;
@@ -85,7 +191,7 @@ export interface Session {
   diagnostics: CoreDiagnostic[];
 }
 
-/** A normalized request. Chat bodies are intentionally absent. */
+/** A normalized request. Content is retained for local display (card 009). */
 export interface Request {
   id: string;
   sessionId: string;
@@ -95,6 +201,11 @@ export interface Request {
   waitMs: number | null;
   usage: TokenUsage | null;
   vote: number | null;
+  /**
+   * Retained chat content, or `null` when no carrier row carried any. Internal:
+   * the outbound shape is `RedactedRequest.content`, produced by `redact.ts`.
+   */
+  content: RequestContent | null;
 }
 
 /** Output of `normalizeScan`; raw-only and never exported directly. */
@@ -128,7 +239,10 @@ export interface RedactedSession {
   diagnostics: CoreDiagnostic[];
 }
 
-/** Outbound request shape. Numeric metrics are passthrough. */
+/**
+ * Outbound request shape. Numeric metrics are passthrough; content is emitted
+ * VERBATIM by `redactRequest` for the same-user display posture.
+ */
 export interface RedactedRequest {
   id: string;
   sessionId: string;
@@ -138,6 +252,11 @@ export interface RedactedRequest {
   waitMs: number | null;
   usage: TokenUsage | null;
   vote: number | null;
+  /**
+   * Plain-string content mirror (`docs/content-display-policy.md` § 2). The
+   * server applies preview/paging caps (Phase 4); core stays lossless.
+   */
+  content: RedactedRequestContent | null;
 }
 
 /** Numeric token sums for a group of requests. */

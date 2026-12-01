@@ -337,19 +337,34 @@ function table(
 ): string {
   const divider = headers.map(() => (numeric ? "---:" : "---"));
   const lines = [
-    `| ${headers.map(markdownCell).join(" | ")} |`,
+    `| ${headers.map(markdownInline).join(" | ")} |`,
     `| ${divider.join(" | ")} |`,
   ];
   for (const row of rows) {
-    lines.push(`| ${row.map(markdownCell).join(" | ")} |`);
+    lines.push(`| ${row.map(markdownInline).join(" | ")} |`);
   }
   return lines.join("\n");
 }
 
-function markdownCell(value: string): string {
-  // Only table delimiters and line breaks are unsafe; backslashes are kept so a
-  // Windows project path renders exactly as resolved (card 002 Phase 3).
-  return value.replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
+/**
+ * Escape one persisted label that is emitted OUTSIDE a fence or a code block
+ * (tool name, entry kind, session title, model id, request id, table cell).
+ * Stored values are untrusted: a label like `x](https://evil)`, `*emph*` or
+ * ```code``` must render as text, never as a link, emphasis or code span.
+ * Newlines collapse so a label stays on one line.
+ */
+export function markdownInline(value: string): string {
+  return value
+    .replace(/\\/g, "\\\\")
+    .replace(/`/g, "\\`")
+    .replace(/\*/g, "\\*")
+    .replace(/_/g, "\\_")
+    .replace(/\[/g, "\\[")
+    .replace(/\]/g, "\\]")
+    .replace(/</g, "\\<")
+    .replace(/>/g, "\\>")
+    .replace(/\|/g, "\\|")
+    .replace(/\r?\n/g, " ");
 }
 
 function formatToken(totals: TokenTotals | null, key: keyof TokenTotals): string {
@@ -379,7 +394,11 @@ function formatTimestamp(value: number | null): string {
   return Number.isNaN(date.getTime()) ? "n/a" : date.toISOString();
 }
 
-function escapeHtml(value: string): string {
+/**
+ * Inert-text escaping shared by the core report and the content sections
+ * (`export-content.ts`). Exported so there is exactly one escaping posture.
+ */
+export function escapeHtml(value: string): string {
   return value
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")

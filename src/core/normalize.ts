@@ -21,6 +21,7 @@ import type {
   AdapterDiagnostic,
   AdapterScanResult,
   ProjectPathMapping,
+  RawMessage,
   RawRequestRow,
   RawSession,
   RawSessionStateSession,
@@ -31,12 +32,16 @@ import type {
   StoreKey,
 } from "../adapter/types.ts";
 
-import { asRedactable } from "./types.ts";
+import { asRedactable, asRequestContent } from "./types.ts";
 import type {
   CoreDiagnostic,
   NormalizedScan,
   Redactable,
   Request,
+  RequestContent,
+  RequestContentEntry,
+  RequestContentPart,
+  RequestContentRound,
   RequestTiming,
   Session,
   TokenUsage,
@@ -85,6 +90,15 @@ interface RequestAccumulator {
   waitMs: number | null;
   usage: TokenUsage | null;
   vote: number | null;
+  /**
+   * Content carriers are merged independently with first-non-null semantics
+   * (card 009 Phase 3), so a Class A snapshot can supply the prompt while a
+   * Class B patch supplies response entries or rounds.
+   */
+  contentPromptText: Redactable | null;
+  contentPromptParts: RequestContentPart[] | null;
+  contentResponseEntries: RequestContentEntry[] | null;
+  contentToolCallRounds: RequestContentRound[] | null;
 }
 
 /**
@@ -475,7 +489,7 @@ function createRequestAccumulator(
   row: RawRequestRow,
   usage: TokenUsage | null,
 ): RequestAccumulator {
-  return {
+  const accumulator: RequestAccumulator = {
     sessionKey,
     requestId: nonEmpty(row.requestId),
     groupKey,
@@ -488,7 +502,13 @@ function createRequestAccumulator(
     waitMs: finiteOrNull(row.timeSpentWaiting),
     usage,
     vote: finiteOrNull(row.vote),
+    contentPromptText: null,
+    contentPromptParts: null,
+    contentResponseEntries: null,
+    contentToolCallRounds: null,
   };
+  mergeRequestContent(accumulator, row);
+  return accumulator;
 }
 
 function mergeRequestAccumulator(
@@ -509,6 +529,69 @@ function mergeRequestAccumulator(
   if (accumulator.vote === null) accumulator.vote = finiteOrNull(row.vote);
 
   accumulator.usage = mergeUsage(accumulator.usage, usage);
+  mergeRequestContent(accumulator, row);
+}
+
+/**
+ * First-non-null content merge (card 009 Phase 3).
+ *
+ * Each carrier is merged on its own so a snapshot and a later patch row can
+ * contribute different parts of the content. Once a carrier is non-null a later
+ * row NEVER clobbers it; an absent carrier, an empty array (`response: []`,
+ * `toolCallRounds: []`, `parts: []`) or an empty string is treated as "no
+ * content" (Phase 0 semantics), never as a real empty value.
+ */
+function mergeRequestContent(accumulator: RequestAccumulator, row: RawRequestRow): void {
+  if (accumulator.contentPromptText === null) {
+    accumulator.contentPromptText = promptTextFrom(row.message);
+  }
+  if (accumulator.contentPromptParts === null) {
+    accumulator.contentPromptParts = promptPartsFrom(row.message);
+  }
+  if (accumulator.contentResponseEntries === null) {
+    const entries = row.response;
+    if (Array.isArray(entries) && entries.length > 0) {
+      accumulator.contentResponseEntries = asRequestContent(entries);
+    }
+  }
+  if (accumulator.contentToolCallRounds === null) {
+    const rounds = row.result?.metadata?.toolCallRounds;
+    if (Array.isArray(rounds) && rounds.length > 0) {
+      accumulator.contentToolCallRounds = asRequestContent(rounds);
+    }
+  }
+}
+
+/**
+ * Prompt body (§ 2.1): `message.text`, else the ordered `parts[].text` values
+ * joined with a newline. An empty result means the row carried no prompt.
+ */
+function promptTextFrom(message: RawMessage | undefined): Redactable | null {
+  const text = nonEmpty(message?.text);
+  if (text !== null) return asRedactable(text);
+  const parts = Array.isArray(message?.parts) ? message.parts : [];
+  const joined = parts
+    .map((part) => (typeof part === "object" && part !== null ? part.text : undefined))
+    .filter((value): value is string => typeof value === "string" && value.length > 0)
+    .join("\n");
+  return joined.length > 0 ? asRedactable(joined) : null;
+}
+
+/**
+ * Ordered prompt-parts summary (§ 2.1): kind plus body text where retained.
+ * A parts array with no usable entry is treated as absent.
+ */
+function promptPartsFrom(message: RawMessage | undefined): RequestContentPart[] | null {
+  const parts = Array.isArray(message?.parts) ? message.parts : [];
+  const summary: RequestContentPart[] = [];
+  for (const part of parts) {
+    if (typeof part !== "object" || part === null) continue;
+    const kind = nonEmpty(part.kind);
+    const text = nonEmpty(part.text);
+    if (kind === null && text === null) continue;
+    summary.push({ kind, text: text === null ? null : asRedactable(text) });
+  }
+  return summary.length > 0 ? summary : null;
 }
 
 /** `result.timings.totalElapsed` wins; the top-level `elapsedMs` is the fallback. */
@@ -529,7 +612,56 @@ function materializeRequest(accumulator: RequestAccumulator, sessionId: string):
     waitMs: accumulator.waitMs,
     usage: accumulator.usage,
     vote: accumulator.vote,
+    content: materializeRequestContent(accumulator),
   };
+}
+
+/**
+ * Emit the merged content, or `null` when no carrier contributed anything.
+ * Absent carriers become empty arrays; reasoning bodies are derived from the
+ * merged response entries and rounds (the two verified carriers, § 2.5).
+ */
+function materializeRequestContent(accumulator: RequestAccumulator): RequestContent | null {
+  if (
+    accumulator.contentPromptText === null &&
+    accumulator.contentPromptParts === null &&
+    accumulator.contentResponseEntries === null &&
+    accumulator.contentToolCallRounds === null
+  ) {
+    return null;
+  }
+  const responseEntries = accumulator.contentResponseEntries ?? [];
+  const toolCallRounds = accumulator.contentToolCallRounds ?? [];
+  return {
+    promptText: accumulator.contentPromptText,
+    promptParts: accumulator.contentPromptParts ?? [],
+    responseEntries,
+    toolCallRounds,
+    reasoningText: reasoningTextFrom(responseEntries, toolCallRounds),
+  };
+}
+
+/** Reasoning bodies in source order: `thinking` entries first, then rounds. */
+function reasoningTextFrom(
+  entries: readonly RequestContentEntry[],
+  rounds: readonly RequestContentRound[],
+): Redactable[] {
+  const texts: Redactable[] = [];
+  for (const entry of entries) {
+    if (entry.kind !== "thinking") continue;
+    const text = textCarrier(entry.value);
+    if (text !== null) texts.push(asRedactable(text));
+  }
+  for (const round of rounds) {
+    const text = textCarrier(round.thinking?.text);
+    if (text !== null) texts.push(asRedactable(text));
+  }
+  return texts;
+}
+
+/** `RawTextCarrier`: a non-empty string is text; the verified `[]` is absence. */
+function textCarrier(value: unknown): string | null {
+  return typeof value === "string" && value.length > 0 ? value : null;
 }
 
 function materializeSession(

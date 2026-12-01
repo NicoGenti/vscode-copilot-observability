@@ -43,6 +43,22 @@
  * message bodies remain forbidden in every egress path (DR-2)."
  *
  * An absent/empty title keeps the stable `untitled <hash8(session.id)>` label.
+ *
+ * Redaction amendment (card 009 Phase 3, user-approved 2026-12-02):
+ *
+ * "The user's own request content (`Request.content`: prompt, response entries
+ * including sub-agent turns, tool-call rounds and retained reasoning text) is
+ * emitted VERBATIM through this module for the same-user, local,
+ * loopback+authenticated display view (docs/content-display-policy.md). The
+ * DR-3 single-egress gate is unchanged — content adds volume through the same
+ * gate, it does not widen it. `redactText`, `redactTitle` and the
+ * identifier/title/location/username postures are untouched, and DR-2's log
+ * prohibition stays absolute."
+ *
+ * Content passes through a content-context allowance inside
+ * {@link sanitizeExportPayload} (mirroring the `inDiagnosticRecord` pattern):
+ * only a `content` subtree is verbatim; every other free-form string keeps the
+ * keyed placeholder posture.
  */
 
 import { createHmac, randomBytes } from "node:crypto";
@@ -236,6 +252,10 @@ export function redactRequest(request: Request): RedactedRequest {
             reasoningTokens: request.usage.reasoningTokens,
           },
     vote: request.vote,
+    // Display posture (card 009): content is emitted verbatim. The branded
+    // internal strings are compile-time only; the outbound type mirrors them as
+    // plain strings, so no raw identifier brand escapes with them.
+    content: request.content === null ? null : request.content,
   };
 }
 
@@ -348,7 +368,7 @@ function sanitizeValue(value: unknown): unknown {
   if (typeof value === "object" && value !== null) {
     const result: Record<string, unknown> = {};
     for (const [key, child] of Object.entries(value)) {
-      result[key] = sanitizeChild(key, child, false, false);
+      result[key] = sanitizeChild(key, child, false, false, false);
     }
     return result;
   }
@@ -360,8 +380,14 @@ function sanitizeChild(
   value: unknown,
   inDiagnosticRecord: boolean,
   inScanSummary: boolean,
+  inContentBlock: boolean,
 ): unknown {
   if (typeof value === "string") {
+    // Card 009 display posture: an entire `content` subtree is emitted
+    // verbatim for the same-user local view. Everything outside it keeps the
+    // v1 gate below, so this allowance cannot widen the title/location/user
+    // postures.
+    if (inContentBlock) return value;
     // The amendment's single exception: project folder paths are a configurable
     // redaction kind, verbatim only while the server explicitly enables them.
     if (key === "projectPath" && showProjectPathsEnabled) return value;
@@ -383,13 +409,20 @@ function sanitizeChild(
     const itemsAreDiagnostics = key === "diagnostics";
     const itemsAreScanSummaries = key === "scanDiagnostics";
     return value.map((item) =>
-      sanitizeChild(key, item, itemsAreDiagnostics, itemsAreScanSummaries),
+      sanitizeChild(key, item, itemsAreDiagnostics, itemsAreScanSummaries, inContentBlock),
     );
   }
   if (typeof value === "object" && value !== null) {
+    const opensContentBlock = key === "content";
     const result: Record<string, unknown> = {};
     for (const [childKey, child] of Object.entries(value)) {
-      result[childKey] = sanitizeChild(childKey, child, inDiagnosticRecord, inScanSummary);
+      result[childKey] = sanitizeChild(
+        childKey,
+        child,
+        inDiagnosticRecord,
+        inScanSummary,
+        inContentBlock || opensContentBlock,
+      );
     }
     return result;
   }

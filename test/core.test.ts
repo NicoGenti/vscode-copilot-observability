@@ -604,6 +604,7 @@ function filterRequest(
     waitMs: null,
     usage: null,
     vote: null,
+    content: null,
     ...overrides,
   };
 }
@@ -1309,8 +1310,6 @@ test("runs end-to-end on the committed fixtures without leaking fixture strings"
         "<synthetic location",
         "<synthetic requester",
         "<synthetic responder",
-        "<synthetic prompt",
-        "<synthetic response",
         "<synthetic future",
         "synthetic-agent",
       ]) {
@@ -1318,6 +1317,15 @@ test("runs end-to-end on the committed fixtures without leaking fixture strings"
       }
       // Titles are short user labels and now pass verbatim (2026-11-27).
     }
+    // Card 009 Phase 3: request content is retained for the display surface, so
+    // JSON carries prompt/response text by default. The Markdown/HTML report
+    // exporters still render metric sections only (content sections are Phase 6).
+    for (const output of outputs.slice(1)) {
+      for (const forbidden of ["<synthetic prompt", "<synthetic response"]) {
+        assert.equal(output.includes(forbidden), false, `report leaked ${forbidden}`);
+      }
+    }
+    assert.equal(outputs[0]?.includes("<synthetic prompt"), true, "JSON carries content by default");
     // JSON keeps the raw title; HTML/Markdown may escape angle brackets.
     assert.equal(outputs[0]?.includes("<synthetic title>"), true, "fixture titles are verbatim");
   } finally {
@@ -1866,7 +1874,18 @@ test("census-shaped Class B rows yield numeric Tokens and Wait end to end", asyn
     const outbound = view.sessions[0];
     assert.ok(outbound);
     assert.equal(outbound.tokenTotal, 480);
-    assert.equal(JSON.stringify(view).includes("<synthetic census"), false);
+    // Card 009 Phase 3: prompt text is retained for display and rides the JSON
+    // view by default; the location/username postures are unchanged.
+    const serialized = JSON.stringify(view);
+    assert.equal(serialized.includes("<synthetic census prompt"), true);
+    for (const forbidden of [
+      "<synthetic census location",
+      "<synthetic census requester",
+      "<synthetic census responder",
+      "synthetic-agent-census",
+    ]) {
+      assert.equal(serialized.includes(forbidden), false, `view leaked ${forbidden}`);
+    }
   } finally {
     await rm(tempRoot, { recursive: true, force: true });
   }
@@ -1925,6 +1944,7 @@ function redactedRequest(
     waitMs: 10,
     usage: null,
     vote: null,
+    content: null,
     ...overrides,
   };
 }
@@ -2391,7 +2411,7 @@ test("exports carry project paths, child ids and token totals in all three forma
   }
 });
 
-test("Markdown export leaves Windows project paths unescaped", () => {
+test("Markdown export escapes Windows project paths without altering them", () => {
   const originalSecret = getRedactionRunSecret();
   try {
     configureRedaction({ runSecret: "phase3-windows-path", showProjectPaths: true });
@@ -2415,8 +2435,15 @@ test("Markdown export leaves Windows project paths unescaped", () => {
       ],
     });
     const markdown = exportMarkdown(buildViewData(normalized, { generatedAt: FIXED_GENERATED_AT }));
-    assert.ok(markdown.includes("C:\\work\\windows-project"));
-    assert.equal(markdown.includes("C:\\\\work"), false, "backslashes must not double");
+    // Every table cell rides the shared markdownInline escaper (card 009
+    // polish), so a path separator doubles in the source and renders back as a
+    // single backslash; the resolved path itself is unchanged.
+    const pathCell = markdown.split("\n").find((line) => line.includes("windows-project"));
+    assert.ok(pathCell !== undefined, "the Sessions table carries the project path");
+    assert.ok(
+      pathCell.includes("C:\\\\work\\\\windows-project"),
+      "backslashes are escaped for Markdown, not dropped",
+    );
   } finally {
     configureRedaction({ runSecret: originalSecret, showProjectPaths: false });
   }

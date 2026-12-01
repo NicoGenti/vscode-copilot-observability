@@ -10,7 +10,7 @@ export * from "./types.ts";
 export { normalizeScan } from "./normalize.ts";
 export { runScan } from "./scan.ts";
 export type { RunScanOptions } from "./scan.ts";
-export type { MetricsSession } from "./metrics.ts";
+export type { MetricsRequest, MetricsSession } from "./metrics.ts";
 export { computeMetrics, computeSessionMetrics, computeSessionTokenTotals } from "./metrics.ts";
 export { NO_PROJECT_KEY, foldProjectPath, sessionProjectKey } from "./project.ts";
 // Canonical origin-store keys/labels (card 004 Phase 1). They are defined once in
@@ -53,4 +53,11 @@ export {
   sanitizeExportPayload,
 } from "./redact.ts";
 export type { RedactKind, RedactionConfig } from "./redact.ts";
-export { exportHtml, exportJson, exportMarkdown } from "./export.ts";
+export { escapeHtml, exportHtml, exportJson, exportMarkdown } from "./export.ts";
+export {
+  CONTENT_EXPORT_MAX_CHARS,
+  capExportContent,
+  composeExportDocument,
+  stripExportContent,
+} from "./export-content.ts";
+export type { ExportDocumentFormat } from "./export-content.ts";

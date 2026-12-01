@@ -6,10 +6,13 @@
  *   raw title, location, username or storage string is reachable from here;
  * - the function never reads the clock, never performs I/O and never consults
  *   `generatedAt`, so equal input renders byte-identical output;
- * - `Request` deliberately has no `message`/`response` field (DR-2), and this
- *   module only reads the numeric/structural fields, so prompt or response text
- *   cannot enter the digest by construction. The session title is deliberately
- *   not rendered either: the digest is evidence, not a transcript.
+ * - `RedactedRequest.content` exists since card 009 Phase 3 (the display
+ *   amendment), but this module never reads it: only the numeric/structural
+ *   fields are rendered, so prompt, response or reasoning text cannot enter the
+ *   digest by construction. The content policy for any future digest is
+ *   explicitly DEFERRED (docs/content-display-policy.md § 4); it stays
+ *   content-free. The session title is deliberately not rendered either: the
+ *   digest is evidence, not a transcript.
  *
  * The review prompt prepends fixed instructions only; it embeds no chat content
  * and no external URL (DR-4).
