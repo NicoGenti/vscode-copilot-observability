@@ -3,7 +3,8 @@
  * components so the ordering and usage rules are unit-testable.
  */
 
-import type { RedactedRequest, TokenUsage } from "./apiTypes.ts";
+import type { RedactedRequest, SessionMetrics, TokenUsage } from "./apiTypes.ts";
+import { formatPercent } from "./overview.ts";
 
 /** One rendered timeline row. */
 export interface TrajectoryRow {
@@ -195,4 +196,213 @@ export function pageBounds(total: number, pageSize: number, page: number): PageB
     hasPrev: current > 1,
     hasNext: current < pageCount,
   };
+}
+
+/* -------------------------------------------------- derived request metrics */
+
+/**
+ * Cache-hit ratio for one request: `cachedTokens / promptTokens`.
+ *
+ * Returns `null` when usage is missing, `promptTokens` is missing/non-positive,
+ * or would divide by zero, so the UI can render the em-dash placeholder.
+ * A missing `cachedTokens` value is treated as `0` rather than as a missing ratio.
+ */
+export function requestCacheRatio(usage: TokenUsage | null): number | null {
+  if (usage === null) return null;
+  const prompt = usage.promptTokens;
+  if (prompt === null || !Number.isFinite(prompt) || prompt <= 0) return null;
+  const cached = usage.cachedTokens ?? 0;
+  if (!Number.isFinite(cached)) return null;
+  return cached / prompt;
+}
+
+/** One decimal percentage (e.g. "25.0%"), or "—" for an absent ratio. */
+export function formatRequestCache(ratio: number | null): string {
+  return formatPercent(ratio);
+}
+
+/**
+ * Generation throughput for one request: `outputTokens` per second of
+ * generation time, where generation time = `totalElapsedMs - waitMs`.
+ *
+ * Returns `null` for missing usage, missing/non-finite timing, non-positive
+ * generation intervals, or missing `outputTokens`.
+ */
+export function requestThroughput(
+  usage: TokenUsage | null,
+  totalElapsedMs: number | null,
+  waitMs: number | null,
+): number | null {
+  if (usage === null) return null;
+  const output = usage.outputTokens;
+  if (output === null || !Number.isFinite(output)) return null;
+  if (totalElapsedMs === null || !Number.isFinite(totalElapsedMs)) return null;
+  if (waitMs === null || !Number.isFinite(waitMs)) return null;
+  const intervalMs = totalElapsedMs - waitMs;
+  if (intervalMs <= 0) return null;
+  return output / (intervalMs / 1000);
+}
+
+/** One decimal tokens-per-second (e.g. "50.0 t/s"), or "—" when null. */
+export function formatThroughput(tps: number | null): string {
+  if (tps === null || !Number.isFinite(tps)) return "—";
+  return `${tps.toFixed(1)} t/s`;
+}
+
+/* ----------------------------------------------------- derived session span */
+
+/**
+ * Prefer the payload's `firstRequestAt`, then fall back to the earliest finite
+ * request timestamp. Returns `null` when neither source is dated.
+ */
+export function sessionFirstRequestAt(
+  metrics: SessionMetrics | null | undefined,
+  requests: readonly RedactedRequest[],
+): number | null {
+  const payload = metrics?.firstRequestAt ?? null;
+  if (payload !== null && Number.isFinite(payload)) return payload;
+
+  let min: number | null = null;
+  for (const request of requests) {
+    const ts = request.timestamp;
+    if (ts !== null && Number.isFinite(ts)) {
+      if (min === null || ts < min) min = ts;
+    }
+  }
+  return min;
+}
+
+/**
+ * Prefer the payload's `lastRequestAt`, then fall back to the latest finite
+ * request timestamp. Returns `null` when neither source is dated.
+ */
+export function sessionLastRequestAt(
+  metrics: SessionMetrics | null | undefined,
+  requests: readonly RedactedRequest[],
+): number | null {
+  const payload = metrics?.lastRequestAt ?? null;
+  if (payload !== null && Number.isFinite(payload)) return payload;
+
+  let max: number | null = null;
+  for (const request of requests) {
+    const ts = request.timestamp;
+    if (ts !== null && Number.isFinite(ts)) {
+      if (max === null || ts > max) max = ts;
+    }
+  }
+  return max;
+}
+
+/* ------------------------------------------------ derived session p90 timing */
+
+/**
+ * Nearest-rank p90 of a sorted sample. One sample returns that sample; an empty
+ * sample returns `null`.
+ */
+function nearestRankP90(values: readonly number[]): number | null {
+  const n = values.length;
+  if (n === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const rank = Math.ceil(0.9 * n);
+  return sorted[Math.max(1, rank) - 1];
+}
+
+/**
+ * Prefer `metrics.timing.totalElapsed.p90Ms`; if missing/non-finite, compute
+ * nearest-rank p90 over finite request `timing.totalElapsedMs` values.
+ */
+export function sessionP90ElapsedMs(
+  metrics: SessionMetrics | null | undefined,
+  requests: readonly RedactedRequest[],
+): number | null {
+  const payload = metrics?.timing.totalElapsed.p90Ms ?? null;
+  if (payload !== null && Number.isFinite(payload)) return payload;
+
+  const values: number[] = [];
+  for (const request of requests) {
+    const value = request.timing.totalElapsedMs;
+    if (value !== null && Number.isFinite(value)) values.push(value);
+  }
+  return nearestRankP90(values);
+}
+
+/**
+ * Prefer `metrics.timing.waitMs.p90Ms`; if missing/non-finite, compute
+ * nearest-rank p90 over finite request `waitMs` values.
+ */
+export function sessionP90WaitMs(
+  metrics: SessionMetrics | null | undefined,
+  requests: readonly RedactedRequest[],
+): number | null {
+  const payload = metrics?.timing.waitMs.p90Ms ?? null;
+  if (payload !== null && Number.isFinite(payload)) return payload;
+
+  const values: number[] = [];
+  for (const request of requests) {
+    const value = request.waitMs;
+    if (value !== null && Number.isFinite(value)) values.push(value);
+  }
+  return nearestRankP90(values);
+}
+
+/* ---------------------------------------------------- per-model breakdown */
+
+/** One row of the per-model token breakdown. */
+export interface ModelTokenBreakdown {
+  modelId: string;
+  promptTokens: number | null;
+  outputTokens: number | null;
+  cachedTokens: number | null;
+  reasoningTokens: number | null;
+  totalTokens: number | null;
+}
+
+/** Alias so callers can refer to a single row by either name. */
+export type ModelTokenBreakdownItem = ModelTokenBreakdown;
+
+/**
+ * Group requests by raw `modelId` (empty id → `"unknown"`) and sum each token
+ * counter independently. Each field follows the same `sumCounter` semantics as
+ * {@link requestTokenBreakdown}: a counter reported by no request in the group
+ * stays `null`. Rows are sorted ascending by `modelId`.
+ */
+export function modelTokenBreakdown(
+  requests: readonly RedactedRequest[],
+): ModelTokenBreakdown[] {
+  const groups = new Map<string, RedactedRequest[]>();
+  for (const request of requests) {
+    const key = request.modelId.length === 0 ? "unknown" : request.modelId;
+    const existing = groups.get(key);
+    if (existing === undefined) {
+      groups.set(key, [request]);
+    } else {
+      existing.push(request);
+    }
+  }
+
+  const rows: ModelTokenBreakdown[] = [];
+  for (const [modelId, group] of groups) {
+    const usages = group
+      .map((request) => request.usage)
+      .filter((usage): usage is TokenUsage => usage !== null);
+
+    rows.push({
+      modelId,
+      promptTokens: sumCounter(usages.map((usage) => usage.promptTokens)),
+      outputTokens: sumCounter(usages.map((usage) => usage.outputTokens)),
+      cachedTokens: sumCounter(usages.map((usage) => usage.cachedTokens)),
+      reasoningTokens: sumCounter(usages.map((usage) => usage.reasoningTokens)),
+      totalTokens: sumCounter(group.map((request) => requestTokenTotal(request))),
+    });
+  }
+
+  rows.sort((a, b) => (a.modelId < b.modelId ? -1 : a.modelId > b.modelId ? 1 : 0));
+  return rows.filter(
+    (row) =>
+      row.promptTokens !== null ||
+      row.outputTokens !== null ||
+      row.cachedTokens !== null ||
+      row.reasoningTokens !== null ||
+      row.totalTokens !== null,
+  );
 }

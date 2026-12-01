@@ -28,10 +28,20 @@ import {
 } from "../lib/sessions.ts";
 import {
   buildTrajectory,
+  formatRequestCache,
+  formatThroughput,
+  modelTokenBreakdown,
+  requestCacheRatio,
+  requestThroughput,
   requestTokenBreakdown,
   requestTokenSum,
+  sessionFirstRequestAt,
+  sessionLastRequestAt,
+  sessionP90ElapsedMs,
+  sessionP90WaitMs,
   summarizeVotes,
   trajectoryIsScrollable,
+  type ModelTokenBreakdownItem,
   type TrajectoryRow,
 } from "../lib/trajectory.ts";
 import { ExportBar } from "./ExportBar.tsx";
@@ -182,6 +192,14 @@ function TrajectoryItem({ row }: { row: TrajectoryRow }) {
               <DetailField
                 label="Reasoning tokens"
                 value={formatTokens(usage?.reasoningTokens ?? null)}
+              />
+              <DetailField
+                label="Cache %"
+                value={formatRequestCache(requestCacheRatio(usage))}
+              />
+              <DetailField
+                label="Throughput"
+                value={formatThroughput(requestThroughput(usage, row.elapsedMs, row.waitMs))}
               />
               <DetailField label="Vote" value={formatVote(row.vote)} />
             </dl>
@@ -790,6 +808,26 @@ export function SessionTrajectory({
     () => requestTokenBreakdown(detail?.requests ?? []),
     [detail],
   );
+  const firstAt = useMemo(
+    () => sessionFirstRequestAt(detail?.metrics, detail?.requests ?? []),
+    [detail],
+  );
+  const lastAt = useMemo(
+    () => sessionLastRequestAt(detail?.metrics, detail?.requests ?? []),
+    [detail],
+  );
+  const p90Elapsed = useMemo(
+    () => sessionP90ElapsedMs(detail?.metrics, detail?.requests ?? []),
+    [detail],
+  );
+  const p90Wait = useMemo(
+    () => sessionP90WaitMs(detail?.metrics, detail?.requests ?? []),
+    [detail],
+  );
+  const modelBreakdown = useMemo(
+    () => modelTokenBreakdown(detail?.requests ?? []),
+    [detail],
+  );
 
   if (state.status === "loading") {
     return (
@@ -917,19 +955,58 @@ export function SessionTrajectory({
               {votes.up}↑ {votes.down}↓
             </p>
           </div>
+          <div className="glass-raised p-3">
+            <p className="text-xs uppercase tracking-wide text-ink-muted">First request</p>
+            <p className="mt-1 text-xl font-semibold text-ink">{formatTimestamp(firstAt)}</p>
+          </div>
+          <div className="glass-raised p-3">
+            <p className="text-xs uppercase tracking-wide text-ink-muted">Last request</p>
+            <p className="mt-1 text-xl font-semibold text-ink">{formatTimestamp(lastAt)}</p>
+          </div>
+          <div className="glass-raised p-3">
+            <p className="text-xs uppercase tracking-wide text-ink-muted">p90 elapsed</p>
+            <p className="mt-1 text-xl font-semibold text-ink">{formatDuration(p90Elapsed)}</p>
+          </div>
+          <div className="glass-raised p-3">
+            <p className="text-xs uppercase tracking-wide text-ink-muted">p90 wait</p>
+            <p className="mt-1 text-xl font-semibold text-ink">{formatDuration(p90Wait)}</p>
+          </div>
         </section>
       ) : null}
 
       {advanced ? (
-        <section
-          aria-label="Token distribution"
-          className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5"
-        >
-          <TokenMetricCard label="Prompt" value={tokenBreakdown.promptTokens} />
-          <TokenMetricCard label="Output" value={tokenBreakdown.outputTokens} />
-          <TokenMetricCard label="Cached" value={tokenBreakdown.cachedTokens} />
-          <TokenMetricCard label="Reasoning" value={tokenBreakdown.reasoningTokens} />
-          <TokenMetricCard label="Total" value={tokenBreakdown.totalTokens} />
+        <section aria-label="Token distribution">
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+            <TokenMetricCard label="Prompt" value={tokenBreakdown.promptTokens} />
+            <TokenMetricCard label="Output" value={tokenBreakdown.outputTokens} />
+            <TokenMetricCard label="Cached" value={tokenBreakdown.cachedTokens} />
+            <TokenMetricCard label="Reasoning" value={tokenBreakdown.reasoningTokens} />
+            <TokenMetricCard label="Total" value={tokenBreakdown.totalTokens} />
+          </div>
+          <div className="mt-3">
+            <p className="text-xs uppercase tracking-wide text-ink-muted">Per-model tokens</p>
+            {modelBreakdown.length === 0 ? (
+              <p className="mt-1 text-sm text-ink-muted">No token usage was recorded by model.</p>
+            ) : (
+              <ul className="mt-1 space-y-1">
+                {modelBreakdown.map((item: ModelTokenBreakdownItem) => (
+                  <li
+                    key={item.modelId}
+                    className="glass-raised p-2"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-ink-soft">{shortModel(item.modelId)}</span>
+                      <span className="text-xs text-ink-muted">
+                        {formatTokens(item.promptTokens)} prompt ·{" "}
+                        {formatTokens(item.outputTokens)} output ·{" "}
+                        {formatTokens(item.totalTokens)} total
+                      </span>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
         </section>
       ) : null}
 

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import type { RedactedRequest, TokenUsage } from "../src/web/lib/apiTypes.ts";
+import type { RedactedRequest, SessionMetrics, TokenUsage } from "../src/web/lib/apiTypes.ts";
 import {
   formatCount,
   formatDuration,
@@ -12,9 +12,18 @@ import {
 } from "../src/web/lib/format.ts";
 import {
   buildTrajectory,
+  formatRequestCache,
+  formatThroughput,
+  modelTokenBreakdown,
   pageBounds,
+  requestCacheRatio,
   requestTokenSum,
   requestTokenTotal,
+  requestThroughput,
+  sessionFirstRequestAt,
+  sessionLastRequestAt,
+  sessionP90ElapsedMs,
+  sessionP90WaitMs,
   sortRequestsByTime,
   summarizeVotes,
 } from "../src/web/lib/trajectory.ts";
@@ -41,6 +50,27 @@ function request(overrides: Partial<RedactedRequest> & { id: string }): Redacted
     vote: null,
     ...overrides,
   };
+}
+
+function sessionMetrics(overrides: Partial<SessionMetrics> = {}): SessionMetrics {
+  return {
+    sessionId: "session-1",
+    requestCount: 0,
+    modelIds: [],
+    hasTokenUsage: false,
+    usage: null,
+    tokenTotal: null,
+    timing: {
+      totalElapsed: { count: 0, medianMs: null, p90Ms: null },
+      waitMs: { count: 0, medianMs: null, p90Ms: null },
+    },
+    models: [],
+    daily: [],
+    activeDays: 0,
+    firstRequestAt: null,
+    lastRequestAt: null,
+    ...overrides,
+  } as SessionMetrics;
 }
 
 /* ------------------------------------------------------------------ formatting */
@@ -183,4 +213,206 @@ test("pageBounds clamps an out-of-range page", () => {
   assert.equal(pageBounds(60, 50, 9).page, 2);
   assert.equal(pageBounds(60, 50, -4).page, 1);
   assert.equal(pageBounds(60, 0, 1).pageCount, 2);
+});
+
+
+/* ------------------------------------------------------------------ derived request metrics */
+
+test("requestCacheRatio returns null for invalid or missing usage", () => {
+  assert.equal(requestCacheRatio(null), null);
+  assert.equal(requestCacheRatio(usage({ promptTokens: null })), null);
+  assert.equal(requestCacheRatio(usage({ promptTokens: 0 })), null);
+  assert.equal(requestCacheRatio(usage({ promptTokens: -10, cachedTokens: 5 })), null);
+});
+
+test("requestCacheRatio treats missing cachedTokens as zero and computes genuine ratios", () => {
+  assert.equal(requestCacheRatio(usage({ promptTokens: 10 })), 0);
+  assert.equal(requestCacheRatio(usage({ promptTokens: 200, cachedTokens: 50 })), 0.25);
+});
+
+test("formatRequestCache delegates to formatPercent with em-dash fallback", () => {
+  assert.equal(formatRequestCache(null), "—");
+  assert.equal(formatRequestCache(0.25), "25.0%");
+  assert.equal(formatRequestCache(0), "0.0%");
+});
+
+test("requestThroughput returns null when inputs are missing or the interval is non-positive", () => {
+  assert.equal(requestThroughput(null, 1000, 200), null);
+  assert.equal(requestThroughput(usage({ outputTokens: 100 }), null, 200), null);
+  assert.equal(requestThroughput(usage({ outputTokens: 100 }), 1000, null), null);
+  assert.equal(requestThroughput(usage({ outputTokens: 100 }), Number.NaN, 200), null);
+  assert.equal(requestThroughput(usage({ outputTokens: 100 }), 1000, Number.NaN), null);
+  assert.equal(requestThroughput(usage({ outputTokens: null }), 1000, 200), null);
+  assert.equal(requestThroughput(usage({ outputTokens: 100 }), 500, 500), null);
+  assert.equal(requestThroughput(usage({ outputTokens: 100 }), 400, 500), null);
+});
+
+test("requestThroughput returns exact tokens per second for normal inputs", () => {
+  assert.equal(requestThroughput(usage({ outputTokens: 100 }), 2500, 500), 50);
+  assert.equal(requestThroughput(usage({ outputTokens: 1 }), 1000, 0), 1);
+});
+
+test("formatThroughput renders one decimal t/s or em dash", () => {
+  assert.equal(formatThroughput(null), "—");
+  assert.equal(formatThroughput(50), "50.0 t/s");
+  assert.equal(formatThroughput(1.234), "1.2 t/s");
+});
+
+/* ------------------------------------------------------------------ derived session span */
+
+test("sessionFirstRequestAt prefers payload and falls back to dated requests", () => {
+  const requests = [
+    request({ id: "a", timestamp: 100 }),
+    request({ id: "b", timestamp: 50 }),
+  ];
+  assert.equal(sessionFirstRequestAt(sessionMetrics({ firstRequestAt: 25 }), requests), 25);
+  assert.equal(sessionFirstRequestAt(sessionMetrics({ firstRequestAt: null }), requests), 50);
+  assert.equal(sessionFirstRequestAt(undefined, requests), 50);
+});
+
+test("sessionLastRequestAt prefers payload and falls back to dated requests", () => {
+  const requests = [
+    request({ id: "a", timestamp: 100 }),
+    request({ id: "b", timestamp: 50 }),
+  ];
+  assert.equal(sessionLastRequestAt(sessionMetrics({ lastRequestAt: 200 }), requests), 200);
+  assert.equal(sessionLastRequestAt(null, requests), 100);
+});
+
+test("session span returns null when every request timestamp is absent", () => {
+  const requests = [request({ id: "a" }), request({ id: "b" })];
+  assert.equal(sessionFirstRequestAt(null, requests), null);
+  assert.equal(sessionLastRequestAt(null, requests), null);
+});
+
+/* ------------------------------------------------------------------ derived session p90 */
+
+test("sessionP90ElapsedMs prefers payload and falls back to nearest-rank", () => {
+  const metrics = sessionMetrics({
+    timing: {
+      totalElapsed: { count: 10, medianMs: 50, p90Ms: 99 },
+      waitMs: { count: 0, medianMs: null, p90Ms: null },
+    },
+  });
+  const requests = Array.from({ length: 10 }, (_, i) =>
+    request({
+      id: `r${i}`,
+      timing: { firstProgressMs: null, totalElapsedMs: (i + 1) * 10 },
+    }),
+  );
+  assert.equal(sessionP90ElapsedMs(metrics, requests), 99);
+  assert.equal(sessionP90ElapsedMs(sessionMetrics(), requests), 90);
+  assert.equal(sessionP90ElapsedMs(sessionMetrics(), []), null);
+  assert.equal(
+    sessionP90ElapsedMs(
+      sessionMetrics(),
+      [request({ id: "only", timing: { firstProgressMs: null, totalElapsedMs: 123 } })],
+    ),
+    123,
+  );
+});
+
+test("sessionP90WaitMs prefers payload and falls back to nearest-rank", () => {
+  const metrics = sessionMetrics({
+    timing: {
+      totalElapsed: { count: 0, medianMs: null, p90Ms: null },
+      waitMs: { count: 5, medianMs: 30, p90Ms: 80 },
+    },
+  });
+  const requests = Array.from({ length: 5 }, (_, i) =>
+    request({ id: `r${i}`, waitMs: (i + 1) * 10 }),
+  );
+  assert.equal(sessionP90WaitMs(metrics, requests), 80);
+  assert.equal(sessionP90WaitMs(sessionMetrics(), requests), 50);
+  assert.equal(sessionP90WaitMs(sessionMetrics(), []), null);
+  assert.equal(sessionP90WaitMs(sessionMetrics(), [request({ id: "only", waitMs: 77 })]), 77);
+});
+
+/* ------------------------------------------------------------------ per-model token breakdown */
+
+test("modelTokenBreakdown groups, sums, and sorts by raw modelId", () => {
+  const requests = [
+    request({
+      id: "a",
+      modelId: "gpt-4o",
+      usage: usage({ promptTokens: 10, outputTokens: 5, totalTokens: 15 }),
+    }),
+    request({
+      id: "b",
+      modelId: "claude",
+      usage: usage({ promptTokens: 20, outputTokens: 10, totalTokens: 30 }),
+    }),
+    request({
+      id: "c",
+      modelId: "gpt-4o",
+      usage: usage({ promptTokens: 5, outputTokens: 5, totalTokens: 10 }),
+    }),
+  ];
+  const rows = modelTokenBreakdown(requests);
+  assert.deepEqual(rows.map((r) => r.modelId), ["claude", "gpt-4o"]);
+  const gpt = rows.find((r) => r.modelId === "gpt-4o");
+  assert.equal(gpt?.promptTokens, 15);
+  assert.equal(gpt?.outputTokens, 10);
+  assert.equal(gpt?.totalTokens, 25);
+});
+
+test("modelTokenBreakdown maps empty modelId to unknown and excludes null usage", () => {
+  const requests = [
+    request({
+      id: "a",
+      modelId: "",
+      usage: usage({ promptTokens: 7, outputTokens: 3 }),
+    }),
+    request({ id: "b", modelId: "gpt-4o", usage: null }),
+    request({
+      id: "c",
+      modelId: "gpt-4o",
+      usage: usage({ promptTokens: 2, outputTokens: 1 }),
+    }),
+  ];
+  const rows = modelTokenBreakdown(requests);
+  assert.equal(rows.length, 2);
+  const unknown = rows.find((r) => r.modelId === "unknown");
+  assert.equal(unknown?.promptTokens, 7);
+  const gpt = rows.find((r) => r.modelId === "gpt-4o");
+  assert.equal(gpt?.promptTokens, 2);
+  assert.equal(gpt?.outputTokens, 1);
+});
+
+/* ----------------------------------------------------- GREEN review polish L1 */
+
+test("requestCacheRatio treats non-finite cachedTokens as invalid input", () => {
+  assert.equal(
+    requestCacheRatio(usage({ promptTokens: 10, cachedTokens: Number.POSITIVE_INFINITY })),
+    null,
+  );
+  assert.equal(requestCacheRatio(usage({ promptTokens: 10, cachedTokens: Number.NaN })), null);
+  assert.equal(formatRequestCache(null), "—");
+});
+
+/* ----------------------------------------------------- GREEN review polish L2 */
+
+test("modelTokenBreakdown drops rows whose every counter is null", () => {
+  assert.deepEqual(
+    modelTokenBreakdown([
+      request({ id: "only-null", modelId: "empty-model", usage: usage() }),
+    ]),
+    [],
+  );
+
+  const partial = modelTokenBreakdown([
+    request({ id: "keep", modelId: "has-cached", usage: usage({ cachedTokens: 1 }) }),
+  ]);
+  assert.equal(partial.length, 1);
+  assert.equal(partial[0]?.modelId, "has-cached");
+  assert.equal(partial[0]?.cachedTokens, 1);
+
+  const mixed = modelTokenBreakdown([
+    request({ id: "drop", modelId: "all-null", usage: usage() }),
+    request({ id: "keep", modelId: "has-cached", usage: usage({ cachedTokens: 7 }) }),
+  ]);
+  assert.deepEqual(
+    mixed.map((r) => r.modelId),
+    ["has-cached"],
+  );
 });

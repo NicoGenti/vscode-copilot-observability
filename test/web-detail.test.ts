@@ -338,6 +338,78 @@ test("SessionTrajectory discloses every request metadata field per row (R10)", a
   assert.ok(source.includes("formatDuration(row.firstProgressMs)"));
 });
 
+test("SessionTrajectory surfaces Cache % and Throughput inside the request disclosure (Phase 2)", async () => {
+  const source = await readFile(
+    join(WEB_ROOT, "components", "SessionTrajectory.tsx"),
+    "utf8",
+  );
+
+  // Anchor inside the rendered disclosure region so import lines cannot satisfy the match.
+  const marker = "aria-label={`Request ${row.index} details`}";
+  const regionStart = source.indexOf(marker);
+  assert.notEqual(regionStart, -1, "disclosure region marker missing");
+  const region = source.slice(regionStart);
+
+  assert.ok(region.includes('label="Cache %"'), "Cache % field missing from disclosure");
+  assert.ok(region.includes('label="Throughput"'), "Throughput field missing from disclosure");
+  assert.ok(region.includes("formatRequestCache"), "formatRequestCache not used at render site");
+  assert.ok(region.includes("requestCacheRatio"), "requestCacheRatio not used at render site");
+  assert.ok(region.includes("formatThroughput"), "formatThroughput not used at render site");
+  assert.ok(region.includes("requestThroughput"), "requestThroughput not used at render site");
+});
+
+test("SessionTrajectory surfaces session span, p90 timing, and per-model token breakdown in Advanced summary (Phase 3)", async () => {
+  const source = await readFile(
+    join(WEB_ROOT, "components", "SessionTrajectory.tsx"),
+    "utf8",
+  );
+
+  // Helpers must be imported and computed near the existing token memos.
+  for (const name of [
+    "sessionFirstRequestAt",
+    "sessionLastRequestAt",
+    "sessionP90ElapsedMs",
+    "sessionP90WaitMs",
+    "modelTokenBreakdown",
+    "ModelTokenBreakdownItem",
+  ]) {
+    assert.ok(source.includes(name), `${name} missing from component source`);
+  }
+
+  // Advanced summary grid gains first/last/p90 cards.
+  const summaryMarker = 'aria-label="Session summary"';
+  const summaryStart = source.indexOf(summaryMarker);
+  assert.notEqual(summaryStart, -1, "Session summary marker missing");
+  const summaryRegion = source.slice(summaryStart);
+  for (const label of ["First request", "Last request", "p90 elapsed", "p90 wait"]) {
+    assert.ok(summaryRegion.includes(`>${label}<`), `missing summary card ${label}`);
+  }
+  assert.ok(summaryRegion.includes("formatTimestamp(firstAt)"));
+  assert.ok(summaryRegion.includes("formatTimestamp(lastAt)"));
+  assert.ok(summaryRegion.includes("formatDuration(p90Elapsed)"));
+  assert.ok(summaryRegion.includes("formatDuration(p90Wait)"));
+
+  // Per-model breakdown lives under the token-distribution grid.
+  const tokenMarker = 'aria-label="Token distribution"';
+  const tokenStart = source.indexOf(tokenMarker);
+  assert.notEqual(tokenStart, -1, "Token distribution marker missing");
+  const tokenRegion = source.slice(tokenStart);
+  assert.ok(tokenRegion.includes("Per-model tokens"));
+  assert.ok(tokenRegion.includes("shortModel(item.modelId)"));
+  assert.ok(tokenRegion.includes("formatTokens(item.promptTokens)"));
+  assert.ok(tokenRegion.includes("formatTokens(item.outputTokens)"));
+  assert.ok(tokenRegion.includes("formatTokens(item.totalTokens)"));
+  assert.ok(tokenRegion.includes("No token usage was recorded by model."));
+
+  // Phase 3 render sites reuse existing theme tokens; no raw color literals.
+  const combined = summaryRegion + tokenRegion;
+  assert.equal(
+    /#[0-9a-fA-F]{3,8}\b|rgb\(|rgba\(|hsl\(|hsla\(/.test(combined),
+    false,
+    "raw color literal found in Phase 3 render regions",
+  );
+});
+
 test("SessionTrajectory adds the sessionId row and the mirror-labelled store (R7)", async () => {
   const source = await readFile(
     join(WEB_ROOT, "components", "SessionTrajectory.tsx"),
