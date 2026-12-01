@@ -2,6 +2,7 @@ import { useEffect, useId, useMemo, useState, type FormEvent } from "react";
 
 import type { ApiClient } from "../lib/api.ts";
 import type {
+  ContentPreview,
   DigestResponse,
   GuardrailBudget,
   GuardrailRow,
@@ -47,6 +48,7 @@ import {
   type TrajectoryRow,
 } from "../lib/trajectory.ts";
 import { ExportBar } from "./ExportBar.tsx";
+import { RequestContentSection } from "./RequestContent.tsx";
 import { SessionCharts } from "./SessionCharts.tsx";
 import { Toast } from "./Toast.tsx";
 
@@ -109,11 +111,21 @@ function DetailField({
 /**
  * One trajectory row plus its per-request disclosure (R10). The summary keeps
  * the existing compact display; the panel renders every `RedactedRequest`
- * metadata field (no chat content exists in the API) with the shared formatters
- * and em-dash fallbacks. Disclosure state is local, so several rows can stay
- * open at once.
+ * metadata field with the shared formatters and em-dash fallbacks, then the
+ * card 009 content section (inert text; hidden when the setting is OFF).
+ * Disclosure state is local, so several rows can stay open at once.
  */
-function TrajectoryItem({ row }: { row: TrajectoryRow }) {
+function TrajectoryItem({
+  row,
+  client,
+  content,
+  showContent,
+}: {
+  row: TrajectoryRow;
+  client: ApiClient;
+  content: ContentPreview | null;
+  showContent: boolean;
+}) {
   const iso = timestampIso(row.timestamp);
   const detailsId = useId();
   const [open, setOpen] = useState(false);
@@ -222,6 +234,13 @@ function TrajectoryItem({ row }: { row: TrajectoryRow }) {
                 No token usage was recorded for this request.
               </p>
             ) : null}
+            <RequestContentSection
+              client={client}
+              sessionId={row.sessionId}
+              requestId={row.id}
+              content={content}
+              show={showContent}
+            />
           </div>
         ) : null}
       </div>
@@ -789,6 +808,9 @@ export function SessionTrajectory({
 }: SessionTrajectoryProps) {
   const childrenPrefix = useId();
   const densityStore = useMemo(() => createDetailDensityPreferenceStore(), []);
+  // Read at mount: App remounts this view after a settings save, so the toggle
+  // applies on Save. OFF also makes `client.session()` omit `?content=1`.
+  const showContent = useMemo(() => getSettings().showContent, []);
   const [density, setDensity] = useState<DetailDensity>(() => densityStore.read());
   const [reloadKey, setReloadKey] = useState(0);
   const [childrenOpen, setChildrenOpen] = useState(false);
@@ -816,6 +838,13 @@ export function SessionTrajectory({
 
   const detail = state.detail;
   const rows = useMemo(() => buildTrajectory(detail?.requests ?? []), [detail]);
+  const contentByRequest = useMemo(() => {
+    const map = new Map<string, ContentPreview | null>();
+    for (const request of detail?.requests ?? []) {
+      map.set(request.id, request.content ?? null);
+    }
+    return map;
+  }, [detail]);
   const votes = useMemo(() => summarizeVotes(detail?.requests ?? []), [detail]);
   const tokens = useMemo(() => requestTokenSum(detail?.requests ?? []), [detail]);
   const tokenBreakdown = useMemo(
@@ -1145,7 +1174,13 @@ export function SessionTrajectory({
           >
             <ol className="mt-1">
               {rows.map((row) => (
-                <TrajectoryItem key={`${row.id}-${row.index}`} row={row} />
+                <TrajectoryItem
+                  key={`${row.id}-${row.index}`}
+                  row={row}
+                  client={client}
+                  content={contentByRequest.get(row.id) ?? null}
+                  showContent={showContent}
+                />
               ))}
             </ol>
           </div>

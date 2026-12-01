@@ -14,10 +14,13 @@
  *
  * This module is deliberately DOM-free at import time so `node:test` can load
  * it: the default navigation resolves `globalThis.location` lazily and only
- * when a request actually returns 401. It imports only local type modules.
+ * when a request actually returns 401. It imports local type modules plus the
+ * storage-backed settings reader (also DOM-free at import time) that decides the
+ * card 009 `?content=1` detail opt-in.
  */
 
 import type {
+  ContentPart,
   DigestResponse,
   ExportRequest,
   ExportResponse,
@@ -29,6 +32,7 @@ import type {
   MetricsQuery,
   MetricsResponse,
   RecommendationsResponse,
+  RequestContentPage,
   RescanResponse,
   SessionDetail,
   SessionsPage,
@@ -37,6 +41,7 @@ import type {
   StoreSummary,
   StoresResponse,
 } from "./apiTypes.ts";
+import { getSettings } from "./settings.ts";
 
 /** Path the client sends a user to when a request is unauthenticated. */
 export const LOGIN_PATH = "/login";
@@ -61,8 +66,18 @@ export interface ApiClient {
   health(): Promise<HealthResponse>;
   /** One page of redacted sessions (server-side sorting/filtering). */
   sessions(query?: SessionsQuery): Promise<SessionsPage>;
-  /** One redacted session plus its redacted requests and metrics. */
-  session(id: string): Promise<SessionDetail>;
+  /**
+   * One redacted session plus its redacted requests and metrics.
+   * `content` defaults to the persisted `showContent` setting, so the detail
+   * fetch carries `?content=1` only when chat content is enabled (card 009).
+   */
+  session(id: string, options?: SessionDetailOptions): Promise<SessionDetail>;
+  /** One page of a single retained text carrier (card 009 char paging). */
+  requestContent(
+    sessionId: string,
+    requestId: string,
+    query?: RequestContentQuery,
+  ): Promise<RequestContentPage>;
   /** Advisory recommendations derived from one session's metrics. */
   recommendations(id: string): Promise<RecommendationsResponse>;
   /** Advisory guardrail evaluation for one session and supplied budgets. */
@@ -172,9 +187,57 @@ export function groupsPath(query: GroupsQuery = {}): string {
     : `/api/groups?store=${encodeURIComponent(store)}`;
 }
 
-/** Encode one session id into its detail path. */
-export function sessionPath(id: string): string {
-  return `/api/sessions/${encodeURIComponent(id)}`;
+/** Detail-route options; `content` selects the card 009 preview opt-in. */
+export interface SessionDetailOptions {
+  /** `true` adds `?content=1`; omitted means the persisted setting. */
+  content?: boolean;
+}
+
+/**
+ * Encode one session id into its detail path. `includeContent` appends the
+ * explicit `?content=1` opt-in; the bare path stays byte-identical to the
+ * pre-card-009 route.
+ */
+export function sessionPath(id: string, includeContent = false): string {
+  const base = `/api/sessions/${encodeURIComponent(id)}`;
+  return includeContent ? `${base}?content=1` : base;
+}
+
+/** Query for the paged content sub-route (card 009 Phase 4 contract). */
+export interface RequestContentQuery {
+  /** Text carrier; the server defaults to `prompt`. */
+  part?: ContentPart;
+  /** Carrier index (response entry or round); the prompt carrier uses 0. */
+  index?: number;
+  /** Char offset; the server clamps to the retained length. */
+  offset?: number;
+  /** Char limit; the server clamps to `CONTENT_PAGE_CHARS_MAX`. */
+  limit?: number;
+}
+
+/**
+ * Build `GET /api/sessions/:id/requests/:requestId/content` with the paging
+ * cursor. Invalid/non-finite values are omitted so the server applies its own
+ * defaults; `0` is valid for `index`/`offset` and is kept.
+ */
+export function requestContentPath(
+  sessionId: string,
+  requestId: string,
+  query: RequestContentQuery = {},
+): string {
+  const params: string[] = [];
+  if (query.part !== undefined) params.push(`part=${encodeURIComponent(query.part)}`);
+  if (query.index !== undefined && Number.isFinite(query.index) && query.index >= 0) {
+    params.push(`index=${Math.trunc(query.index)}`);
+  }
+  if (query.offset !== undefined && Number.isFinite(query.offset) && query.offset >= 0) {
+    params.push(`offset=${Math.trunc(query.offset)}`);
+  }
+  if (query.limit !== undefined && Number.isFinite(query.limit) && query.limit >= 1) {
+    params.push(`limit=${Math.trunc(query.limit)}`);
+  }
+  const base = `${sessionPath(sessionId)}/requests/${encodeURIComponent(requestId)}/content`;
+  return params.length === 0 ? base : `${base}?${params.join("&")}`;
 }
 
 /** `DigestQuery` options: `prompt` asks the server for the review prompt too. */
@@ -338,8 +401,12 @@ export function createApiClient(config: ApiClientConfig = {}): ApiClient {
     sessions(query: SessionsQuery = {}) {
       return get<SessionsPage>(sessionsPath(query));
     },
-    session(id: string) {
-      return get<SessionDetail>(sessionPath(id));
+    session(id: string, options: SessionDetailOptions = {}) {
+      const includeContent = options.content ?? getSettings().showContent;
+      return get<SessionDetail>(sessionPath(id, includeContent));
+    },
+    requestContent(sessionId: string, requestId: string, query: RequestContentQuery = {}) {
+      return get<RequestContentPage>(requestContentPath(sessionId, requestId, query));
     },
     recommendations(id: string) {
       return get<RecommendationsResponse>(recommendationsPath(id));

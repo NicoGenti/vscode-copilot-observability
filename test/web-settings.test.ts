@@ -64,7 +64,10 @@ test("guardrail defaults mirror core and stay frozen-safe", () => {
     requestCount: 200,
     waitP90: 30_000,
   });
-  assert.deepEqual(DEFAULT_SETTINGS, { guardrails: { ...DEFAULT_GUARDRAIL_THRESHOLDS } });
+  assert.deepEqual(DEFAULT_SETTINGS, {
+    guardrails: { ...DEFAULT_GUARDRAIL_THRESHOLDS },
+    showContent: true,
+  });
 
   const copy = defaultSettings();
   copy.guardrails.tokensTotal = 1;
@@ -150,10 +153,11 @@ test("parseSettings tolerates missing and corrupt JSON", () => {
 test("serializeSettings is deterministic and validated", () => {
   const serialized = serializeSettings({
     guardrails: { ...DEFAULT_GUARDRAIL_THRESHOLDS, requestCount: -5 },
+    showContent: true,
   });
   assert.equal(
     serialized,
-    JSON.stringify({ guardrails: { ...DEFAULT_GUARDRAIL_THRESHOLDS } }),
+    JSON.stringify({ guardrails: { ...DEFAULT_GUARDRAIL_THRESHOLDS }, showContent: true }),
   );
 });
 
@@ -169,6 +173,7 @@ test("settings round-trip through storage under vco.settings", () => {
   assert.equal(saved.guardrails.waitP90, 500);
   assert.deepEqual(JSON.parse(storage.items.get(SETTINGS_STORAGE_KEY) ?? "{}"), {
     guardrails: { ...DEFAULT_GUARDRAIL_THRESHOLDS, waitP90: 500 },
+    showContent: true,
   });
   assert.equal(createSettingsStore(storage).read().guardrails.waitP90, 500);
 });

@@ -1,0 +1,515 @@
+import assert from "node:assert/strict";
+import { readdir, readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import type {
+  ContentPart as ServerContentPart,
+  ContentPreview as ServerContentPreview,
+  ContentPromptPartPreview as ServerContentPromptPartPreview,
+  ContentResponseEntryPreview as ServerContentResponseEntryPreview,
+  ContentRoundPreview as ServerContentRoundPreview,
+  ContentTextPreview as ServerContentTextPreview,
+  ContentToolCallPreview as ServerContentToolCallPreview,
+  ExportContentMode as ServerExportContentMode,
+  RequestContentPage as ServerRequestContentPage,
+} from "../src/server/routes.ts";
+import type {
+  ContentPart,
+  ContentPreview,
+  ContentPromptPartPreview,
+  ContentResponseEntryPreview,
+  ContentRoundPreview,
+  ContentTextPreview,
+  ContentToolCallPreview,
+  ExportContent,
+  RequestContentPage,
+} from "../src/web/lib/apiTypes.ts";
+import {
+  createApiClient,
+  requestContentPath,
+  sessionPath,
+  type FetchLike,
+} from "../src/web/lib/api.ts";
+import type { StorageLike } from "../src/web/lib/sessions.ts";
+import {
+  createSettingsStore,
+  DEFAULT_SETTINGS,
+  defaultSettings,
+  normalizeSettings,
+  parseSettings,
+  serializeSettings,
+  SETTINGS_STORAGE_KEY,
+} from "../src/web/lib/settings.ts";
+import {
+  appendContentPage,
+  bodyTextOrPlaceholder,
+  charCountLabel,
+  classifyResponseEntry,
+  entriesCountLabel,
+  hasPreviewText,
+  isTechnicalKind,
+  nextContentCursor,
+  prettyJsonText,
+  TECHNICAL_ENTRY_KINDS,
+  technicalTextOrPlaceholder,
+  truncationLabel,
+} from "../src/web/lib/content.ts";
+
+/**
+ * Card 009 Phase 5: the web content view consumes the Phase 4 wire contract.
+ *
+ * Covers the mirror drift pins, the default-ON settings toggle (OFF suppresses
+ * the `?content=1` fetch), the DR-11 honesty lines, cursor paging append and the
+ * static inert-text guard. DOM-free, like the other `web-*` suites: rendering
+ * contracts are asserted against the component source and shared pure helpers.
+ */
+
+const WEB_ROOT = fileURLToPath(new URL("../src/web/", import.meta.url));
+const SERVER_ROUTES_PATH = fileURLToPath(new URL("../src/server/routes.ts", import.meta.url));
+const WEB_API_TYPES_PATH = join(WEB_ROOT, "lib", "apiTypes.ts");
+
+class MemoryStorage implements StorageLike {
+  readonly items = new Map<string, string>();
+
+  getItem(key: string): string | null {
+    return this.items.get(key) ?? null;
+  }
+
+  setItem(key: string, value: string): void {
+    this.items.set(key, value);
+  }
+}
+
+interface RecordedCall {
+  input: string;
+  init: RequestInit | undefined;
+}
+
+function harness(respond: (call: RecordedCall) => Response): {
+  calls: RecordedCall[];
+  fetch: FetchLike;
+} {
+  const calls: RecordedCall[] = [];
+  const fetchImpl: FetchLike = async (input, init) => {
+    const call = { input, init };
+    calls.push(call);
+    return respond(call);
+  };
+  return { calls, fetch: fetchImpl };
+}
+
+function json(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+function textPreview(text: string, truncated = false, totalChars = text.length): ContentTextPreview {
+  return { text, totalChars, truncated };
+}
+
+/* ------------------------------------------------- mirror drift pins (009) */
+
+// Compile-time pins: a field/type change on either side fails `tsc`. Each pair
+// must stay structurally assignable in BOTH directions (no extra, no missing).
+const _webTextToServer: ServerContentTextPreview = {} as ContentTextPreview;
+const _serverTextToWeb: ContentTextPreview = {} as ServerContentTextPreview;
+const _webPartToServer: ServerContentPromptPartPreview = {} as ContentPromptPartPreview;
+const _serverPartToWeb: ContentPromptPartPreview = {} as ServerContentPromptPartPreview;
+const _webEntryToServer: ServerContentResponseEntryPreview = {} as ContentResponseEntryPreview;
+const _serverEntryToWeb: ContentResponseEntryPreview = {} as ServerContentResponseEntryPreview;
+const _webToolCallToServer: ServerContentToolCallPreview = {} as ContentToolCallPreview;
+const _serverToolCallToWeb: ContentToolCallPreview = {} as ServerContentToolCallPreview;
+const _webRoundToServer: ServerContentRoundPreview = {} as ContentRoundPreview;
+const _serverRoundToWeb: ContentRoundPreview = {} as ServerContentRoundPreview;
+const _webPreviewToServer: ServerContentPreview = {} as ContentPreview;
+const _serverPreviewToWeb: ContentPreview = {} as ServerContentPreview;
+const _webPageToServer: ServerRequestContentPage = {} as RequestContentPage;
+const _serverPageToWeb: RequestContentPage = {} as ServerRequestContentPage;
+const _webContentPartToServer: ServerContentPart = "prompt" as ContentPart;
+const _serverContentPartToWeb: ContentPart = "prompt" as ServerContentPart;
+
+/** Field names (and `?` optionality) of one exported interface, in order. */
+function interfaceFields(source: string, name: string): string[] {
+  const match = new RegExp("export interface " + name + " \\{([\\s\\S]*?)\\n\\}").exec(
+    source,
+  );
+  assert.ok(match !== null, "interface " + name + " not found");
+  return [...(match[1] ?? "").matchAll(/^\s*(\w+)(\??):/gm)].map(
+    (field) => (field[1] ?? "") + (field[2] ?? ""),
+  );
+}
+
+test("the web content mirror matches every Phase 4 wire interface (drift)", async () => {
+  const server = await readFile(SERVER_ROUTES_PATH, "utf8");
+  const web = await readFile(WEB_API_TYPES_PATH, "utf8");
+
+  for (const name of [
+    "ContentTextPreview",
+    "ContentPromptPartPreview",
+    "ContentResponseEntryPreview",
+    "ContentToolCallPreview",
+    "ContentRoundPreview",
+    "ContentPreview",
+    "RequestContentPage",
+  ]) {
+    assert.deepEqual(
+      interfaceFields(web, name),
+      interfaceFields(server, name),
+      name + " must mirror src/server/routes.ts field for field",
+    );
+  }
+
+  const partUnion = (source: string): string[] => {
+    const match = /export type ContentPart =([\s\S]*?);/.exec(source);
+    assert.ok(match !== null, "ContentPart union must stay discoverable");
+    return [...(match[1] ?? "").matchAll(/"([a-z]+)"/g)].map((item) => item[1] ?? "");
+  };
+  assert.deepEqual(partUnion(web), partUnion(server));
+  assert.deepEqual(partUnion(web), ["prompt", "response", "invocation", "round"]);
+
+  // The detail row's opt-in field is optional in the mirror (default payload
+  // omits it entirely).
+  assert.match(web, /content\?: ContentPreview \| null;/u);
+});
+
+/* ------------------------------------------------ showContent setting (009) */
+
+test("showContent defaults ON and only a stored boolean is honoured", () => {
+  assert.equal(DEFAULT_SETTINGS.showContent, true);
+  assert.equal(defaultSettings().showContent, true);
+  assert.equal(normalizeSettings({}).showContent, true);
+  assert.equal(normalizeSettings({ showContent: false }).showContent, false);
+  assert.equal(normalizeSettings({ showContent: true }).showContent, true);
+
+  for (const hostile of ["false", 0, 1, null, {}, []]) {
+    assert.equal(
+      normalizeSettings({ showContent: hostile }).showContent,
+      true,
+      "corrupt values resolve to the ON default",
+    );
+  }
+
+  assert.equal(parseSettings("not json").showContent, true);
+  assert.equal(serializeSettings({ ...defaultSettings(), showContent: false }), JSON.stringify({
+    guardrails: { ...DEFAULT_SETTINGS.guardrails },
+    showContent: false,
+  }));
+});
+
+test("the settings store round-trips showContent and defaults corrupt storage to ON", () => {
+  const storage = new MemoryStorage();
+  const store = createSettingsStore(storage);
+
+  assert.equal(store.read().showContent, true);
+  const saved = store.write({ ...store.read(), showContent: false });
+  assert.equal(saved.showContent, false);
+  assert.equal(createSettingsStore(storage).read().showContent, false);
+  assert.deepEqual(JSON.parse(storage.items.get(SETTINGS_STORAGE_KEY) ?? "{}").showContent, false);
+
+  const corrupt = new MemoryStorage();
+  corrupt.setItem(SETTINGS_STORAGE_KEY, "broken");
+  assert.equal(createSettingsStore(corrupt).read().showContent, true);
+});
+
+/* ------------------------------------------------------- detail fetch gate */
+
+test("sessionPath appends the explicit content opt-in only when enabled", () => {
+  assert.equal(sessionPath("s1"), "/api/sessions/s1");
+  assert.equal(sessionPath("s1", false), "/api/sessions/s1");
+  assert.equal(sessionPath("a/b c", true), "/api/sessions/a%2Fb%20c?content=1");
+});
+
+test("the detail client defaults to the ON setting and OFF suppresses the fetch flag", async () => {
+  const testHarness = harness(() => json({ session: { id: "s1" }, requests: [] }));
+  const client = createApiClient({ fetch: testHarness.fetch, navigate: () => undefined });
+
+  await client.session("s1");
+  assert.equal(testHarness.calls[0]?.input, "/api/sessions/s1?content=1");
+
+  await client.session("s1", { content: false });
+  assert.equal(testHarness.calls[1]?.input, "/api/sessions/s1");
+});
+
+/* -------------------------------------------------------------- paging wire */
+
+test("requestContentPath serialises the cursor and omits invalid values", () => {
+  assert.equal(
+    requestContentPath("s/1", "r 1", { part: "response", index: 3, offset: 10, limit: 4000 }),
+    "/api/sessions/s%2F1/requests/r%201/content?part=response&index=3&offset=10&limit=4000",
+  );
+  assert.equal(
+    requestContentPath("s1", "r1", { index: 0, offset: 0 }),
+    "/api/sessions/s1/requests/r1/content?index=0&offset=0",
+  );
+  assert.equal(
+    requestContentPath("s1", "r1", { index: Number.NaN, offset: -4, limit: Number.POSITIVE_INFINITY }),
+    "/api/sessions/s1/requests/r1/content",
+  );
+});
+
+test("requestContent() pages the sub-route through the sole HTTP client", async () => {
+  const page: RequestContentPage = {
+    sessionId: "s1",
+    requestId: "r1",
+    part: "prompt",
+    index: 0,
+    offset: 4000,
+    limit: 16000,
+    text: "tail",
+    totalChars: 4004,
+    hasMore: false,
+    nextOffset: null,
+  };
+  const testHarness = harness(() => json(page));
+  const client = createApiClient({ fetch: testHarness.fetch, navigate: () => undefined });
+
+  const result = await client.requestContent("s1", "r1", { part: "prompt", offset: 4000 });
+
+  assert.equal(
+    testHarness.calls[0]?.input,
+    "/api/sessions/s1/requests/r1/content?part=prompt&offset=4000",
+  );
+  assert.equal(testHarness.calls[0]?.init?.method, "GET");
+  assert.deepEqual(result, page);
+});
+
+test("appendContentPage appends the unseen tail and is idempotent (no loop)", () => {
+  const first: RequestContentPage = {
+    sessionId: "s1",
+    requestId: "r1",
+    part: "prompt",
+    index: 0,
+    offset: 3,
+    limit: 10,
+    text: "def",
+    totalChars: 6,
+    hasMore: false,
+    nextOffset: null,
+  };
+
+  assert.equal(appendContentPage("abc", first), "abcdef");
+  assert.equal(appendContentPage("abcdef", first), "abcdef", "re-applying cannot duplicate");
+  assert.equal(
+    appendContentPage("abcdef", { ...first, offset: 0, text: "fresh" }),
+    "fresh",
+    "offset 0 replaces the body",
+  );
+  assert.equal(nextContentCursor(first), null);
+  assert.equal(
+    nextContentCursor({ ...first, hasMore: true, nextOffset: 6 }),
+    6,
+  );
+});
+
+/* ------------------------------------------------------ treatment + labels */
+
+test("every documented carrier gets its § 2.4 treatment", () => {
+  assert.equal(classifyResponseEntry({ kind: null, fromSubAgent: false }), "body");
+  assert.equal(classifyResponseEntry({ kind: "thinking", fromSubAgent: false }), "reasoning");
+  assert.equal(
+    classifyResponseEntry({ kind: "toolInvocationSerialized", fromSubAgent: false }),
+    "tool",
+  );
+  assert.equal(
+    classifyResponseEntry({ kind: "toolInvocationSerialized", fromSubAgent: true }),
+    "subAgent",
+    "the sub-agent flag wins over the carrier kind",
+  );
+
+  for (const kind of TECHNICAL_ENTRY_KINDS) {
+    assert.equal(classifyResponseEntry({ kind, fromSubAgent: false }), "technical", kind);
+    assert.equal(isTechnicalKind(kind), true, kind);
+  }
+  assert.equal(classifyResponseEntry({ kind: "futureCarrier", fromSubAgent: false }), "technical");
+  assert.equal(isTechnicalKind(null), false);
+  assert.equal(isTechnicalKind("futureCarrier"), false);
+});
+
+test("count, char and truncation lines are honest (DR-11)", () => {
+  assert.equal(entriesCountLabel(60, true), "from 60 entries");
+  assert.equal(entriesCountLabel(60, false), "60 entries");
+  assert.equal(entriesCountLabel(1, true), "from 1 entry");
+  assert.equal(entriesCountLabel(0, false), "0 entries");
+  assert.equal(entriesCountLabel(null, true), "—");
+  assert.equal(entriesCountLabel(undefined, false), "—");
+  assert.equal(entriesCountLabel(Number.NaN, true), "—");
+
+  // The noun names what is counted: a capped prompt-part or tool-call list
+  // must not claim to be "entries" (review P3 polish).
+  assert.equal(entriesCountLabel(60, true, "parts"), "from 60 parts");
+  assert.equal(entriesCountLabel(1, false, "parts"), "1 part");
+  assert.equal(entriesCountLabel(3, true, "tool calls"), "from 3 tool calls");
+  assert.equal(entriesCountLabel(1, true, "tool calls"), "from 1 tool call");
+  assert.equal(entriesCountLabel(2, false, "rounds"), "2 rounds");
+  assert.equal(entriesCountLabel(1, true, "rounds"), "from 1 round");
+  assert.equal(entriesCountLabel(null, true, "parts"), "—");
+
+  assert.equal(charCountLabel(9_000), "9,000 chars");
+  assert.equal(charCountLabel(0), "0 chars");
+  assert.equal(charCountLabel(null), "—");
+
+  assert.equal(truncationLabel(textPreview("cut", true, 9_000)), "truncated — full text");
+  assert.equal(truncationLabel(textPreview("all")), null);
+  assert.equal(truncationLabel(null), null);
+
+  assert.equal(bodyTextOrPlaceholder(null), "(no text)");
+  assert.equal(bodyTextOrPlaceholder(textPreview("")), "(no text)");
+  assert.equal(bodyTextOrPlaceholder(textPreview("hello")), "hello");
+  assert.equal(technicalTextOrPlaceholder(null), "(empty)");
+  assert.equal(technicalTextOrPlaceholder(textPreview("")), "(empty)");
+  assert.equal(technicalTextOrPlaceholder(textPreview("payload")), "payload");
+
+  assert.equal(hasPreviewText(null), false);
+  assert.equal(hasPreviewText(textPreview("")), false);
+  assert.equal(hasPreviewText(textPreview("x")), true);
+});
+
+test("prettyJsonText pretty-prints valid JSON and falls back to inert raw text", () => {
+  const parsed = prettyJsonText('{"path":"<synthetic>","count":2}');
+  assert.equal(parsed.parsed, true);
+  assert.match(parsed.text, /\n/);
+  assert.ok(parsed.text.includes('"path": "<synthetic>"'));
+
+  const raw = '{"path": not json';
+  assert.deepEqual(prettyJsonText(raw), { text: raw, parsed: false });
+  const emptyArray = prettyJsonText("[]");
+  assert.equal(emptyArray.parsed, true);
+  assert.equal(emptyArray.text, "[]");
+  assert.doesNotThrow(() => prettyJsonText("") );
+});
+
+/* -------------------------------------------------- inert text static pins */
+
+test("no src/web file injects HTML (inert-text guard)", async () => {
+  const entries = await readdir(WEB_ROOT, { recursive: true });
+  const files = entries.filter((file) => /\.(ts|tsx)$/.test(file));
+  assert.ok(files.length > 0, "src/web must have sources to scan");
+
+  for (const relative of files) {
+    const source = await readFile(join(WEB_ROOT, relative), "utf8");
+    assert.equal(
+      source.includes("dangerouslySetInnerHTML"),
+      false,
+      relative + " must never inject HTML",
+    );
+    assert.equal(source.includes(".innerHTML"), false, relative + " must never set innerHTML");
+    assert.equal(/\beval\s*\(/.test(source), false, relative + " must never eval content");
+  }
+});
+
+test("the request content section renders inert text and collapsed carriers", async () => {
+  const source = await readFile(join(WEB_ROOT, "components", "RequestContent.tsx"), "utf8");
+
+  assert.ok(source.includes("RequestContentSection"));
+  assert.ok(source.includes("if (!show) return null"), "OFF must hide the section entirely");
+  assert.ok(source.includes("<details"), "collapsible blocks use native details");
+  assert.ok(source.includes("<summary"), "details need an accessible summary");
+  assert.equal(/<details[^>]*\sopen\b/.test(source), false, "sub-agent blocks start collapsed");
+  assert.ok(source.includes("<pre"), "code-like content renders in pre blocks");
+  assert.ok(source.includes('whitespace-pre-wrap'));
+  assert.ok(source.includes("Load full text"));
+  assert.ok(source.includes("Load full round text"));
+  assert.ok(source.includes("truncated — full text"));
+  assert.ok(source.includes("(no text)"));
+  assert.ok(source.includes("(empty)"));
+  // Kind-aware count lines: parts and tool calls name themselves (review P3).
+  assert.ok(source.includes('entriesCountLabel(content.promptPartCount, true, "parts")'));
+  assert.ok(source.includes('entriesCountLabel(round.toolCallCount, true, "tool calls")'));
+  // The technical row keeps its kind in the summary only — no duplicate label.
+  assert.equal(source.includes("label={heading}"), false);
+  assert.ok(source.includes('<summary className={SUMMARY_CLASS}>{heading} · technical</summary>'));
+  assert.ok(source.includes('part: "prompt"'));
+  assert.ok(source.includes('part: "response"'));
+  assert.ok(source.includes('part: "invocation"'));
+  assert.ok(source.includes('part: "round"'));
+  // Every truncated carrier carries a real page selector (review P2-2): the
+  // technical entries and the invocation labels included.
+  assert.ok(source.includes('emptyLabel="(empty)"'));
+  assert.equal(
+    source.includes('page={{ part: "invocation"' ),
+    true,
+    "invocation blocks must page through the invocation carrier",
+  );
+
+  // No raw color literals: the section reuses the existing theme tokens (DR-7).
+  assert.equal(/#[0-9a-fA-F]{3,8}\b|rgb\(|rgba\(|hsl\(|hsla\(/.test(source), false);
+});
+
+test("SessionTrajectory gates the section on the persisted toggle and forwards content", async () => {
+  const source = await readFile(join(WEB_ROOT, "components", "SessionTrajectory.tsx"), "utf8");
+
+  assert.ok(source.includes("RequestContentSection"));
+  assert.ok(source.includes("const showContent = useMemo(() => getSettings().showContent, [])"));
+  assert.ok(source.includes("show={showContent}"));
+  assert.ok(source.includes("contentByRequest"));
+  assert.ok(source.includes("request.content ?? null"));
+  assert.ok(source.includes(".session(sessionId)"));
+});
+
+test("SettingsDialog exposes one labelled content toggle (applies on Save)", async () => {
+  const source = await readFile(join(WEB_ROOT, "components", "SettingsDialog.tsx"), "utf8");
+
+  assert.ok(source.includes('id="settings-show-content"'));
+  assert.ok(source.includes('name="showContent"'));
+  assert.ok(source.includes("Show session content"));
+  assert.ok(source.includes("setShowContent(getSettings().showContent)"));
+  assert.ok(source.includes("putSettings({ guardrails: thresholds, showContent })"));
+  assert.equal(/localStorage|sessionStorage/.test(source), false);
+});
+
+
+/* ------------------------------------------------ export content (009 P6) */
+
+// Compile-time mirror pins for the export content mode (DR-13): a change on
+// either side fails tsc before any assertion runs.
+const _webExportContentToServer: ServerExportContentMode = "include" as ExportContent;
+const _serverExportContentToWeb: ExportContent = "include" as ServerExportContentMode;
+
+test("the export content mode mirror matches the server union (drift)", async () => {
+  const server = await readFile(SERVER_ROUTES_PATH, "utf8");
+  const web = await readFile(WEB_API_TYPES_PATH, "utf8");
+
+  const union = (source: string, name: string): string[] => {
+    const match = new RegExp("export type " + name + " =([\\s\\S]*?);").exec(source);
+    assert.ok(match !== null, name + " union must stay discoverable");
+    return [...(match[1] ?? "").matchAll(/"([a-z]+)"/g)].map((item) => item[1] ?? "");
+  };
+
+  assert.deepEqual(union(web, "ExportContent"), union(server, "ExportContentMode"));
+  assert.deepEqual(union(web, "ExportContent"), ["include", "omit"]);
+
+  // The request mirror carries the optional flag; the server default is include.
+  assert.match(web, /content\?: ExportContent;/u);
+  assert.match(server, /record\.content === undefined \? "include"/u);
+});
+
+test("ExportBar defaults to including content and sends the omit flag when unchecked", async () => {
+  const source = await readFile(join(WEB_ROOT, "components", "ExportBar.tsx"), "utf8");
+
+  assert.match(
+    source,
+    /const \[includeContent, setIncludeContent\] = useState\(true\);/u,
+    "the checkbox must default to CHECKED (owner decision 2026-12-02)",
+  );
+  assert.ok(source.includes("Include session content"), "the control carries a visible label");
+  assert.match(source, /<label[^>]*>[\s\S]*<input/u, "the checkbox is wrapped in its label");
+  assert.match(source, /type="checkbox"/u);
+  assert.match(source, /content: includeContent \? "include" : "omit"/u);
+  // DR-7: the control reuses the existing accent token (no new colors).
+  assert.ok(source.includes("accent-[var(--glass-accent)]"));
+  assert.equal(source.includes("dangerouslySetInnerHTML"), false);
+});
+
+test("ExportBar carries no fixed DOM id: it mounts in the header and per session", async () => {
+  const source = await readFile(join(WEB_ROOT, "components", "ExportBar.tsx"), "utf8");
+
+  // Review P3-5: the bar renders once in App.tsx (header) and once per session
+  // in SessionTrajectory.tsx, so a literal id would be mounted twice. The
+  // checkbox is nested in its label, which provides the accessible name.
+  assert.equal(/\sid=/.test(source), false, "no literal id may mount twice");
+  assert.match(source, /<label[^>]*>[\s\S]*<input[\s\S]*name="includeContent"/u);
+});

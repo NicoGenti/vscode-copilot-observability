@@ -1,0 +1,507 @@
+import { useState } from "react";
+
+import type { ApiClient } from "../lib/api.ts";
+import type {
+  ContentPart,
+  ContentPreview,
+  ContentResponseEntryPreview,
+  ContentRoundPreview,
+  ContentTextPreview,
+  ContentToolCallPreview,
+} from "../lib/apiTypes.ts";
+import {
+  appendContentPage,
+  charCountLabel,
+  classifyResponseEntry,
+  entriesCountLabel,
+  hasPreviewText,
+  prettyJsonText,
+  technicalTextOrPlaceholder,
+  truncationLabel,
+} from "../lib/content.ts";
+
+/**
+ * Request-detail chat content (card 009 Phase 5).
+ *
+ * Every stored string is rendered as an inert text node inside `pre`/`p`
+ * (React escaping only — never HTML, never Markdown). Sub-agent turns and
+ * technical carriers are collapsed native `details`/`summary` blocks; large
+ * bodies page through the char-based sub-route with the server cursor.
+ */
+
+const TEXT_BLOCK_CLASS =
+  "max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-[12px] border border-hairline bg-glass-input p-2 font-mono text-xs leading-relaxed text-ink-soft";
+const PROSE_BLOCK_CLASS = TEXT_BLOCK_CLASS + " font-sans";
+const TECHNICAL_ROW_CLASS = "border border-hairline px-2.5 py-2";
+const SUMMARY_CLASS = "cursor-pointer text-xs font-medium text-ink-soft";
+
+interface ContentRequestProps {
+  client: ApiClient;
+  sessionId: string;
+  requestId: string;
+}
+
+interface TextBlockProps extends ContentRequestProps {
+  preview: ContentTextPreview | null;
+  label: string;
+  /** Mono styling for tool/technical payloads; body text stays prose. */
+  mono?: boolean;
+  /** Sub-route carrier when the block may page; `null` keeps it preview-only. */
+  page?: { part: ContentPart; index: number } | null;
+  /** Placeholder when the carrier holds no text (technical rows keep "(empty)"). */
+  emptyLabel?: string;
+}
+
+/**
+ * One inert text carrier with its honesty line and, when pageable, a
+ * `Load full text` control. The cursor starts at the preview length, so every
+ * click appends only the unseen tail; a loading guard and the server cursor make
+ * a re-entrant fetch idempotent (`appendContentPage`).
+ */
+function TextBlock({
+  client,
+  sessionId,
+  requestId,
+  preview,
+  label,
+  mono = false,
+  page = null,
+  emptyLabel = "(no text)",
+}: TextBlockProps) {
+  const [text, setText] = useState(preview?.text ?? "");
+  const [cursor, setCursor] = useState<number | null>(
+    page !== null && preview !== null && preview.truncated ? preview.text.length : null,
+  );
+  const [totalChars, setTotalChars] = useState(preview?.totalChars ?? 0);
+  const [status, setStatus] = useState<"idle" | "loading" | "error">("idle");
+
+  async function loadMore(): Promise<void> {
+    if (page === null || cursor === null || status === "loading") return;
+    setStatus("loading");
+    try {
+      const next = await client.requestContent(sessionId, requestId, {
+        part: page.part,
+        index: page.index,
+        offset: cursor,
+      });
+      setText((current) => appendContentPage(current, next));
+      setTotalChars(next.totalChars);
+      setCursor(next.hasMore ? next.nextOffset : null);
+      setStatus("idle");
+    } catch {
+      setStatus("error");
+    }
+  }
+
+  const truncated = truncationLabel(preview) !== null && (page === null || cursor !== null);
+
+  return (
+    <div className="space-y-1">
+      <p className="text-xs text-ink-muted">
+        {label} · {charCountLabel(hasPreviewText(preview) ? totalChars : null)}
+      </p>
+      {hasPreviewText(preview) ? (
+        <pre className={mono ? TEXT_BLOCK_CLASS : PROSE_BLOCK_CLASS}>{text}</pre>
+      ) : (
+        <p className="text-sm text-ink-muted">{emptyLabel}</p>
+      )}
+      {truncated ? (
+        <p className="text-xs text-ink-muted">
+          {page !== null ? "truncated — full text" : "truncated"}
+        </p>
+      ) : null}
+      {page !== null && cursor !== null ? (
+        <button
+          type="button"
+          className="glass-button"
+          data-size="sm"
+          disabled={status === "loading"}
+          onClick={() => void loadMore()}
+        >
+          {status === "loading" ? "Loading…" : "Load full text"}
+        </button>
+      ) : null}
+      {status === "error" ? (
+        <p role="alert" className="text-xs text-danger">
+          Could not load the full text.
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * Pages the whole flattened round text (response, reasoning, each tool name and
+ * JSON arguments, blank-line separated) once a field was truncated. The
+ * sub-route's `round` carrier is the only faithful whole-round source.
+ */
+function RoundFullText({
+  client,
+  sessionId,
+  requestId,
+  index,
+}: ContentRequestProps & { index: number }) {
+  const [text, setText] = useState<string | null>(null);
+  const [cursor, setCursor] = useState<number | null>(0);
+  const [status, setStatus] = useState<"idle" | "loading" | "error">("idle");
+
+  async function loadMore(): Promise<void> {
+    if (cursor === null || status === "loading") return;
+    setStatus("loading");
+    try {
+      const page = await client.requestContent(sessionId, requestId, {
+        part: "round",
+        index,
+        offset: cursor,
+      });
+      setText((current) => appendContentPage(current ?? "", page));
+      setCursor(page.hasMore ? page.nextOffset : null);
+      setStatus("idle");
+    } catch {
+      setStatus("error");
+    }
+  }
+
+  return (
+    <div className="space-y-1">
+      {cursor !== null ? (
+        <button
+          type="button"
+          className="glass-button"
+          data-size="sm"
+          disabled={status === "loading"}
+          onClick={() => void loadMore()}
+        >
+          {status === "loading" ? "Loading…" : "Load full round text"}
+        </button>
+      ) : null}
+      {text !== null ? <pre className={TEXT_BLOCK_CLASS}>{text}</pre> : null}
+      {status === "error" ? (
+        <p role="alert" className="text-xs text-danger">
+          Could not load the full round text.
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+/** One tool call inside a round: name plus pretty-printed JSON arguments. */
+function ToolCallRow({ call }: { call: ContentToolCallPreview }) {
+  const pretty = call.arguments === null ? null : prettyJsonText(call.arguments.text);
+  return (
+    <li className={TECHNICAL_ROW_CLASS}>
+      <p className="text-xs font-medium text-ink-soft">{call.name ?? "tool"}</p>
+      {pretty === null ? (
+        <p className="mt-1 text-xs text-ink-muted">(empty)</p>
+      ) : (
+        <pre className="mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-words font-mono text-xs text-ink-soft">
+          {pretty.text}
+        </pre>
+      )}
+      {call.arguments !== null && call.arguments.truncated ? (
+        <p className="mt-1 text-xs text-ink-muted">truncated — full text</p>
+      ) : null}
+    </li>
+  );
+}
+
+function RoundBlock({
+  round,
+  client,
+  sessionId,
+  requestId,
+}: ContentRequestProps & { round: ContentRoundPreview }) {
+  const truncated =
+    round.response?.truncated === true ||
+    round.thinking?.truncated === true ||
+    round.toolCalls.some((call) => call.arguments?.truncated === true);
+  const empty =
+    round.response === null && round.thinking === null && round.toolCalls.length === 0;
+
+  return (
+    <li className="glass-raised space-y-2 p-2.5">
+      <p className="text-xs font-medium text-ink-soft">Round {round.index + 1}</p>
+      {empty ? <p className="text-xs text-ink-muted">(empty)</p> : null}
+      {round.response !== null ? (
+        <TextBlock
+          client={client}
+          sessionId={sessionId}
+          requestId={requestId}
+          preview={round.response}
+          label="Response"
+        />
+      ) : null}
+      {round.thinking !== null ? (
+        <TextBlock
+          client={client}
+          sessionId={sessionId}
+          requestId={requestId}
+          preview={round.thinking}
+          label="Reasoning"
+        />
+      ) : null}
+      {round.toolCalls.length > 0 ? (
+        <ul className="space-y-1.5">
+          {round.toolCalls.map((call, position) => (
+            <ToolCallRow key={position} call={call} />
+          ))}
+        </ul>
+      ) : null}
+      {round.toolCallsTruncated ? (
+        <p className="text-xs text-ink-muted">
+          {entriesCountLabel(round.toolCallCount, true, "tool calls")}
+        </p>
+      ) : null}
+      {truncated ? (
+        <RoundFullText
+          client={client}
+          sessionId={sessionId}
+          requestId={requestId}
+          index={round.index}
+        />
+      ) : null}
+    </li>
+  );
+}
+
+/** One response carrier, rendered by its § 2.4 treatment. */
+function ResponseEntry({
+  entry,
+  client,
+  sessionId,
+  requestId,
+}: ContentRequestProps & { entry: ContentResponseEntryPreview }) {
+  const treatment = classifyResponseEntry(entry);
+  const heading = entry.kind === null ? "Response" : entry.kind;
+  const valueBlock = (
+    <TextBlock
+      client={client}
+      sessionId={sessionId}
+      requestId={requestId}
+      preview={entry.value}
+      label="Result"
+      mono
+      page={{ part: "response", index: entry.index }}
+    />
+  );
+
+  if (treatment === "subAgent") {
+    return (
+      <li>
+        <details className={TECHNICAL_ROW_CLASS}>
+          <summary className={SUMMARY_CLASS}>Sub-agent turn · {heading}</summary>
+          <div className="mt-2 space-y-2">
+            {entry.invocationMessage !== null ? (
+              <TextBlock
+                client={client}
+                sessionId={sessionId}
+                requestId={requestId}
+                preview={entry.invocationMessage}
+                label="Invocation"
+                page={{ part: "invocation", index: entry.index }}
+              />
+            ) : null}
+            {valueBlock}
+          </div>
+        </details>
+      </li>
+    );
+  }
+
+  if (treatment === "tool") {
+    return (
+      <li className="glass-raised space-y-2 p-2.5">
+        <p className="text-xs font-medium text-ink-soft">
+          Tool <span className="font-mono">{entry.toolId ?? "unnamed"}</span>
+        </p>
+        {entry.invocationMessage !== null ? (
+          <TextBlock
+            client={client}
+            sessionId={sessionId}
+            requestId={requestId}
+            preview={entry.invocationMessage}
+            label="Invocation"
+            page={{ part: "invocation", index: entry.index }}
+          />
+        ) : null}
+        {valueBlock}
+      </li>
+    );
+  }
+
+  if (treatment === "technical") {
+    return (
+      <li>
+        <details className={TECHNICAL_ROW_CLASS}>
+          <summary className={SUMMARY_CLASS}>{heading} · technical</summary>
+          <div className="mt-2">
+            <TextBlock
+              client={client}
+              sessionId={sessionId}
+              requestId={requestId}
+              preview={entry.value}
+              label="Result"
+              mono
+              emptyLabel="(empty)"
+              page={{ part: "response", index: entry.index }}
+            />
+          </div>
+        </details>
+      </li>
+    );
+  }
+
+  return (
+    <li className="glass-raised space-y-1 p-2.5">
+      <TextBlock
+        client={client}
+        sessionId={sessionId}
+        requestId={requestId}
+        preview={entry.value}
+        label={treatment === "reasoning" ? "Reasoning" : "Response"}
+        page={{ part: "response", index: entry.index }}
+      />
+    </li>
+  );
+}
+
+export interface RequestContentSectionProps extends ContentRequestProps {
+  content: ContentPreview | null;
+  /** False hides the section entirely (toggle OFF; the fetch is skipped too). */
+  show: boolean;
+}
+
+/**
+ * The per-request content section: prompt, response entries (reasoning, tool and
+ * technical carriers included) and tool-call rounds. Inert text only.
+ */
+export function RequestContentSection({
+  client,
+  sessionId,
+  requestId,
+  content,
+  show,
+}: RequestContentSectionProps) {
+  if (!show) return null;
+
+  if (content === null) {
+    return (
+      <section aria-label="Request content" className="mt-3 border-t border-hairline pt-3">
+        <p className="text-xs text-ink-muted">No content was retained for this request.</p>
+      </section>
+    );
+  }
+
+  const emptyPrompt = content.promptText === null && content.promptParts.length === 0;
+  const emptyEntries = content.responseEntries.length === 0;
+  const emptyRounds =
+    content.toolCallRounds.length === 0 && content.toolCallRoundCount === 0;
+
+  if (emptyPrompt && emptyEntries && emptyRounds) {
+    return (
+      <section aria-label="Request content" className="mt-3 border-t border-hairline pt-3">
+        <p className="text-xs text-ink-muted">No content was retained for this request.</p>
+      </section>
+    );
+  }
+
+  return (
+    <section aria-label="Request content" className="mt-3 space-y-3 border-t border-hairline pt-3">
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <h4 className="text-xs font-semibold text-ink">Session content</h4>
+        <span className="text-xs text-ink-muted">your own data · shown locally</span>
+      </div>
+
+      <div className="space-y-1">
+        <p className="text-xs font-semibold text-ink">Prompt</p>
+        {content.promptText !== null ? (
+          <TextBlock
+            client={client}
+            sessionId={sessionId}
+            requestId={requestId}
+            preview={content.promptText}
+            label="Prompt"
+            page={{ part: "prompt", index: 0 }}
+          />
+        ) : emptyPrompt ? (
+          <p className="text-sm text-ink-muted">(no text)</p>
+        ) : (
+          <>
+            {content.promptPartsTruncated ? (
+              <p className="text-xs text-ink-muted">
+                {entriesCountLabel(content.promptPartCount, true, "parts")}
+              </p>
+            ) : null}
+            <ul className="space-y-1">
+              {content.promptParts.map((part, position) => (
+                <li key={position} className="border border-hairline px-2 py-1.5">
+                  <span className="badge">{part.kind ?? "text"}</span>
+                  <pre className="mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-words font-mono text-xs text-ink-soft">
+                    {technicalTextOrPlaceholder(part.text)}
+                  </pre>
+                  {part.text !== null && part.text.truncated ? (
+                    <p className="mt-1 text-xs text-ink-muted">truncated</p>
+                  ) : null}
+                </li>
+              ))}
+            </ul>
+          </>
+        )}
+      </div>
+
+      <div className="space-y-2">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <p className="text-xs font-semibold text-ink">Response entries</p>
+          <span className="text-xs text-ink-muted">
+            {entriesCountLabel(
+              content.responseEntryCount,
+              content.responseEntriesTruncated,
+              "entries",
+            )}
+          </span>
+        </div>
+        {emptyEntries ? (
+          <p className="text-sm text-ink-muted">(no entries)</p>
+        ) : (
+          <ul className="space-y-2">
+            {content.responseEntries.map((entry) => (
+              <ResponseEntry
+                key={entry.index}
+                entry={entry}
+                client={client}
+                sessionId={sessionId}
+                requestId={requestId}
+              />
+            ))}
+          </ul>
+        )}
+      </div>
+
+      {emptyRounds ? null : (
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <p className="text-xs font-semibold text-ink">Tool-call rounds</p>
+            <span className="text-xs text-ink-muted">
+              {entriesCountLabel(
+                content.toolCallRoundCount,
+                content.toolCallRoundsTruncated,
+                "rounds",
+              )}
+            </span>
+          </div>
+          <ul className="space-y-2">
+            {content.toolCallRounds.map((round) => (
+              <RoundBlock
+                key={round.index}
+                round={round}
+                client={client}
+                sessionId={sessionId}
+                requestId={requestId}
+              />
+            ))}
+          </ul>
+        </div>
+      )}
+    </section>
+  );
+}

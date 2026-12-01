@@ -81,7 +81,7 @@ export interface SettingsDialogProps {
 
 /**
  * Settings editor: the four advisory guardrail budgets, the project-grouping
- * default and the global Data source scope.
+ * default, the card 009 session-content toggle and the global Data source scope.
  *
  * - Thresholds are stored by `lib/settings.ts` under `vco.settings`; the
  *   grouping toggle keeps its Phase 5 key (`vco.groupByProject`) and is written
@@ -100,6 +100,7 @@ export function SettingsDialog({ open, onOpenChange, client, onSaved }: Settings
     draftFromThresholds(getSettings().guardrails),
   );
   const [grouping, setGrouping] = useState(false);
+  const [showContent, setShowContent] = useState(true);
   const [store, setStore] = useState<string>(ALL_STORES_VALUE);
   const [stores, setStores] = useState<readonly StoreSummary[] | null>(null);
   const [storeError, setStoreError] = useState<string | null>(null);
@@ -109,6 +110,7 @@ export function SettingsDialog({ open, onOpenChange, client, onSaved }: Settings
     if (!open) return;
     setDraft(draftFromThresholds(getSettings().guardrails));
     setGrouping(createGroupingPreferenceStore().read());
+    setShowContent(getSettings().showContent);
     setStore(getSelectedStore());
     setStores(null);
     setStoreError(null);
@@ -148,7 +150,7 @@ export function SettingsDialog({ open, onOpenChange, client, onSaved }: Settings
       setError("Each budget must be a non-negative number. Nothing was saved.");
       return;
     }
-    const effective = putSettings({ guardrails: thresholds });
+    const effective = putSettings({ guardrails: thresholds, showContent });
     createGroupingPreferenceStore().write(grouping);
     // Apply moment pinned: the store scope changes only on a successful save.
     putSelectedStore(store);
@@ -231,6 +233,29 @@ export function SettingsDialog({ open, onOpenChange, client, onSaved }: Settings
                 </Label.Root>
                 <p className="text-xs text-ink-muted">
                   Stored under <code className="font-mono">{GROUP_BY_PROJECT_STORAGE_KEY}</code>.
+                </p>
+              </div>
+            </div>
+
+            <div className="glass-raised flex items-start gap-3 px-3 py-3">
+              <input
+                id="settings-show-content"
+                name="showContent"
+                type="checkbox"
+                className="mt-0.5 h-4 w-4 accent-[var(--glass-accent)]"
+                checked={showContent}
+                onChange={(event) => setShowContent(event.target.checked)}
+              />
+              <div>
+                <Label.Root
+                  htmlFor="settings-show-content"
+                  className="block text-sm font-medium text-ink-soft"
+                >
+                  Show session content
+                </Label.Root>
+                <p className="text-xs text-ink-muted">
+                  Show your own prompts, responses and tool rounds in request details. Content
+                  stays on this machine and is never logged or uploaded.
                 </p>
               </div>
             </div>

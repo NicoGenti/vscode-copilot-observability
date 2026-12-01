@@ -13,6 +13,10 @@
  * `src/core/guardrails.ts` `DEFAULT_GUARDRAILS`; `src/web` cannot import core
  * (DR-13), so this is a deliberate, documented duplication.
  *
+ * Card 009 adds `showContent`: request-detail chat content is ON by default
+ * (owner decision 2026-12-02). A missing or corrupt value resolves to `true`;
+ * only a stored boolean is honoured.
+ *
  * Validation: a threshold must be a finite, non-negative number; anything else
  * falls back to the default for that key. A corrupt stored value or a blocked
  * storage never throws and never disables a budget.
@@ -50,16 +54,22 @@ export const DEFAULT_GUARDRAIL_THRESHOLDS: Readonly<GuardrailThresholds> = Objec
 /** The persisted settings document. */
 export interface WebSettings {
   guardrails: GuardrailThresholds;
+  /**
+   * Show the user's own chat content in request details (card 009, default ON).
+   * When OFF the section is hidden and the detail fetch omits `?content=1`.
+   */
+  showContent: boolean;
 }
 
 /** Defaults returned when nothing is stored or the stored value is invalid. */
 export const DEFAULT_SETTINGS: Readonly<WebSettings> = Object.freeze({
   guardrails: { ...DEFAULT_GUARDRAIL_THRESHOLDS },
+  showContent: true,
 });
 
 /** Clone so callers can never mutate the frozen defaults. */
 export function defaultSettings(): WebSettings {
-  return { guardrails: { ...DEFAULT_GUARDRAIL_THRESHOLDS } };
+  return { guardrails: { ...DEFAULT_GUARDRAIL_THRESHOLDS }, showContent: true };
 }
 
 /** True when `value` is one of the four guardrail budget keys. */
@@ -89,11 +99,19 @@ export function normalizeGuardrailThresholds(input: unknown): GuardrailThreshold
   };
 }
 
+/** A stored value is honoured only when it is a real boolean. */
+function sanitizeBoolean(value: unknown, fallback: boolean): boolean {
+  return typeof value === "boolean" ? value : fallback;
+}
+
 /** Resolve any parsed document into complete settings with validated defaults. */
 export function normalizeSettings(input: unknown): WebSettings {
   const record =
     typeof input === "object" && input !== null ? (input as Record<string, unknown>) : {};
-  return { guardrails: normalizeGuardrailThresholds(record.guardrails) };
+  return {
+    guardrails: normalizeGuardrailThresholds(record.guardrails),
+    showContent: sanitizeBoolean(record.showContent, DEFAULT_SETTINGS.showContent),
+  };
 }
 
 /** Parse a stored JSON string tolerantly; bad JSON yields the defaults. */
@@ -111,7 +129,8 @@ export function parseSettings(raw: string | null): WebSettings {
 /** Deterministic serialised form used for storage writes. */
 export function serializeSettings(settings: WebSettings): string {
   const guardrails = normalizeGuardrailThresholds(settings.guardrails);
-  return JSON.stringify({ guardrails });
+  const showContent = sanitizeBoolean(settings.showContent, DEFAULT_SETTINGS.showContent);
+  return JSON.stringify({ guardrails, showContent });
 }
 
 /** Load/save port for one storage handle. */
@@ -144,7 +163,7 @@ export function createSettingsStore(
           // Fall through to the in-memory copy.
         }
       }
-      return { guardrails: { ...memory.guardrails } };
+      return { guardrails: { ...memory.guardrails }, showContent: memory.showContent };
     },
     write(input: unknown): WebSettings {
       const next = normalizeSettings(input);
@@ -156,7 +175,7 @@ export function createSettingsStore(
           // Preferences are best-effort; the in-memory copy already has the value.
         }
       }
-      return { guardrails: { ...next.guardrails } };
+      return { guardrails: { ...next.guardrails }, showContent: next.showContent };
     },
   };
 }

@@ -14,7 +14,11 @@
  * - `src/core/recommendations.ts`/`guardrails.ts` → `RecommendationRow`,
  *   `GuardrailThresholds`, `GuardrailBudget`, `GuardrailState`, `GuardrailRow`.
  * - `src/server/routes.ts` → the list/detail/groups/digest/recommendations/
- *   guardrails/rescan/export/login/health envelopes.
+ *   guardrails/rescan/export/login/health envelopes, plus the card 009 chat
+ *   content wire types (`ContentTextPreview`, `ContentPromptPartPreview`,
+ *   `ContentResponseEntryPreview`, `ContentToolCallPreview`,
+ *   `ContentRoundPreview`, `ContentPreview`, `ContentPart`,
+ *   `RequestContentPage`).
  *
  * Any change to those core shapes must be mirrored here in the same change.
  * The module is deliberately I/O-free and imports nothing; the one runtime
@@ -125,7 +129,10 @@ export interface RedactedSession {
   diagnostics: CoreDiagnostic[];
 }
 
-/** Outbound request; chat bodies are intentionally absent. */
+/**
+ * Outbound request. Chat bodies are absent by default (the pre-card-009 shape);
+ * `content` appears only on `GET /api/sessions/:id?content=1`.
+ */
 export interface RedactedRequest {
   id: string;
   sessionId: string;
@@ -135,6 +142,107 @@ export interface RedactedRequest {
   waitMs: number | null;
   usage: TokenUsage | null;
   vote: number | null;
+  /** Bounded chat-content preview; present only when the detail request opted in. */
+  content?: ContentPreview | null;
+}
+
+/* --------------------------------------------------------- chat content (009) */
+
+/**
+ * Bounded preview of one text carrier. `text` is never longer than the server's
+ * `CONTENT_PREVIEW_CHARS`; `totalChars` is the EXACT retained length so a
+ * truncation is always visible (DR-11). Mirrors `ContentTextPreview` in
+ * `src/server/routes.ts`.
+ */
+export interface ContentTextPreview {
+  text: string;
+  totalChars: number;
+  truncated: boolean;
+}
+
+/** One prompt part; `text` is `null` for kinds without a body. */
+export interface ContentPromptPartPreview {
+  kind: string | null;
+  text: ContentTextPreview | null;
+}
+
+/**
+ * One response carrier preview. `kind` is `null` for a legacy kind-less entry,
+ * `value` is `null` when the carrier holds no displayable string, and
+ * `fromSubAgent` marks a sub-agent turn.
+ */
+export interface ContentResponseEntryPreview {
+  index: number;
+  kind: string | null;
+  fromSubAgent: boolean;
+  toolId: string | null;
+  invocationMessage: ContentTextPreview | null;
+  value: ContentTextPreview | null;
+}
+
+/** One tool call inside a round; `arguments` is the stored JSON string (inert). */
+export interface ContentToolCallPreview {
+  name: string | null;
+  arguments: ContentTextPreview | null;
+}
+
+/**
+ * One tool-call round preview. `toolCallCount` is the EXACT count before the
+ * server cap; `toolCallsTruncated` is true only when the array was cut.
+ */
+export interface ContentRoundPreview {
+  index: number;
+  response: ContentTextPreview | null;
+  thinking: ContentTextPreview | null;
+  toolCalls: ContentToolCallPreview[];
+  toolCallCount: number;
+  toolCallsTruncated: boolean;
+}
+
+/**
+ * Per-request content preview for `GET /api/sessions/:id?content=1`.
+ *
+ * The `…Count` fields are the EXACT counts before the server's per-view cap;
+ * the matching `…Truncated` flags drive the `from N entries` label for prompt
+ * parts, response entries and tool-call rounds alike. Reasoning text rides its two verified
+ * carriers (`kind: "thinking"` entries and `round.thinking`). Absent values stay
+ * `null` so the UI can render the em dash.
+ */
+export interface ContentPreview {
+  promptText: ContentTextPreview | null;
+  promptParts: ContentPromptPartPreview[];
+  promptPartCount: number;
+  promptPartsTruncated: boolean;
+  responseEntries: ContentResponseEntryPreview[];
+  responseEntryCount: number;
+  responseEntriesTruncated: boolean;
+  toolCallRounds: ContentRoundPreview[];
+  toolCallRoundCount: number;
+  toolCallRoundsTruncated: boolean;
+}
+
+/** The parts accepted by the paged content sub-route. */
+export type ContentPart = "prompt" | "response" | "invocation" | "round";
+
+/**
+ * One page of a single text carrier
+ * (`GET /api/sessions/:id/requests/:requestId/content`).
+ *
+ * `offset`/`limit` are the APPLIED values after server clamping, `totalChars` is
+ * exact, and `nextOffset` is the cursor for the next page (or `null` at the
+ * end).
+ */
+export interface RequestContentPage {
+  sessionId: string;
+  requestId: string;
+  part: ContentPart;
+  index: number;
+  offset: number;
+  limit: number;
+  text: string;
+  totalChars: number;
+  hasMore: boolean;
+  nextOffset: number | null;
 }
 
 /** Numeric token sums for a group of requests. */
@@ -424,11 +532,20 @@ export type ExportFormat = "html" | "markdown" | "json";
 /** Export scopes understood by `POST /api/export`. */
 export type ExportScope = "all" | "session";
 
+/** Content inclusion accepted by `POST /api/export` (card 009 Phase 6). */
+export type ExportContent = "include" | "omit";
+
 /** `POST /api/export` request body. */
 export interface ExportRequest {
   format: ExportFormat;
   scope?: ExportScope;
   sessionId?: string;
+  /**
+   * `include` (server default) keeps retained chat content in the document;
+   * `omit` strips it before the exporters run (docs/content-display-policy.md
+   * § 4). The ExportBar checkbox defaults to checked.
+   */
+  content?: ExportContent;
 }
 
 /** `POST /api/export` response body; `body` is the rendered document. */

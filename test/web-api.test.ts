@@ -82,7 +82,7 @@ test("sessionsPath clamps nonsensical paging values", () => {
   );
 });
 
-test("session() encodes the id and hits the detail route", async () => {
+test("session() encodes the id and asks for content per the setting (card 009)", async () => {
   const testHarness = harness(() =>
     json({ session: { id: "a/b c" }, requests: [], metrics: null }),
   );
@@ -91,8 +91,20 @@ test("session() encodes the id and hits the detail route", async () => {
   const detail = await client.session("a/b c");
 
   assert.equal(sessionPath("a/b c"), "/api/sessions/a%2Fb%20c");
-  assert.equal(testHarness.calls[0]?.input, "/api/sessions/a%2Fb%20c");
+  // showContent defaults ON: the detail fetch opts into the bounded previews.
+  assert.equal(testHarness.calls[0]?.input, "/api/sessions/a%2Fb%20c?content=1");
   assert.equal(detail.requests.length, 0);
+});
+
+test("session() omits ?content=1 when the content toggle is OFF", async () => {
+  const testHarness = harness(() =>
+    json({ session: { id: "s1" }, requests: [], metrics: null }),
+  );
+  const client = createApiClient({ fetch: testHarness.fetch, navigate: () => undefined });
+
+  await client.session("s1", { content: false });
+
+  assert.equal(testHarness.calls[0]?.input, "/api/sessions/s1");
 });
 
 test("recommendations() hits the session recommendations route", async () => {
@@ -203,6 +215,21 @@ test("exportReport() posts the format and scope as JSON", async () => {
   assert.deepEqual(JSON.parse(String(call?.init?.body)), { format: "markdown", scope: "all" });
   assert.equal(result.filename, "copilot-usage-2026-11-26.md");
   assert.equal(result.body, "# report");
+});
+
+test("exportReport() sends the content flag with the export request", async () => {
+  const testHarness = harness(() =>
+    json({ filename: "x.json", contentType: "application/json", body: "{}" }),
+  );
+  const client = createApiClient({ fetch: testHarness.fetch, navigate: () => undefined });
+
+  await client.exportReport({ format: "json", scope: "all", content: "omit" });
+
+  assert.deepEqual(JSON.parse(String(testHarness.calls[0]?.init?.body)), {
+    format: "json",
+    scope: "all",
+    content: "omit",
+  });
 });
 
 test("exportReport() carries the session scope when a session id is supplied", async () => {
