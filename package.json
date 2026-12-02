@@ -22,10 +22,13 @@
   "files": [
     "dist-server",
     "dist-ui",
-    "src",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "CHANGELOG.md"
   ],
+  "bin": {
+    "vscode-copilot-observability": "dist-server/server.mjs"
+  },
   "scripts": {
     "dev": "node --watch src/server/index.ts",
     "build": "npm run build:server && npm run build:ui",
@@ -33,6 +36,7 @@
     "build:ui": "vite build --config vite.ui.config.ts",
     "start": "node src/server/index.ts",
     "check": "eslint . && tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.ui.json && npm test",
+    "prepublishOnly": "npm run check && npm run build",
     "test": "node --test --test-reporter=spec \"test/**/*.test.ts\"",
     "lint": "eslint .",
     "format": "prettier --write ."
