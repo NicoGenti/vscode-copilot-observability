@@ -421,6 +421,8 @@ function readStringArgument(source: string, start: number): string | null {
   return readQuoted(source, index);
 }
 
+// Register note 5: specifiers are read as raw text without decoding \u escapes
+// inside import literals; none exist today — decoding here is a completeness step.
 function readQuoted(source: string, start: number): string | null {
   const quote = source.charAt(start);
   let index = start + 1;

@@ -1671,6 +1671,121 @@ test("buildViewData exposes global scan diagnostics as masked summaries (H2)", (
   }
 });
 
+test("masks per-session diagnostic files exactly like scan-diagnostic buckets (P7)", () => {
+  const fileA = "workspaceStorage/p7aa/chatSessions/session-a.jsonl";
+  const fileB = "workspaceStorage/p7bb/chatSessions/session-b.jsonl";
+  const diagnostic = (file: string) => ({
+    code: "jsonl-malformed-line" as const,
+    file,
+    line: 1,
+    message: "line could not be parsed",
+  });
+  const normalized = normalizeScan(
+    scanResult(
+      [
+        rawSession({ workspaceHash: "p7aa", relativePath: fileA, sessionId: "p7-session-file-a" }),
+        rawSession({ workspaceHash: "p7aa", relativePath: fileB, sessionId: "p7-session-file-a" }),
+      ],
+      [],
+    ),
+    [
+      diagnostic(fileA),
+      diagnostic(fileB),
+      // Exact duplicate (code|file|line|message): dedupe collapses this one only.
+      diagnostic(fileA),
+    ],
+  );
+  const session = normalized.sessions.find((candidate) => candidate.id === "p7-session-file-a");
+  assert.ok(session);
+  assert.equal(
+    session.diagnostics.length,
+    2,
+    "distinct files survive dedupe; the exact duplicate collapses",
+  );
+
+  const view = buildViewData(normalized, { generatedAt: FIXED_GENERATED_AT });
+  const redacted = view.sessions.find((candidate) => candidate.id === "p7-session-file-a");
+  assert.ok(redacted);
+
+  const maskedA = redactText(fileA, "location");
+  const maskedB = redactText(fileB, "location");
+  assert.match(maskedA, /^location [0-9a-f]{8}$/);
+  assert.notEqual(maskedA, maskedB, "different files never collapse to one masked label");
+  assert.deepEqual(
+    redacted.diagnostics.map((entry) => entry.file).sort(),
+    [maskedA, maskedB].sort(),
+    "per-session files carry the shared location placeholder",
+  );
+
+  // Parity proof: the scan bucket for the same files uses the identical form,
+  // and masked labels do not collapse distinct files in the bucket key either.
+  const buckets = view.scanDiagnostics.filter((entry) => entry.code === "jsonl-malformed-line");
+  assert.equal(buckets.length, 2, "distinct masked files stay distinct buckets");
+  assert.deepEqual(buckets.map((entry) => entry.file).sort(), [maskedA, maskedB].sort());
+
+  const serialized = JSON.stringify(view);
+  for (const raw of [fileA, fileB, "workspaceStorage"]) {
+    assert.equal(serialized.includes(raw), false, `view leaked ${raw}`);
+  }
+});
+
+test("sanitizeExportPayload masks a hand-assembled per-session diagnostic file (P7)", () => {
+  const view = buildViewData(normalizeScan(mergeScan()), { generatedAt: FIXED_GENERATED_AT });
+  const tampered = structuredClone(view);
+  const session = tampered.sessions[0];
+  assert.ok(session);
+  session.diagnostics = [
+    {
+      code: "file-read-error",
+      file: "C:/Users/SECRET-DIR/chat.json",
+      message: "file could not be read; skipped",
+    },
+  ];
+
+  const safe = sanitizeExportPayload(tampered);
+  const masked = safe.sessions[0]?.diagnostics[0];
+  assert.ok(masked);
+  assert.match(masked.file, /^location [0-9a-f]{8}$/, "defence in depth masks the record file");
+  assert.equal(JSON.stringify(safe).includes("SECRET-DIR"), false);
+});
+
+/**
+ * MEDIUM-2 regression pin: the sanitizer copies object keys one by one. A
+ * `__proto__` key from parsed JSON is an OWN enumerable property, so a plain
+ * `result[key] = value` assignment would rewrite the result's [[Prototype]].
+ * The copy must define an own property instead; normal keys keep their order.
+ */
+test("sanitizeExportPayload copies an own __proto__ key without hijacking the prototype (MEDIUM-2)", () => {
+  const view = buildViewData(normalizeScan(mergeScan()), { generatedAt: FIXED_GENERATED_AT });
+  const request = view.requests[0];
+  assert.ok(request, "the fixture must carry at least one request");
+
+  // JSON.parse creates a real own `__proto__` data property (unlike an object
+  // literal, where it would already set the prototype).
+  const hostile = JSON.parse(
+    '{"__proto__":{"polluted":"yes"},"promptText":"plain text","responseText":"plain reply"}',
+  ) as Record<string, unknown>;
+  assert.equal(Object.hasOwn(hostile, "__proto__"), true, "the fixture must carry an own key");
+  (request as unknown as Record<string, unknown>).content = hostile;
+
+  const safe = sanitizeExportPayload(view);
+  const safeContent = safe.requests.find((candidate) => candidate.id === request.id)?.content as
+    | Record<string, unknown>
+    | null
+    | undefined;
+  assert.ok(safeContent);
+  assert.equal(
+    Object.getPrototypeOf(safeContent),
+    Object.prototype,
+    "an own __proto__ key must not become the sanitized object's prototype",
+  );
+  assert.equal((safeContent as { polluted?: unknown }).polluted, undefined, "nothing is inherited");
+  assert.equal(Object.hasOwn(safeContent, "__proto__"), true, "the key itself is copied verbatim");
+  assert.equal(safeContent.promptText, "plain text", "normal keys still round-trip");
+  assert.equal(safeContent.responseText, "plain reply");
+  assert.deepEqual(Object.keys(safeContent), ["__proto__", "promptText", "responseText"]);
+});
+
 test("redaction config: project paths are gated, every other string stays keyed", () => {
   const originalSecret = getRedactionRunSecret();
   const normalized = normalizeScan({

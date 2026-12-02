@@ -32,6 +32,8 @@ export function exportMarkdown(payload: ExportPayload): string {
   const lines: string[] = [
     "# VS Code Copilot usage report",
     "",
+    // Register note 17: generatedAt is raw here but escaped in exportHtml — safe
+    // only because routes never supply it and resolveGeneratedAt emits fixed ISO.
     `Generated at: ${safe.generatedAt}`,
     "",
     "## Summary",

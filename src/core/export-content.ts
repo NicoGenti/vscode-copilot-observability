@@ -112,7 +112,18 @@ function capContentValue<T>(value: T): T {
   }
   if (typeof value === "object" && value !== null) {
     const capped: Record<string, unknown> = {};
-    for (const [key, entry] of Object.entries(value)) capped[key] = capContentValue(entry);
+    for (const [key, entry] of Object.entries(value)) {
+      // Own-property copy (the MEDIUM-2 pattern): an own `__proto__` key from
+      // stored JSON would rewrite `capped`'s [[Prototype]] and be dropped under
+      // a plain assignment. Flags match a normal assignment, so key order and
+      // JSON output are unchanged.
+      Object.defineProperty(capped, key, {
+        value: capContentValue(entry),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
     return capped as T;
   }
   return value;

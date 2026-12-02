@@ -19,8 +19,12 @@
  * redaction over a redacted payload is safe.
  *
  * The run secret is generated at module load with `randomBytes` and may be
- * replaced once at startup via {@link configureRedaction}. It is never logged
- * and never leaves the process (DR-2).
+ * replaced once at startup via {@link configureRedaction}. The server replaces
+ * it with the per-run login token: that token lives in the `0600` token file
+ * (mode enforced on POSIX; on Windows the per-user profile DACL is the boundary)
+ * and appears exactly once on the startup stdout URL line. It is never echoed
+ * in any other log or diagnostic/export surface (DR-2), so the token file is
+ * secret material and must be treated as such.
  *
  * Redaction amendment (card 002 Phase 2, user-approved 2026-11-26):
  *
@@ -81,6 +85,14 @@ import type {
 /** Placeholder families. */
 export type RedactKind = "title" | "location" | "user" | "text";
 
+/**
+ * Placeholder shape, used as the idempotency guard (re-redacting a redacted
+ * payload is a no-op) and therefore as an accept-bypass: a raw string that
+ * happens to match `kind <8hex>` is indistinguishable from a placeholder and
+ * passes the gate unchanged. Deterministic and accepted (register note 19), not
+ * a content leak: the shape carries only the placeholder vocabulary plus a
+ * keyed hash.
+ */
 const PLACEHOLDER_PATTERN = /^(?:title|location|user|text|untitled) [0-9a-f]{8}$/;
 
 /** Bytes of the per-run HMAC key; 32 bytes = 256 bits of entropy. */
@@ -225,7 +237,13 @@ export function redactSession(session: Session): RedactedSession {
     originStore: session.originStore,
     parentId: session.parentId === null ? null : safeStructuralId(session.parentId),
     childIds: session.childIds.map(safeStructuralId),
-    diagnostics: session.diagnostics.map((diagnostic) => ({ ...diagnostic })),
+    // Per-session diagnostics share the scan-bucket masking (summarizeScanDiagnostics).
+    // Owner decision 2026-12-02: masked labels on the trajectory/detail panels are
+    // the accepted trade-off vs the card-002 showProjectPaths posture (P8 memo).
+    diagnostics: session.diagnostics.map((diagnostic) => ({
+      ...diagnostic,
+      file: redactText(diagnostic.file, "location"),
+    })),
   };
 }
 
@@ -358,21 +376,40 @@ export function sanitizeExportPayload(payload: ExportPayload): ExportPayload {
 }
 
 function sanitizeValue(value: unknown): unknown {
-  if (typeof value === "string") {
-    if (PLACEHOLDER_PATTERN.test(value)) return value;
-    return value;
-  }
+  // Strings never start the walk: the payload root is an object, and every
+  // string leaf is handled by sanitizeChild's key/context aware gate. A string
+  // branch here would only be a no-op second path.
   if (Array.isArray(value)) {
     return value.map((item) => sanitizeValue(item));
   }
   if (typeof value === "object" && value !== null) {
     const result: Record<string, unknown> = {};
     for (const [key, child] of Object.entries(value)) {
-      result[key] = sanitizeChild(key, child, false, false, false);
+      defineSanitizedChild(result, key, sanitizeChild(key, child, false, false, false));
     }
     return result;
   }
   return value;
+}
+
+/**
+ * Copy one already-sanitized child as an OWN enumerable data property. A plain
+ * `result[key] = value` assignment lets an own `__proto__` key (which
+ * `JSON.parse` produces as a real data property) rewrite the result's
+ * `[[Prototype]]`; `defineProperty` always defines the key itself. The flags
+ * match a normal assignment, so enumeration order and JSON export are unchanged.
+ */
+function defineSanitizedChild(
+  result: Record<string, unknown>,
+  key: string,
+  value: unknown,
+): void {
+  Object.defineProperty(result, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
 }
 
 function sanitizeChild(
@@ -391,9 +428,12 @@ function sanitizeChild(
     // The amendment's single exception: project folder paths are a configurable
     // redaction kind, verbatim only while the server explicitly enables them.
     if (key === "projectPath" && showProjectPathsEnabled) return value;
-    // A scan-diagnostic bucket's file reference is masked even when a caller
-    // assembled the payload by hand (DR-2: diagnostics never carry paths).
-    if (inScanSummary && key === "file") return redactText(value, "location");
+    // A diagnostic file reference — per-session record or scan bucket — is
+    // masked even when a caller assembled the payload by hand (DR-2: diagnostics
+    // never carry paths).
+    if ((inScanSummary || inDiagnosticRecord) && key === "file") {
+      return redactText(value, "location");
+    }
     if (inDiagnosticRecord && key === "message") {
       return DIAGNOSTIC_MESSAGE_PATTERN.test(value) ? value : redactText(value);
     }
@@ -416,12 +456,16 @@ function sanitizeChild(
     const opensContentBlock = key === "content";
     const result: Record<string, unknown> = {};
     for (const [childKey, child] of Object.entries(value)) {
-      result[childKey] = sanitizeChild(
+      defineSanitizedChild(
+        result,
         childKey,
-        child,
-        inDiagnosticRecord,
-        inScanSummary,
-        inContentBlock || opensContentBlock,
+        sanitizeChild(
+          childKey,
+          child,
+          inDiagnosticRecord,
+          inScanSummary,
+          inContentBlock || opensContentBlock,
+        ),
       );
     }
     return result;

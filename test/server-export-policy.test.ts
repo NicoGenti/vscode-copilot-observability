@@ -228,6 +228,44 @@ test("content at or below the cap is exported byte-identically", () => {
   assert.equal(entries.responseEntries[0]?.value, HOSTILE_HTML);
 });
 
+/**
+ * MEDIUM-2 sibling pin: `capContentValue` copies content keys one by one. A
+ * `__proto__` key from parsed JSON is an OWN enumerable property, so a plain
+ * `capped[key] = value` assignment would rewrite `capped`'s [[Prototype]] and
+ * silently drop the key. The copy must define an own property instead; normal
+ * keys keep their value and order.
+ */
+test("capExportContent copies an own __proto__ content key without hijacking the prototype (MEDIUM-2 sibling)", () => {
+  const payload = exportPayload();
+  const request = payload.requests.find((candidate) => candidate.id === "exp-hostile");
+  assert.ok(request, "the fixture must carry the hostile request");
+
+  // JSON.parse creates a real own `__proto__` data property (unlike an object
+  // literal, where it would already set the prototype).
+  const hostile = JSON.parse(
+    '{"__proto__":{"polluted":"yes"},"promptText":"plain text","responseText":"plain reply"}',
+  ) as Record<string, unknown>;
+  assert.equal(Object.hasOwn(hostile, "__proto__"), true, "the fixture must carry an own key");
+  (request as unknown as Record<string, unknown>).content = hostile;
+
+  const capped = capExportContent(payload);
+  const content = capped.requests.find((candidate) => candidate.id === "exp-hostile")?.content as
+    | Record<string, unknown>
+    | null
+    | undefined;
+  assert.ok(content);
+  assert.equal(
+    Object.getPrototypeOf(content),
+    Object.prototype,
+    "an own __proto__ key must not become the capped object's prototype",
+  );
+  assert.equal((content as { polluted?: unknown }).polluted, undefined, "nothing is inherited");
+  assert.equal(Object.hasOwn(content, "__proto__"), true, "the key itself is copied verbatim");
+  assert.equal(content.promptText, "plain text", "normal keys still round-trip");
+  assert.equal(content.responseText, "plain reply");
+  assert.deepEqual(Object.keys(content), ["__proto__", "promptText", "responseText"]);
+});
+
 test("stored content stays inert: HTML escaped, Markdown fenced past embedded runs", () => {
   const payload = exportPayload();
 
