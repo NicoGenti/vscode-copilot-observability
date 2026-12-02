@@ -1,6 +1,11 @@
 import js from "@eslint/js";
 import globals from "globals";
-import tseslint from "typescript-eslint";
+import { createRequire } from "node:module";
+
+// Directory URL: the trailing slash makes createRequire resolve from that
+// directory (a bare path resolves as a file); `npm install` must not drop it.
+const require = createRequire(new URL("./tools/lint/", import.meta.url));
+const tseslint = require("typescript-eslint");
 
 export default tseslint.config(
   {
