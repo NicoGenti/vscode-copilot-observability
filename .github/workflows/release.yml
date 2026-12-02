@@ -1,0 +1,213 @@
+# Release: every `v*` tag publishes this package to npm with provenance.
+# Publish only from this pinned job: build -> DR-4 gate (ci.yml parity) ->
+# tarball audit -> tarball smoke -> `npm publish --provenance`.
+# Owner-gated prerequisites (configured outside this file, no values inlined):
+# PUBLIC repo (required for provenance), `NPM_TOKEN` secret with publish rights,
+# registry name availability. Missing prerequisites fail the publish step.
+# Node 22 is pinned to match CI (npm 10.9.9 lock class); never regenerate the
+# lockfile with npm 11.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    name: publish (Node 22)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+          registry-url: https://registry.npmjs.org
+
+      - name: Install
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      - name: Verify the built bundles have no external references (DR-4)
+        run: node --test test/web-bundle.test.ts test/server-bundle.test.ts
+
+      - name: Audit the packed tarball
+        run: |
+          set -euo pipefail
+          listing=$(npm pack --dry-run 2>&1)
+          printf '%s\n' "$listing"
+          for required in dist-server/server.mjs dist-ui/index.html CHANGELOG.md LICENSE README.md; do
+            if ! grep -q " ${required}$" <<< "$listing"; then
+              echo "::error::tarball is missing ${required}"
+              exit 1
+            fi
+          done
+          if grep -qE "[[:space:]](src|tools)/" <<< "$listing"; then
+            echo "::error::tarball leaks source or dev tooling"
+            exit 1
+          fi
+
+      - name: Smoke-test the packed tarball
+        run: |
+          set -euo pipefail
+
+          smoke="$RUNNER_TEMP/release-smoke"
+          rm -rf "$smoke"
+          mkdir -p "$smoke/tarball" "$smoke/project" "$smoke/root/workspaceStorage" "$smoke/work"
+
+          tarball=$(npm pack --pack-destination "$smoke/tarball" --silent)
+          tarball="$smoke/tarball/$tarball"
+          echo "packed: $tarball"
+
+          cd "$smoke/project"
+          npm init -y > /dev/null
+          npm install --no-audit --no-fund "$tarball"
+          package="$smoke/project/node_modules/vscode-copilot-observability"
+          test -f "$package/dist-server/server.mjs"
+          test -f "$package/dist-ui/index.html"
+
+          # Boot a server from an unrelated cwd against an empty synthetic scan
+          # root (the override also skips every home surface and therefore live
+          # VS Code storage), and wait for its ready-to-use URL line.
+          start_and_wait_url() {
+            local label="$1"
+            shift
+            local log="$smoke/${label}.log"
+            (
+              cd "$smoke/work"
+              exec env VSC_OBSERVABILITY_ROOT="$smoke/root" PORT=0 "$@" > "$log" 2>&1
+            ) &
+            running_pid=$!
+            url=""
+            for _ in $(seq 1 120); do
+              if grep -q '^URL: ' "$log"; then
+                url=$(grep -m1 '^URL: ' "$log" | sed 's/^URL: //')
+                return 0
+              fi
+              if ! kill -0 "$running_pid" 2>/dev/null; then
+                echo "::error::${label} exited before printing its URL line"
+                cat "$log"
+                return 1
+              fi
+              sleep 0.5
+            done
+            echo "::error::${label} did not print its URL line in time"
+            cat "$log"
+            return 1
+          }
+
+          token_file_of() {
+            local log="$1"
+            local line
+            line=$(grep -m1 '^token file: ' "$log") || true
+            if [ -z "$line" ]; then
+              # Diagnostics go to stderr: stdout is the `$(...)` captured value.
+              echo "::error::no 'token file: ' line in ${log}" >&2
+              cat "$log" >&2
+              return 1
+            fi
+            line="${line#token file: }"
+            line="${line% (fallback*}"
+            printf '%s' "$line"
+          }
+
+          # Graceful shutdown: SIGTERM must reach the token-file cleanup path
+          # (this job has no TTY, so a SIGINT from a terminal is not reliable).
+          # Poll in this shell — no subshell — so `wait` still sees the child.
+          shutdown_and_wait() {
+            local label="$1"
+            local pid="$2"
+            kill -TERM "$pid"
+            for _ in $(seq 1 20); do
+              if ! kill -0 "$pid" 2>/dev/null; then
+                wait "$pid" 2>/dev/null || true
+                return 0
+              fi
+              sleep 0.5
+            done
+            echo "::error::${label} did not shut down within 10s"
+            kill -9 "$pid" 2>/dev/null || true
+            exit 1
+          }
+
+          # Direct spawn of the bundle: the full HTTP roundtrip.
+          start_and_wait_url "direct-spawn" node "$package/dist-server/server.mjs"
+          direct_pid=$running_pid
+          grep -q 'listening at http://127.0.0.1:' "$smoke/direct-spawn.log"
+          base="${url%%/?token=*}"
+          token="${url##*token=}"
+
+          code=$(curl -s -o /dev/null -w '%{http_code}' "$base/login")
+          if [ "$code" != "200" ]; then
+            echo "::error::GET /login returned HTTP ${code} (expected 200)"
+            exit 1
+          fi
+
+          jar="$smoke/session-cookies.txt"
+          code=$(curl -s -o "$smoke/login-response.json" -w '%{http_code}' -c "$jar" \
+            -H "Content-Type: application/json" \
+            --data "{\"token\":\"${token}\"}" \
+            "$base/login")
+          if [ "$code" != "200" ]; then
+            echo "::error::POST /login returned HTTP ${code} (expected 200)"
+            exit 1
+          fi
+          grep -q 'session' "$jar"
+
+          code=$(curl -s -o /dev/null -w '%{http_code}' -b "$jar" "$base/api/health")
+          if [ "$code" != "200" ]; then
+            echo "::error::GET /api/health returned HTTP ${code} (expected 200)"
+            exit 1
+          fi
+
+          code=$(curl -s -o /dev/null -w '%{http_code}' -b "$jar" "$base/")
+          if [ "$code" != "200" ]; then
+            echo "::error::GET / returned HTTP ${code} (expected 200)"
+            exit 1
+          fi
+
+          direct_token_file=$(token_file_of "$smoke/direct-spawn.log")
+          test -f "$direct_token_file"
+
+          shutdown_and_wait "direct-spawn" "$direct_pid"
+          grep -q 'received SIGTERM; shutting down' "$smoke/direct-spawn.log"
+          if [ -e "$direct_token_file" ]; then
+            echo "::error::token file survived shutdown: $direct_token_file"
+            exit 1
+          fi
+
+          # Installed bin: exercises the shebang, the exec bit, the POSIX
+          # `.bin` symlink and the realpath main-entry guard leg.
+          bin="$smoke/project/node_modules/.bin/vscode-copilot-observability"
+          if [ ! -x "$bin" ]; then
+            chmod +x "$bin"
+          fi
+          start_and_wait_url "installed-bin" "$bin"
+          bin_pid=$running_pid
+          grep -q 'listening at http://127.0.0.1:' "$smoke/installed-bin.log"
+          bin_token_file=$(token_file_of "$smoke/installed-bin.log")
+          test -f "$bin_token_file"
+
+          shutdown_and_wait "installed-bin" "$bin_pid"
+          grep -q 'received SIGTERM; shutting down' "$smoke/installed-bin.log"
+          if [ -e "$bin_token_file" ]; then
+            echo "::error::token file survived installed-bin shutdown: $bin_token_file"
+            exit 1
+          fi
+
+          echo "smoke ok: direct spawn and installed bin served the dashboard and exited cleanly"
+
+      - name: Publish to npm with provenance
+        run: npm publish --provenance --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
