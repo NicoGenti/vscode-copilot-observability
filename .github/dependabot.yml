@@ -1,0 +1,19 @@
+# Ported from opencode-session-observability (.github/dependabot.yml).
+# Dependabot alerts and security updates are owner-managed repository settings.
+# No grouping is configured: "No OpenCode TUI/plugin entry points" (profile).
+# Scheduled version updates (npm weekly, GitHub Actions monthly).
+# Vulnerability alerts and Dependabot security updates are repository-level
+# GitHub settings and are intentionally NOT driven by this file.
+version: 2
+updates:
+  - package-ecosystem: "npm"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+    open-pull-requests-limit: 5
