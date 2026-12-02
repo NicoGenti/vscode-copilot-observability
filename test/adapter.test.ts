@@ -1,6 +1,17 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import {
+  copyFile,
+  mkdir,
+  mkdtemp,
+  open,
+  readFile,
+  readdir,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -357,22 +368,116 @@ test("leaves every fixture file byte-, size- and mtime-identical across the scan
   assert.deepEqual(sortedEntries(canonicalAfter), sortedEntries(canonicalBefore));
 });
 
-test("skips oversized Class A files with a diagnostic and keeps streaming Class B", async () => {
+test("applies the read caps to every reader branch, not only Class A snapshots", async () => {
   const result = await scanVsCodeStorage({ root: treeRoot, copilotHome: homeRoot, maxFileBytes: 16 });
-  assert.equal(result.stats.skipped, 3);
 
-  const oversized = result.diagnostics.filter((diagnostic) => diagnostic.code === "oversized-file");
-  assert.equal(oversized.length, 3);
-  for (const diagnostic of oversized) assert.ok(diagnostic.file.endsWith(".json"));
-
-  assert.equal(result.sessions.length, 2);
+  // Uniform cap coverage: Class A snapshots and Class B op-logs share one stat
+  // precheck, so the committed asymmetry pin flips instead of being preserved.
+  assert.equal(result.stats.skipped, 5);
+  assert.equal(result.sessions.length, 0);
   assert.equal(
-    result.sessions.every((session) => session.source === "class-b"),
-    true,
+    result.diagnostics.some((diagnostic) => diagnostic.code === "jsonl-malformed-line"),
+    false,
+    "a capped Class B file is skipped, never streamed line by line",
   );
-  const classBRows = result.requests.filter((request) => request.source === "class-b");
-  assert.equal(classBRows.length, 1, "store usage rows are not Class B op-log rows");
-  assert.equal(result.requests[0]?.requestId, "req-b-1");
+
+  const capDiagnostics = result.diagnostics.filter(
+    (diagnostic) => diagnostic.code === "oversized-file" || diagnostic.code === "read-timeout",
+  );
+  const cappedFiles = new Set(capDiagnostics.map((diagnostic) => diagnostic.file));
+
+  for (const file of [
+    CLASS_A_PATH,
+    MISSING_FIELDS_PATH,
+    EMPTY_WINDOW_PATH,
+    CLASS_B_PATH,
+    TRUNCATED_PATH,
+  ]) {
+    assert.ok(cappedFiles.has(file), `missing Class A/B cap diagnostic for ${file}`);
+  }
+
+  // The planner-discovered DEFAULT-cap exception and the carrier-code readers
+  // must surface the same cap diagnostic instead of reading past it (DR-11).
+  assert.ok(
+    capDiagnostics.some((diagnostic) => diagnostic.file.endsWith("/events.jsonl")),
+    "session-state events.jsonl must be capped",
+  );
+  assert.ok(
+    capDiagnostics.some((diagnostic) => diagnostic.file.endsWith("/workspace.yaml")),
+    "session-state workspace.yaml must use the threaded caps",
+  );
+  assert.ok(
+    cappedFiles.has(`workspaceStorage/${HASH_PROJECT_SINGLE}/workspace.json`),
+    "workspace.json descriptor must be capped",
+  );
+  assert.ok(
+    capDiagnostics.some((diagnostic) =>
+      diagnostic.file.endsWith("/sidebar-sessions-state/synthetic-map.json"),
+    ),
+    "sidebar-sessions-state mapping must be capped",
+  );
+
+  for (const diagnostic of capDiagnostics) {
+    assert.equal(isAbsolute(diagnostic.file), false);
+  }
+});
+
+test("caps an unterminated Class B line at the size guard instead of buffering it", async () => {
+  const root = await mkdtemp(join(tmpdir(), "vscode-copilot-adapter-capb-"));
+  const relativePath = `workspaceStorage/${HASH_CLASS_B}/chatSessions/unterminated.jsonl`;
+  const absolutePath = join(root, ...relativePath.split("/"));
+  try {
+    await mkdir(dirname(absolutePath), { recursive: true });
+    // One never-terminated line: readline would buffer to EOF. The size guard
+    // rejects the file before the stream is opened, so the scan stays bounded.
+    await writeFile(
+      absolutePath,
+      JSON.stringify({ kind: 0, v: { __schemaVersion: 3, requests: [] } }),
+      "utf8",
+    );
+
+    const result = await scanVsCodeStorage({ root, maxFileBytes: 16 });
+    assert.equal(result.stats.skipped, 1);
+    assert.equal(result.sessions.length, 0);
+    assert.ok(
+      result.diagnostics.some(
+        (diagnostic) =>
+          diagnostic.code === "oversized-file" && diagnostic.file === relativePath,
+      ),
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("skips a snapshot past the default cap without reading it (60 MiB leg)", async () => {
+  const root = await mkdtemp(join(tmpdir(), "vscode-copilot-adapter-huge-"));
+  const relativePath = `workspaceStorage/${HASH_CLASS_A}/chatSessions/oversized-snapshot.json`;
+  const absolutePath = join(root, ...relativePath.split("/"));
+  try {
+    await mkdir(dirname(absolutePath), { recursive: true });
+    // Sparse 60 MiB file: past the default 50 MiB cap without materializing the
+    // bytes (synthesized at runtime, never committed — DR-12).
+    const handle = await open(absolutePath, "w");
+    try {
+      await handle.truncate(60 * 1024 * 1024);
+    } finally {
+      await handle.close();
+    }
+
+    const result = await scanVsCodeStorage({ root });
+    assert.equal(result.stats.filesScanned, 1);
+    assert.equal(result.stats.skipped, 1);
+    assert.equal(result.sessions.length, 0);
+    assert.ok(
+      result.diagnostics.some(
+        (diagnostic) =>
+          diagnostic.code === "oversized-file" && diagnostic.file === relativePath,
+      ),
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test("discovers the globalStorage/emptyWindowChatSessions layout", () => {
@@ -1080,6 +1185,168 @@ test("reconstructs Class B kind-1 positional writes into request rows (Phase 2b)
   }
 });
 
+/**
+ * Kind-1 proto-key probe. It must run in a child process: a pre-fix scan sets
+ * `Object.prototype.poc` in the scanner's process, so an in-process assertion
+ * could neither observe the pollution honestly nor keep the suite trustworthy.
+ * The probe scans a fixture-only tree and a hostile tree in one process, in
+ * that order, and prints a JSON verdict on stdout.
+ */
+const PROTO_PROBE_SOURCE = `
+const [baselineRoot, hostileRoot, adapterUrl] = process.argv.slice(2);
+const RELATIVE =
+  "workspaceStorage/88888888888888888888888888888888/chatSessions/kind1-proto.jsonl";
+const ownKeys = () => Object.getOwnPropertyNames(Object.prototype).sort();
+const before = ownKeys();
+const { scanVsCodeStorage } = await import(adapterUrl);
+const summarize = (result) => {
+  const rows = result.requests
+    .filter((request) => request.relativePath === RELATIVE)
+    .map((request) => {
+      const row = JSON.parse(JSON.stringify(request));
+      delete row.sizeBytes;
+      return row;
+    });
+  const aggregate = result.diagnostics.filter(
+    (diagnostic) => diagnostic.code === "oplog-patch-unapplied",
+  );
+  return {
+    rows,
+    unappliedCount: aggregate.length,
+    unappliedMessages: aggregate.map((diagnostic) => diagnostic.message),
+  };
+};
+const baselineResult = await scanVsCodeStorage({ root: baselineRoot });
+const afterBaseline = ownKeys();
+const hostileResult = await scanVsCodeStorage({ root: hostileRoot });
+const afterHostile = ownKeys();
+const pollution = {
+  pocOwn: Object.prototype.hasOwnProperty.call(Object.prototype, "poc"),
+  completionTokensOwn: Object.prototype.hasOwnProperty.call(Object.prototype, "completionTokens"),
+  markerOwn: Object.prototype.hasOwnProperty.call(Object.prototype, "marker"),
+  pocInKeys: afterHostile.includes("poc"),
+  completionTokensInKeys: afterHostile.includes("completionTokens"),
+  markerInKeys: afterHostile.includes("marker"),
+};
+process.stdout.write(
+  JSON.stringify({
+    before,
+    afterBaseline,
+    afterHostile,
+    pollution,
+    baseline: summarize(baselineResult),
+    hostile: summarize(hostileResult),
+  }),
+);
+`;
+
+test("rejects kind-1 proto-key pollution without touching Object.prototype (child process)", async () => {
+  const relativePath = `workspaceStorage/${HASH_KIND1}/chatSessions/kind1-proto.jsonl`;
+  const fixtureBytes = await readFile(
+    join(FIXTURES_ROOT, "schema-v3-class-b-kind1-patch.jsonl"),
+    "utf8",
+  );
+  const hostileLines = [
+    '{"kind":1,"k":["requests",0,"__proto__","poc"],"v":"x"}',
+    '{"kind":1,"k":["requests",7,"__proto__"],"v":{"completionTokens":42}}',
+    '{"kind":1,"k":["requests",1],"v":{"__proto__":{"marker":1}}}',
+  ];
+  const separator = fixtureBytes.endsWith("\n") ? "" : "\n";
+  const hostileBytes = `${fixtureBytes}${separator}${hostileLines.join("\n")}\n`;
+
+  const baselineRoot = await mkdtemp(join(tmpdir(), "vscode-copilot-proto-baseline-"));
+  const hostileRoot = await mkdtemp(join(tmpdir(), "vscode-copilot-proto-hostile-"));
+  const probeRoot = await mkdtemp(join(tmpdir(), "vscode-copilot-proto-probe-"));
+
+  const seed = async (root: string, text: string): Promise<void> => {
+    const target = join(root, ...relativePath.split("/"));
+    await mkdir(dirname(target), { recursive: true });
+    await writeFile(target, text, "utf8");
+  };
+
+  try {
+    await seed(baselineRoot, fixtureBytes);
+    await seed(hostileRoot, hostileBytes);
+
+    // The committed fixture is never mutated: the hostile payload lives only in
+    // the temp tree, assembled from the fixture bytes plus the three lines.
+    assert.equal(
+      await readFile(join(FIXTURES_ROOT, "schema-v3-class-b-kind1-patch.jsonl"), "utf8"),
+      fixtureBytes,
+    );
+
+    const probePath = join(probeRoot, "proto-probe.mjs");
+    await writeFile(probePath, PROTO_PROBE_SOURCE, "utf8");
+    const adapterUrl = new URL("../src/adapter/index.ts", import.meta.url).href;
+
+    const child = spawn(
+      process.execPath,
+      [probePath, baselineRoot, hostileRoot, adapterUrl],
+      { cwd: fileURLToPath(new URL("..", import.meta.url)), stdio: ["ignore", "pipe", "pipe"] },
+    );
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk: Buffer | string) => {
+      stdout += chunk.toString();
+    });
+    child.stderr.on("data", (chunk: Buffer | string) => {
+      stderr += chunk.toString();
+    });
+    const exitCode = await new Promise<number | null>((resolve, reject) => {
+      child.on("error", reject);
+      child.on("close", resolve);
+    });
+    assert.equal(exitCode, 0, `proto probe child failed: ${stderr}`);
+    const verdict = JSON.parse(stdout) as {
+      before: string[];
+      afterBaseline: string[];
+      afterHostile: string[];
+      pollution: Record<string, boolean>;
+      baseline: { rows: Array<Record<string, unknown>>; unappliedCount: number; unappliedMessages: string[] };
+      hostile: { rows: Array<Record<string, unknown>>; unappliedCount: number; unappliedMessages: string[] };
+    };
+
+    assert.deepEqual(
+      verdict.afterBaseline,
+      verdict.before,
+      "the clean fixture must not mutate Object.prototype",
+    );
+    assert.deepEqual(
+      verdict.afterHostile,
+      verdict.before,
+      "a hostile kind-1 patch must not add own keys to Object.prototype",
+    );
+    for (const [flag, value] of Object.entries(verdict.pollution)) {
+      assert.equal(value, false, `pollution flag ${flag} must stay false`);
+    }
+
+    // Fixture-derived carriers are byte-identical with and without the hostile
+    // lines; the extra ops add nothing but the unapplied count.
+    assert.equal(verdict.baseline.rows.length, 2);
+    assert.deepEqual(verdict.hostile.rows, verdict.baseline.rows);
+    assert.equal(
+      verdict.hostile.rows.some((row) => row.completionTokens === 42),
+      false,
+      "a __proto__ terminal write must not fabricate an inherited completionTokens row",
+    );
+
+    assert.equal(verdict.baseline.unappliedCount, 1, "one aggregate diagnostic per file");
+    assert.match(verdict.baseline.unappliedMessages[0] ?? "", /2 positional/);
+    assert.equal(verdict.hostile.unappliedCount, 1, "one aggregate diagnostic per file");
+    assert.match(
+      verdict.hostile.unappliedMessages[0] ?? "",
+      /5 positional/,
+      "the three hostile lines join the fixture's two unapplied patches",
+    );
+  } finally {
+    await rm(baselineRoot, { recursive: true, force: true });
+    await rm(hostileRoot, { recursive: true, force: true });
+    await rm(probeRoot, { recursive: true, force: true });
+  }
+});
+
 test("kind-2 request records win over reconstructed kind-1 values at the same request", async () => {
   const precedenceRoot = await mkdtemp(join(tmpdir(), "vscode-copilot-adapter-precedence-"));
   const relativePath = `workspaceStorage/${HASH_KIND1}/chatSessions/precedence.jsonl`;
@@ -1152,6 +1419,208 @@ test("resolves the default root from APPDATA at runtime and never hard-codes it"
     else process.env.APPDATA = originalAppData;
     if (originalUserProfile === undefined) delete process.env.USERPROFILE;
     else process.env.USERPROFILE = originalUserProfile;
+  }
+});
+
+/**
+ * Per-scan diagnostics volume budget (card 010 Phase 2). A malformed Class-B
+ * op-log emits one diagnostic per bad line; the scan must cap the retained
+ * array at `MAX_DIAGNOSTICS + 1` (the budget plus one overflow aggregate) no
+ * matter how many lines the file carries, and that cap must survive the
+ * normalize double pass and the redacted egress payload (DR-2/DR-11). Fixtures
+ * are synthetic, generated in `os.tmpdir` with a single write (DR-10); never
+ * 10^6.
+ */
+async function assertDiagnosticsBudget(n: number): Promise<void> {
+  const budget = 1_000;
+  const root = await mkdtemp(join(tmpdir(), "vscode-copilot-diagnostics-budget-"));
+  const relativePath = `workspaceStorage/${"d".repeat(32)}/chatSessions/malformed-budget.jsonl`;
+  const absolutePath = join(root, ...relativePath.split("/"));
+  const rootLine = JSON.stringify({
+    kind: 0,
+    v: {
+      __schemaVersion: 3,
+      version: 3,
+      sessionId: "00000000-0000-4000-8000-000000000000",
+      creationDate: 1730006000000,
+      requests: [],
+    },
+  });
+
+  try {
+    await mkdir(dirname(absolutePath), { recursive: true });
+    // `'0'` parses to the number 0, so each line lands in the jsonl-invalid-line
+    // branch: exactly one diagnostic per malformed line, no content echoed.
+    await writeFile(absolutePath, `${rootLine}\n${"0\n".repeat(n)}`, "utf8");
+
+    const result = await scanVsCodeStorage({ root });
+    assert.equal(
+      result.diagnostics.length,
+      budget + 1,
+      `scan at N=${n} must retain the budget plus one overflow entry`,
+    );
+
+    const overflow = result.diagnostics.filter(
+      (diagnostic) => diagnostic.code === "diagnostics-overflow",
+    );
+    assert.equal(overflow.length, 1, "exactly one overflow aggregate");
+    const retained = result.diagnostics.filter(
+      (diagnostic) => diagnostic.code !== "diagnostics-overflow",
+    );
+    assert.equal(retained.length, budget, "the budget retains exactly MAX_DIAGNOSTICS");
+    const dropped = n - retained.length;
+    assert.equal(dropped, n - budget);
+    assert.ok(
+      (overflow[0]?.message ?? "").startsWith(`${dropped} diagnostic`),
+      "the overflow aggregate carries the suppressed count",
+    );
+
+    // core/scan.ts hands the same array back as `diagsFromAdapter`; dedupe is
+    // shrink-only, so the double pass must not re-inflate the bounded count.
+    const normalized = normalizeScan(result, result.diagnostics);
+    assert.equal(normalized.diagnostics.length, budget + 1, "normalize double pass stays bounded");
+
+    // Egress: direct buildViewData, no server bind. Bucketing is by
+    // code|masked-file, so the malformed lines collapse into one bounded bucket.
+    const payload = buildViewData(normalized);
+    const scanned = payload.scanDiagnostics.reduce((sum, bucket) => sum + bucket.count, 0);
+    assert.equal(scanned, budget + 1, "the payload carries the bounded diagnostic count");
+    const overflowBuckets = payload.scanDiagnostics.filter(
+      (bucket) => bucket.code === "diagnostics-overflow",
+    );
+    assert.equal(overflowBuckets.length, 1);
+    assert.equal(overflowBuckets[0]?.count, 1);
+    const invalidBucket = payload.scanDiagnostics.find(
+      (bucket) => bucket.code === "jsonl-invalid-line",
+    );
+    assert.equal(invalidBucket?.count, budget, "normalize did not re-inflate the deduped count");
+
+    const perSession = normalized.sessions.flatMap((session) => session.diagnostics);
+    assert.ok(
+      perSession.length <= budget + 1,
+      `per-session diagnostics stay bounded (got ${perSession.length})`,
+    );
+    assert.ok(
+      JSON.stringify(payload).length < 1_000_000,
+      "the redacted payload stays bounded regardless of line count",
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+test("bounds per-scan diagnostics at MAX_DIAGNOSTICS + overflow (N=10_000)", async () => {
+  await assertDiagnosticsBudget(10_000);
+});
+
+test("bounds per-scan diagnostics at MAX_DIAGNOSTICS + overflow (N=100_000)", async () => {
+  await assertDiagnosticsBudget(100_000);
+});
+
+/**
+ * Register note 7 (owner-approved 2026-12-02): the kind-2 replacement-tree walk
+ * stops at the depth/node caps, and that truncation must not be silent. One
+ * per-file aggregate carries the dropped count (the `oplog-patch-unapplied`
+ * precedent); DR-11 keeps the scan fail-soft and DR-2 keeps fixture content out.
+ */
+test("kind-2 replacement-tree truncation emits one per-file aggregate with the dropped count", async () => {
+  const root = await mkdtemp(join(tmpdir(), "vscode-copilot-adapter-kind2-trunc-"));
+  const relativePath = `workspaceStorage/${HASH_KIND1}/chatSessions/kind2-deep.jsonl`;
+  const absolutePath = join(root, ...relativePath.split("/"));
+  try {
+    const rootLine = {
+      kind: 0,
+      v: {
+        __schemaVersion: 3,
+        version: 3,
+        sessionId: "99999999-9999-4999-8999-999999999999",
+        creationDate: 1730007000000,
+        requests: [],
+      },
+    };
+    // The request row sits deeper than MAX_PATCH_DEPTH, so the walk's depth cap
+    // (not the request shape) is what drops it.
+    let deep: Record<string, unknown> = {
+      requestId: "deep-request",
+      timestamp: 1730007000001,
+      modelId: "deep-model",
+    };
+    for (let depth = 0; depth < 12; depth += 1) deep = { nested: deep };
+    const patchLine = { kind: 2, v: deep };
+
+    await mkdir(dirname(absolutePath), { recursive: true });
+    await writeFile(
+      absolutePath,
+      `${JSON.stringify(rootLine)}\n${JSON.stringify(patchLine)}\n`,
+      "utf8",
+    );
+
+    const result = await scanVsCodeStorage({ root });
+    const rows = result.requests.filter((row) => row.relativePath === relativePath);
+    assert.equal(rows.length, 0, "the depth cap still drops the over-deep row");
+
+    const aggregates = result.diagnostics.filter(
+      (diagnostic) =>
+        diagnostic.code === "oplog-patch-unapplied" && diagnostic.file === relativePath,
+    );
+    assert.equal(aggregates.length, 1, "exactly one per-file truncation aggregate");
+    assert.match(
+      aggregates[0]?.message ?? "",
+      /^1 kind-2 patch subtree/,
+      "the aggregate carries the dropped count and names the kind-2 branch",
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+/**
+ * Register note 11 (owner-approved 2026-12-02): the adapter hands raw storage
+ * ids through unchanged; the id-shape gate is the core boundary. This pins that
+ * handoff at the adapter scan surface: a storage id (session or request) that
+ * fails `STRUCTURAL_ID_PATTERN` reaches egress only as the deterministic hash8
+ * fallback, while an id-shaped value stays verbatim.
+ */
+test("adapter id handoff gates non-id-shaped session and request ids to the hash8 fallback", async () => {
+  const root = await mkdtemp(join(tmpdir(), "vscode-copilot-adapter-id-shape-"));
+  const relativePath = `workspaceStorage/${HASH_CLASS_A}/chatSessions/id-shape.json`;
+  const absolutePath = join(root, ...relativePath.split("/"));
+  try {
+    const snapshot = {
+      __schemaVersion: 3,
+      version: 3,
+      sessionId: "unsafe session id with spaces",
+      creationDate: 1730008000000,
+      requests: [
+        { requestId: "unsafe request id with spaces", timestamp: 1730008000001, modelId: "m" },
+        { requestId: "safe-request_1", timestamp: 1730008000002, modelId: "m" },
+      ],
+    };
+    await mkdir(dirname(absolutePath), { recursive: true });
+    await writeFile(absolutePath, JSON.stringify(snapshot), "utf8");
+
+    const result = await scanVsCodeStorage({ root });
+    const normalized = normalizeScan(result);
+    assert.equal(normalized.sessions.length, 1);
+
+    const sessionId = normalized.sessions[0]?.id ?? "";
+    assert.match(
+      sessionId,
+      /^session-[0-9a-f]{8}$/,
+      "a non-id-shaped session id must fall back to session-<hash8>",
+    );
+    assert.equal(sessionId.includes(" "), false);
+
+    const requestIds = normalized.requests.map((request) => request.id);
+    assert.equal(requestIds.includes("unsafe request id with spaces"), false);
+    assert.equal(
+      requestIds.some((id) => /^request-[0-9a-f]{8}$/.test(id)),
+      true,
+      "a non-id-shaped request id must fall back to request-<hash8>",
+    );
+    assert.ok(requestIds.includes("safe-request_1"), "an id-shaped request id stays verbatim");
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });
 

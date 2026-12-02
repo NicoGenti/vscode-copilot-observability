@@ -630,6 +630,12 @@ export type AdapterDiagnosticCode =
   | "session-state-read-error"
   | "session-state-event-malformed"
   /**
+   * Scan-wide volume cap: pushes past `MAX_DIAGNOSTICS` are dropped and counted,
+   * then reported once at end-of-scan. Count only; the dropped diagnostic
+   * payloads are never carried (DR-2/DR-11).
+   */
+  | "diagnostics-overflow"
+  /**
    * Core-emitted (not produced by the adapter scan):
    * - `orphan-usage`: a request row carried token usage but resolved to no
    *   scanned session, so the usage cannot be attributed.

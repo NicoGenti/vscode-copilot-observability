@@ -52,6 +52,7 @@ export type CoreDiagnosticCode =
   | "project-state-invalid"
   | "session-state-read-error"
   | "session-state-event-malformed"
+  | "diagnostics-overflow"
   | "orphan-usage"
   | "unresolved-child-session"
   | "parent-cycle"

@@ -200,6 +200,74 @@ test("reads sidebar-sessions-state cwd -> sessionIds mappings", async () => {
   });
 });
 
+test("skips project files past the injected read caps with a diagnostic", async () => {
+  await withTempDir(async (directory) => {
+    const workspaceJson = join(directory, "workspaceStorage", HASH_SINGLE, "workspace.json");
+    await writeJsonFile(workspaceJson, { folder: "C:/work/synthetic-capped" });
+
+    const workspaceDiagnostics: AdapterDiagnostic[] = [];
+    const descriptor = await readWorkspaceDescriptor(
+      workspaceJson,
+      HASH_SINGLE,
+      workspaceDiagnostics,
+      undefined,
+      8,
+    );
+    assert.equal(descriptor, undefined);
+    assert.equal(workspaceDiagnostics.length, 1);
+    assert.equal(workspaceDiagnostics[0]?.code, "oversized-file");
+    assert.equal(workspaceDiagnostics[0]?.file, `workspaceStorage/${HASH_SINGLE}/workspace.json`);
+
+    const sidebarDirectory = join(directory, ".copilot", "sidebar-sessions-state");
+    await writeJsonFile(join(sidebarDirectory, "capped.json"), {
+      schemaVersion: 1,
+      cwd: "C:/work/sidebar-capped",
+      sessionIds: ["sidebar-capped-1"],
+    });
+
+    const sidebarDiagnostics: AdapterDiagnostic[] = [];
+    const mappings = await readSidebarSessionMappings(directory, sidebarDiagnostics, 8);
+    assert.deepEqual(mappings, []);
+    assert.equal(sidebarDiagnostics.length, 1);
+    assert.equal(sidebarDiagnostics[0]?.code, "oversized-file");
+    assert.equal(sidebarDiagnostics[0]?.file, ".copilot/sidebar-sessions-state/capped.json");
+  });
+});
+
+/**
+ * MEDIUM-3 regression pin: the read deadline is classified through the signal
+ * kept in scope (`signal.aborted`), not only through the thrown error's name.
+ * Determinism comes from the fixture size, not from a lucky scheduler: 16 MiB
+ * (well under the default 50 MiB cap) cannot be read and UTF-8 decoded inside
+ * a 1 ms deadline even at an optimistic 10 GB/s page-cache rate, so the timeout
+ * branch is reached by construction on every run.
+ */
+test("reports a read-timeout diagnostic when the read deadline elapses", async () => {
+  await withTempDir(async (directory) => {
+    const workspaceJson = join(directory, "workspaceStorage", HASH_SINGLE, "workspace.json");
+    // Synthetic padding keeps the read alive past the deadline; generated in
+    // memory and written once (DR-10 fixture, never committed).
+    await writeJsonFile(workspaceJson, {
+      folder: "C:/work/synthetic-timeout",
+      padding: "x".repeat(16 * 1024 * 1024),
+    });
+
+    const workspaceDiagnostics: AdapterDiagnostic[] = [];
+    const descriptor = await readWorkspaceDescriptor(
+      workspaceJson,
+      HASH_SINGLE,
+      workspaceDiagnostics,
+      undefined,
+      undefined,
+      1,
+    );
+    assert.equal(descriptor, undefined, "an aborted read must not yield a descriptor");
+    assert.equal(workspaceDiagnostics.length, 1);
+    assert.equal(workspaceDiagnostics[0]?.code, "read-timeout");
+    assert.equal(workspaceDiagnostics[0]?.file, `workspaceStorage/${HASH_SINGLE}/workspace.json`);
+  });
+});
+
 test("reads agent-host project state read-only and excludes filtered sessions", async () => {
   await withTempDir(async (directory) => {
     const storePath = join(directory, "agent-host.db");

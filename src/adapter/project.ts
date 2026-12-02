@@ -17,13 +17,14 @@
  */
 
 import { existsSync } from "node:fs";
-import { readdir, readFile } from "node:fs/promises";
+import { readdir, readFile, stat } from "node:fs/promises";
 import { basename, join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 
 import type {
   AdapterDiagnostic,
+  AdapterDiagnosticCode,
   ProjectPathMapping,
   RawAgentHostProjectState,
   RawSessionStateWorkspace,
@@ -33,6 +34,68 @@ import type {
 
 /** `schemaVersion` marker used by synthetic `workspace.yaml` fixtures (DR-12). */
 export const SESSION_STATE_SCHEMA_VERSION = 1;
+
+/**
+ * Mirrors of the adapter caps (`src/adapter/index.ts` `DEFAULT_MAX_FILE_BYTES` /
+ * `DEFAULT_READ_TIMEOUT_MS`). They live here so a direct caller of these
+ * functions still gets the declared guard; `project.ts` must not import the
+ * adapter entry point (DR-13 — that would be a cycle). The scan always passes
+ * its own resolved values.
+ */
+const DEFAULT_MAX_FILE_BYTES = 50 * 1024 * 1024;
+const DEFAULT_READ_TIMEOUT_MS = 10_000;
+
+type CappedRead =
+  | { ok: true; text: string }
+  | {
+      ok: false;
+      code: Extract<AdapterDiagnosticCode, "oversized-file" | "read-timeout" | "file-read-error">;
+      message: string;
+    };
+
+/**
+ * Read one project file under the same size/deadline guard as the adapter
+ * readers: a stat precheck rejects oversized files before any read, and the
+ * read itself carries an abort deadline. Every failure is returned, never
+ * thrown (DR-11).
+ */
+async function readCappedText(
+  absolutePath: string,
+  maxFileBytes: number,
+  readTimeoutMs: number,
+): Promise<CappedRead> {
+  try {
+    const info = await stat(absolutePath);
+    if (info.size > maxFileBytes) {
+      return {
+        ok: false,
+        code: "oversized-file",
+        message: "file exceeds the maximum read size; skipped",
+      };
+    }
+  } catch {
+    return { ok: false, code: "file-read-error", message: "file could not be read; skipped" };
+  }
+
+  // Keep the deadline signal in scope: `AbortSignal.timeout` rejects with the
+  // signal's reason (a TimeoutError), so the thrown error name is not the only
+  // evidence that the deadline elapsed. Classify through `signal.aborted` first
+  // and keep the AbortError name check as a fallback.
+  const signal = AbortSignal.timeout(readTimeoutMs);
+  try {
+    const text = await readFile(absolutePath, { encoding: "utf8", signal });
+    return { ok: true, text };
+  } catch (error) {
+    if (signal.aborted || (error instanceof Error && error.name === "AbortError")) {
+      return {
+        ok: false,
+        code: "read-timeout",
+        message: "read guard elapsed before the file finished; skipped",
+      };
+    }
+    return { ok: false, code: "file-read-error", message: "file could not be read; skipped" };
+  }
+}
 
 const AGENT_HOST_RELATIVE_PATH = "globalStorage/agent-host.db";
 const PROJECT_URI_KEY = "copilot.project.uri";
@@ -58,17 +121,18 @@ export async function readWorkspaceDescriptor(
   workspaceHash: string,
   diagnostics?: AdapterDiagnostic[],
   relativePath = `workspaceStorage/${workspaceHash}/workspace.json`,
+  maxFileBytes = DEFAULT_MAX_FILE_BYTES,
+  readTimeoutMs = DEFAULT_READ_TIMEOUT_MS,
 ): Promise<RawWorkspaceDescriptor | undefined> {
-  let text: string;
-  try {
-    text = await readFile(workspaceJsonPath, "utf8");
-  } catch {
+  const read = await readCappedText(workspaceJsonPath, maxFileBytes, readTimeoutMs);
+  if (!read.ok) {
+    diagnostics?.push({ code: read.code, file: relativePath, message: read.message });
     return undefined;
   }
 
   let parsed: unknown;
   try {
-    parsed = JSON.parse(text);
+    parsed = JSON.parse(read.text);
   } catch {
     diagnostics?.push({
       code: "project-workspace-invalid",
@@ -103,6 +167,8 @@ export async function readWorkspaceDescriptor(
 export async function readWorkspaceStorageProjectMappings(
   root: string,
   diagnostics?: AdapterDiagnostic[],
+  maxFileBytes = DEFAULT_MAX_FILE_BYTES,
+  readTimeoutMs = DEFAULT_READ_TIMEOUT_MS,
 ): Promise<ProjectPathMapping[]> {
   const workspaceStorage = join(root, "workspaceStorage");
   let entries;
@@ -117,7 +183,14 @@ export async function readWorkspaceStorageProjectMappings(
     if (!entry.isDirectory()) continue;
     const workspaceJsonPath = join(workspaceStorage, entry.name, "workspace.json");
     if (!existsSync(workspaceJsonPath)) continue;
-    const descriptor = await readWorkspaceDescriptor(workspaceJsonPath, entry.name, diagnostics);
+    const descriptor = await readWorkspaceDescriptor(
+      workspaceJsonPath,
+      entry.name,
+      diagnostics,
+      undefined,
+      maxFileBytes,
+      readTimeoutMs,
+    );
     if (descriptor === undefined || descriptor.folders.length === 0) continue;
     const projectPath = descriptor.folders[0];
     mappings.push({
@@ -286,6 +359,9 @@ export function sessionStateProjectMapping(
 /** Read `~/.copilot/sidebar-sessions-state/*.json` (`cwd` -> `sessionIds`). */
 export async function readSidebarSessionMappings(
   copilotHome: string,
+  diagnostics?: AdapterDiagnostic[],
+  maxFileBytes = DEFAULT_MAX_FILE_BYTES,
+  readTimeoutMs = DEFAULT_READ_TIMEOUT_MS,
 ): Promise<ProjectPathMapping[]> {
   const directory = join(copilotHome, ".copilot", "sidebar-sessions-state");
   let entries;
@@ -298,9 +374,15 @@ export async function readSidebarSessionMappings(
   const mappings: ProjectPathMapping[] = [];
   for (const entry of entries.sort((left, right) => left.name.localeCompare(right.name))) {
     if (!entry.isFile() || !entry.name.toLowerCase().endsWith(".json")) continue;
+    const relativePath = `.copilot/sidebar-sessions-state/${entry.name}`;
+    const read = await readCappedText(join(directory, entry.name), maxFileBytes, readTimeoutMs);
+    if (!read.ok) {
+      diagnostics?.push({ code: read.code, file: relativePath, message: read.message });
+      continue;
+    }
     let parsed: unknown;
     try {
-      parsed = JSON.parse(await readFile(join(directory, entry.name), "utf8"));
+      parsed = JSON.parse(read.text);
     } catch {
       continue;
     }
@@ -511,6 +593,8 @@ function decodeSqlString(value: unknown): string | undefined {
 const JSON_SCALAR_VALUE = /^(?:true|false|null|-?\d+(?:\.\d+)?)$/i;
 
 /** Absolute POSIX path, drive-letter path or UNC share. */
+// Register note 10: this gate covers only agent-host `copilot.project.*` values;
+// cwd/repository-derived paths stay ungated because projectPath has no FS sink.
 const ABSOLUTE_PROJECT_PATH = /^(?:[a-zA-Z]:[\\/]|[\\/])/u;
 
 /**

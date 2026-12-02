@@ -87,6 +87,25 @@ const MAX_PATCH_NODES = 100_000;
  */
 const MAX_REQUEST_INDEX = 100_000;
 const REQUESTS_PATH_ROOT = "requests";
+/**
+ * Per-scan cap on adapter diagnostics. A malformed op-log can otherwise emit
+ * one diagnostic per line — volume that grows with the file, not with the
+ * sessions. Pushes past this bound are dropped and counted, then reported once
+ * as a `diagnostics-overflow` aggregate (DR-2/DR-11: count only, never the
+ * dropped payloads).
+ */
+const MAX_DIAGNOSTICS = 1_000;
+/**
+ * Keys that must never be written by a scanned kind-1 patch. JSON.parse keeps
+ * `"__proto__"` as an OWN data property, so the guard classifies by own key
+ * name (never by prototype identity) before any record is read or written;
+ * reading `cursor["__proto__"]` would traverse the prototype getter (DR-11).
+ */
+const DANGEROUS_KEYS: ReadonlySet<string> = new Set(["__proto__", "prototype", "constructor"]);
+
+function isDangerousKey(key: string): boolean {
+  return DANGEROUS_KEYS.has(key);
+}
 
 const AGENT_HOST_RELATIVE_PATH = "globalStorage/agent-host.db";
 const COPILOT_CHAT_RELATIVE_PATH = "globalStorage/github.copilot-chat/session-store.db";
@@ -148,6 +167,61 @@ interface RequestReconstructionState {
 
 
 /**
+ * The one diagnostics array every adapter push site writes to. `push` no-ops
+ * past the per-scan budget while counting the dropped entries, so both
+ * transient and retained growth stay bounded at all 31 `index.ts` push sites
+ * and the 5 optional-chained `project.ts` sites without editing any of them
+ * (DR-11: the budget degrades to counts, never a throw).
+ */
+interface DiagnosticsBudget {
+  /** Threaded array; every push site keeps calling `.push` unchanged. */
+  diagnostics: AdapterDiagnostic[];
+  /** Append the single end-of-scan overflow aggregate when pushes were dropped. */
+  finalize(): void;
+}
+
+/**
+ * Create the budgeted diagnostics array. The `push` override is a non-enumerable
+ * own property, so the array still serializes, iterates and deep-equals like a
+ * plain `AdapterDiagnostic[]`. The overflow aggregate is appended past the
+ * budget by a direct index write in {@link DiagnosticsBudget.finalize}.
+ */
+function createDiagnosticsBudget(limit: number): DiagnosticsBudget {
+  const diagnostics: AdapterDiagnostic[] = [];
+  let dropped = 0;
+
+  const budgetedPush = (...items: AdapterDiagnostic[]): number => {
+    for (const item of items) {
+      if (diagnostics.length < limit) {
+        diagnostics[diagnostics.length] = item;
+      } else {
+        dropped += 1;
+      }
+    }
+    return diagnostics.length;
+  };
+
+  Object.defineProperty(diagnostics, "push", {
+    value: budgetedPush,
+    enumerable: false,
+    configurable: true,
+    writable: true,
+  });
+
+  return {
+    diagnostics,
+    finalize(): void {
+      if (dropped === 0) return;
+      diagnostics[diagnostics.length] = {
+        code: "diagnostics-overflow",
+        file: "",
+        message: `${dropped} diagnostic(s) suppressed by the ${limit}-entry per-scan budget`,
+      };
+    },
+  };
+}
+
+/**
  * Scan the VS Code user storage read-only.
  *
  * `options.root` is required to be provided by tests; when omitted it is
@@ -159,10 +233,13 @@ export async function scanVsCodeStorage(
   const root = resolve(options.root ?? resolveDefaultRoot());
   const maxFileBytes = options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES;
   const readTimeoutMs = options.readTimeoutMs ?? DEFAULT_READ_TIMEOUT_MS;
+  // The single allocation boundary: every push site below (and every reader the
+  // scan threads this array into) writes through this budgeted array.
+  const budget = createDiagnosticsBudget(MAX_DIAGNOSTICS);
   const result: AdapterScanResult = {
     sessions: [],
     requests: [],
-    diagnostics: [],
+    diagnostics: budget.diagnostics,
     stats: {
       filesScanned: 0,
       jsonlLines: 0,
@@ -182,7 +259,7 @@ export async function scanVsCodeStorage(
     if (file.source === "class-a") {
       await scanSnapshotFile(file, maxFileBytes, readTimeoutMs, result);
     } else {
-      await scanOpLogFile(file, result);
+      await scanOpLogFile(file, maxFileBytes, readTimeoutMs, result);
     }
   }
 
@@ -197,14 +274,31 @@ export async function scanVsCodeStorage(
   result.stores = storeScan.stores;
   result.stats.sqliteStoresScanned = storeScan.stores.storesScanned.length;
 
-  const sessionState = await scanSessionState(copilotHome, result.diagnostics);
+  const sessionState = await scanSessionState(
+    copilotHome,
+    result.diagnostics,
+    maxFileBytes,
+    readTimeoutMs,
+  );
   result.sessionState = sessionState;
   result.stats.sessionStateSessions = sessionState.length;
 
   const projectMappings: ProjectPathMapping[] = [
-    ...(await readWorkspaceStorageProjectMappings(root, result.diagnostics)),
+    ...(await readWorkspaceStorageProjectMappings(
+      root,
+      result.diagnostics,
+      maxFileBytes,
+      readTimeoutMs,
+    )),
     ...projectMappingsFromStoreSessions(storeScan.stores.sessions),
-    ...(copilotHome === undefined ? [] : await readSidebarSessionMappings(copilotHome)),
+    ...(copilotHome === undefined
+      ? []
+      : await readSidebarSessionMappings(
+          copilotHome,
+          result.diagnostics,
+          maxFileBytes,
+          readTimeoutMs,
+        )),
     ...sessionState
       .map((session) => sessionStateProjectMapping(session.sessionId, session.workspace))
       .filter((mapping): mapping is ProjectPathMapping => mapping !== undefined),
@@ -212,6 +306,7 @@ export async function scanVsCodeStorage(
   ];
   result.projectMappings = projectMappings.sort(compareProjectMappings);
 
+  budget.finalize();
   return result;
 }
 
@@ -407,6 +502,8 @@ function scanSqliteStores(
   const stores = emptyStoreScan();
   const projectMappings: ProjectPathMapping[] = [];
 
+  // Register note 9: these stores are opened by path (existsSync follows symlinks),
+  // unlike the lstat-filtered chat/session discovery; %APPDATA% ACL is the boundary.
   const agentHostPath = join(root, "globalStorage", "agent-host.db");
   if (existsSync(agentHostPath)) {
     const db = openSqliteReadOnly(agentHostPath, AGENT_HOST_RELATIVE_PATH, diagnostics);
@@ -850,6 +947,8 @@ function assignNumber<T extends object>(
 async function scanSessionState(
   copilotHome: string | undefined,
   diagnostics: AdapterDiagnostic[],
+  maxFileBytes: number,
+  readTimeoutMs: number,
 ): Promise<RawSessionStateSession[]> {
   if (copilotHome === undefined) return [];
   const sessionStateRoot = join(copilotHome, ".copilot", "session-state");
@@ -871,16 +970,14 @@ async function scanSessionState(
     const workspacePath = join(directory, "workspace.yaml");
     if (existsSync(workspacePath)) {
       workspacePresent = true;
-      const read = await readBoundedText(
-        workspacePath,
-        DEFAULT_MAX_FILE_BYTES,
-        DEFAULT_READ_TIMEOUT_MS,
-      );
+      const read = await readBoundedText(workspacePath, maxFileBytes, readTimeoutMs);
       if (read.ok) {
         workspace = parseWorkspaceYaml(read.text);
       } else {
         diagnostics.push({
-          code: "session-state-read-error",
+          // Cap failures keep their own code (oversized-file / read-timeout);
+          // a plain I/O failure keeps the session-state carrier code.
+          code: read.code === "file-read-error" ? "session-state-read-error" : read.code,
           file: `${relativePath}/workspace.yaml`,
           message: read.message,
         });
@@ -891,7 +988,14 @@ async function scanSessionState(
     const eventsPresent = existsSync(eventsPath);
     const events: RawSessionStateEvent[] = [];
     if (eventsPresent) {
-      await readSessionStateEvents(eventsPath, `${relativePath}/events.jsonl`, events, diagnostics);
+      await readSessionStateEvents(
+        eventsPath,
+        `${relativePath}/events.jsonl`,
+        events,
+        diagnostics,
+        maxFileBytes,
+        readTimeoutMs,
+      );
     }
 
     sessions.push({
@@ -913,13 +1017,46 @@ async function readSessionStateEvents(
   relativePath: string,
   events: RawSessionStateEvent[],
   diagnostics: AdapterDiagnostic[],
+  maxFileBytes: number,
+  readTimeoutMs: number,
 ): Promise<void> {
+  // Size precheck before the stream is opened: an oversized events.jsonl is
+  // rejected without reading a byte, so the guard also covers a single
+  // unterminated line that readline would otherwise buffer to EOF.
+  try {
+    const info = await stat(absolutePath);
+    if (info.size > maxFileBytes) {
+      diagnostics.push({
+        code: "oversized-file",
+        file: relativePath,
+        message: "file exceeds the maximum read size; skipped",
+      });
+      return;
+    }
+  } catch {
+    diagnostics.push({
+      code: "session-state-read-error",
+      file: relativePath,
+      message: "events file could not be stat'ed",
+    });
+    return;
+  }
+
+  const deadline = Date.now() + readTimeoutMs;
   const stream = createReadStream(absolutePath, { encoding: "utf8" });
   const lines = createInterface({ input: stream, crlfDelay: Infinity });
   let lineNumber = 0;
 
   try {
     for await (const rawLine of lines) {
+      if (Date.now() > deadline) {
+        diagnostics.push({
+          code: "read-timeout",
+          file: relativePath,
+          message: "read guard elapsed before the file finished; skipped",
+        });
+        break;
+      }
       lineNumber += 1;
       const line = rawLine.trim();
       if (line.length === 0) continue;
@@ -1042,6 +1179,8 @@ async function readBoundedText(
     let totalBytes = 0;
 
     for (;;) {
+      // Register note 8: the deadline is checked only between chunk reads, so one
+      // stalled read can overrun it — fine for local disks, not network mounts.
       if (Date.now() > deadline) {
         return {
           ok: false,
@@ -1083,17 +1222,47 @@ async function readBoundedText(
   }
 }
 
-async function scanOpLogFile(file: DiscoveredFile, result: AdapterScanResult): Promise<void> {
+async function scanOpLogFile(
+  file: DiscoveredFile,
+  maxFileBytes: number,
+  readTimeoutMs: number,
+  result: AdapterScanResult,
+): Promise<void> {
+  // Class-B op-logs are gated by the same stat precheck the snapshot reader
+  // uses (`DiscoveredFile.sizeBytes`, no extra syscall): an oversized or
+  // unterminated-line file is skipped before the stream opens, so the per-scan
+  // caps cover every file read.
+  if (file.sizeBytes > maxFileBytes) {
+    result.stats.skipped += 1;
+    result.diagnostics.push({
+      code: "oversized-file",
+      file: file.relativePath,
+      message: "file exceeds the maximum read size; skipped",
+    });
+    return;
+  }
+
+  const deadline = Date.now() + readTimeoutMs;
   const stream = createReadStream(file.absolutePath, { encoding: "utf8" });
   const lines = createInterface({ input: stream, crlfDelay: Infinity });
   let lineNumber = 0;
   let currentSessionId: string | undefined;
   let currentReconstructionKey: string | undefined;
   let unappliedPatches = 0;
+  let truncatedKind2Nodes = 0;
   const reconstructions = new Map<string, RequestReconstructionState>();
 
   try {
     for await (const rawLine of lines) {
+      if (Date.now() > deadline) {
+        result.stats.skipped += 1;
+        result.diagnostics.push({
+          code: "read-timeout",
+          file: file.relativePath,
+          message: "read guard elapsed before the file finished; skipped",
+        });
+        break;
+      }
       lineNumber += 1;
       result.stats.jsonlLines += 1;
       const line = rawLine.trim();
@@ -1181,7 +1350,7 @@ async function scanOpLogFile(file: DiscoveredFile, result: AdapterScanResult): P
           }
         }
       } else if (kind === 2) {
-        extractRequestRows(record.v, file, currentSessionId, result);
+        truncatedKind2Nodes += extractRequestRows(record.v, file, currentSessionId, result);
       } else {
         result.diagnostics.push({
           code: "jsonl-unknown-kind",
@@ -1208,6 +1377,16 @@ async function scanOpLogFile(file: DiscoveredFile, result: AdapterScanResult): P
       code: "oplog-patch-unapplied",
       file: file.relativePath,
       message: `${unappliedPatches} positional op-log patch(es) could not be applied`,
+    });
+  }
+  if (truncatedKind2Nodes > 0) {
+    // Register note 7 (owner-approved 2026-12-02): the kind-2 replacement-tree
+    // walk stops at the depth/node caps; report the truncation with a per-file
+    // aggregate instead of dropping it silently. Count only (DR-2/DR-11).
+    result.diagnostics.push({
+      code: "oplog-patch-unapplied",
+      file: file.relativePath,
+      message: `${truncatedKind2Nodes} kind-2 patch subtree(s) truncated by the depth/node caps`,
     });
   }
 }
@@ -1277,31 +1456,38 @@ function applyPositionalOp(state: RequestReconstructionState, op: PositionalOp):
   if (path.length === 0) {
     const record = asRecord(v);
     if (record === undefined) return false;
-    const row = state.patches.get(index) ?? {};
-    mergeRequestRecord(row, record);
-    state.patches.set(index, row);
-    return true;
+    const existing = state.patches.get(index);
+    const row = existing ?? {};
+    const applied = mergeRequestRecord(row, record);
+    if (Object.keys(row).length > 0) state.patches.set(index, row);
+    return applied;
   }
 
   if (path.length > MAX_PATCH_DEPTH) return false;
   const segments: string[] = [];
   for (const segment of path) {
     if (typeof segment !== "string" || segment.length === 0) return false;
+    if (isDangerousKey(segment)) return false;
     segments.push(segment);
   }
 
   const row = state.patches.get(index) ?? {};
-  state.patches.set(index, row);
-  writeRequestPath(row, segments, v);
-  return true;
+  const applied = writeRequestPath(row, segments, v);
+  if (applied) state.patches.set(index, row);
+  return applied;
 }
 
-/** Last-write-wins deep assignment for kind-1 writes (no snapshot involved). */
+/**
+ * Last-write-wins deep assignment for kind-1 writes (no snapshot involved).
+ * Returns `false` without writing when any segment is a dangerous key; the
+ * set is checked up front so `__proto__` is never read through the getter.
+ */
 function writeRequestPath(
   target: Record<string, unknown>,
   segments: readonly string[],
   value: unknown,
-): void {
+): boolean {
+  if (segments.some((segment) => isDangerousKey(segment))) return false;
   let cursor = target;
   for (let position = 0; position < segments.length - 1; position += 1) {
     const key = segments[position];
@@ -1315,19 +1501,32 @@ function writeRequestPath(
     }
   }
   cursor[segments[segments.length - 1]] = value;
+  return true;
 }
 
-/** Last-write-wins merge of a whole-request positional write. */
+/**
+ * Last-write-wins merge of a whole-request positional write. Own dangerous
+ * keys are skipped, not walked: `asRecord(target["__proto__"])` would return
+ * `Object.prototype` and merge into it. Returns `false` so the caller counts
+ * the partially applied op in `oplog-patch-unapplied` (DR-11).
+ */
 function mergeRequestRecord(
   target: Record<string, unknown>,
   incoming: Record<string, unknown>,
-): void {
+): boolean {
+  let applied = true;
   for (const [key, value] of Object.entries(incoming)) {
+    if (isDangerousKey(key)) {
+      applied = false;
+      continue;
+    }
     const existing = asRecord(target[key]);
     const patch = asRecord(value);
-    if (existing !== undefined && patch !== undefined) mergeRequestRecord(existing, patch);
-    else target[key] = value;
+    if (existing !== undefined && patch !== undefined) {
+      if (!mergeRequestRecord(existing, patch)) applied = false;
+    } else target[key] = value;
   }
+  return applied;
 }
 
 /**
@@ -1344,6 +1543,9 @@ function mergePreferPrimary(
 ): Record<string, unknown> {
   const merged: Record<string, unknown> = { ...secondary };
   for (const [key, value] of Object.entries(primary)) {
+    // Defense in depth: a spread copy is CreateDataProperty-safe, but an
+    // assignment with an own `__proto__` key would invoke the setter.
+    if (isDangerousKey(key)) continue;
     const existing = asRecord(merged[key]);
     const primaryRecord = asRecord(value);
     if (existing !== undefined && primaryRecord !== undefined) {
@@ -1428,16 +1630,33 @@ function hasOwn(record: Record<string, unknown>, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(record, key);
 }
 
+/**
+ * Walk a kind-2 replacement tree and emit one row per request-shaped record.
+ * Returns the number of subtrees the depth/node caps stopped, so the caller can
+ * report an aggregate instead of truncating silently (register note 7).
+ */
 function extractRequestRows(
   patch: unknown,
   file: RawFileRef,
   sessionId: string | undefined,
   result: AdapterScanResult,
-): void {
+): number {
   let visited = 0;
+  let truncated = 0;
+  let nodeCapCounted = false;
 
   const visit = (node: unknown, depth: number): void => {
-    if (depth > MAX_PATCH_DEPTH || visited >= MAX_PATCH_NODES) return;
+    if (depth > MAX_PATCH_DEPTH) {
+      truncated += 1;
+      return;
+    }
+    if (visited >= MAX_PATCH_NODES) {
+      if (!nodeCapCounted) {
+        truncated += 1;
+        nodeCapCounted = true;
+      }
+      return;
+    }
     visited += 1;
 
     if (Array.isArray(node)) {
@@ -1459,6 +1678,7 @@ function extractRequestRows(
   };
 
   visit(patch, 0);
+  return truncated;
 }
 
 /**
