@@ -15,6 +15,11 @@ plan/
 *.token
 .token
 .token.*
+vscode-copilot-observability-token-*.txt
+
+# Key material (never committed)
+*.key
+*.pem
 
 # Local environment
 .env
