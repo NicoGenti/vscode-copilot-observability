@@ -18,7 +18,10 @@
  *    the copy/paste fallback, and use it as the in-process redaction run
  *    secret. The URL line is the only place the token is printed (sibling
  *    style); the token file keeps the same value for manual login.
- * 4. Bind loopback and serve the authenticated API and the built UI.
+ * 4. Bind loopback and serve the authenticated API and the built UI. The UI
+ *    directory is resolved relative to this module (the `dist-server` bundle or
+ *    the `src/server` source), never the current working directory, so the
+ *    server boots from any cwd.
  * 5. On graceful shutdown, close the server and delete the token file.
  *
  * Environment:
@@ -32,15 +35,15 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { existsSync, unlinkSync } from "node:fs";
+import { existsSync, realpathSync, unlinkSync } from "node:fs";
 import { mkdir, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import type { Server } from "node:http";
 import { isIPv4 } from "node:net";
 import type { AddressInfo } from "node:net";
 import { homedir } from "node:os";
-import { join, resolve, sep } from "node:path";
-import { pathToFileURL } from "node:url";
+import { dirname, join, resolve, sep } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { configureRedaction, runScan } from "../core/index.ts";
 import { createRequestHandler, signSessionToken } from "./routes.ts";
@@ -70,7 +73,11 @@ export interface ServerOptions {
   port?: number;
   /** Scan root override; defaults to `VSC_OBSERVABILITY_ROOT` then `%APPDATA%/Code/User`. */
   root?: string;
-  /** Built UI directory; defaults to `dist/ui` (falling back to `dist-ui`). */
+  /**
+   * Built UI directory. Defaults to the bundle-relative `dist-ui` (installed
+   * package), then the repo `dist-ui` and legacy `dist/ui` (source run) — never
+   * the current working directory. See {@link resolveUiDir}.
+   */
   uiDir?: string;
   /** Token-file directory; defaults to `defaultTokenDir()` in the user profile. */
   tokenDir?: string;
@@ -293,11 +300,30 @@ function describeTokenDir(tokenDir: string, overridden: boolean): string {
     : `token dir: ${tokenDir} (WARNING: outside the user profile)`;
 }
 
-function resolveUiDir(): string {
-  const primary = resolve(process.cwd(), "dist", "ui");
-  if (existsSync(primary)) return primary;
-  const legacy = resolve(process.cwd(), "dist-ui");
-  if (existsSync(legacy)) return legacy;
+/**
+ * Resolve the built UI directory relative to THIS module, never the current
+ * working directory, so `npx`/global installs and `node dist-server/server.mjs`
+ * boot from any cwd.
+ *
+ * Candidate order (first existing wins, otherwise the first candidate):
+ * - `../dist-ui`   — installed package (`<pkg>/dist-server` bundle → `<pkg>/dist-ui`);
+ * - `../../dist-ui` — source run (`src/server/index.ts` → repo `dist-ui`);
+ * - `../../dist/ui` — legacy source layout (repo `dist/ui`).
+ *
+ * `moduleDir` is injectable for tests; it defaults to the directory of this
+ * module, derived from `import.meta.url` (source in dev, `dist-server` in the
+ * bundle).
+ */
+export function resolveUiDir(moduleDir: string = dirname(fileURLToPath(import.meta.url))): string {
+  const primary = resolve(moduleDir, "..", "dist-ui");
+  const candidates = [
+    primary,
+    resolve(moduleDir, "..", "..", "dist-ui"),
+    resolve(moduleDir, "..", "..", "dist", "ui"),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
   return primary;
 }
 
@@ -322,6 +348,27 @@ function closeListener(server: Server): Promise<void> {
 
 function formatHostForUrl(host: string): string {
   return host.includes(":") ? `[${host}]` : host;
+}
+
+/**
+ * Decide whether this module is the process entry point.
+ *
+ * `argv[1]` and `import.meta.url` normally match exactly (direct `node
+ * src/server/index.ts`, `node dist-server/server.mjs`, Windows `.cmd` shims).
+ * POSIX package `.bin` entries are symlinks though: `npx`/global installs keep
+ * the link path in `argv[1]` while the ESM loader resolves this module to its
+ * realpath, so the exact compare misses and the server would silently no-op.
+ * The realpath leg closes that case; it fails closed (`false`) on any error,
+ * including a nonexistent `invokedPath`.
+ */
+export function isMainModuleEntry(invokedPath: string | undefined, moduleUrl: string): boolean {
+  if (invokedPath === undefined || invokedPath.length === 0) return false;
+  if (pathToFileURL(invokedPath).href === moduleUrl) return true;
+  try {
+    return pathToFileURL(realpathSync(invokedPath)).href === moduleUrl;
+  } catch {
+    return false;
+  }
 }
 
 async function runMain(): Promise<void> {
@@ -362,7 +409,6 @@ function structuralMessage(error: unknown): string {
   return "unknown startup error";
 }
 
-const invokedPath = process.argv[1];
-if (invokedPath !== undefined && import.meta.url === pathToFileURL(invokedPath).href) {
+if (isMainModuleEntry(process.argv[1], import.meta.url)) {
   void runMain();
 }
