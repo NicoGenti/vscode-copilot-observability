@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { connect as netConnect } from "node:net";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -14,7 +15,12 @@ import {
   STORE_KEYS,
   STORE_LABELS,
 } from "../src/core/index.ts";
-import { assertLoopbackHost, startServer, type RunningServer } from "../src/server/index.ts";
+import {
+  assertLoopbackHost,
+  defaultTokenDir,
+  startServer,
+  type RunningServer,
+} from "../src/server/index.ts";
 import { projectGroupKey } from "../src/server/routes.ts";
 
 /**
@@ -440,6 +446,101 @@ async function request(path: string, options: RequestOptions = {}) {
   return { response, text };
 }
 
+/**
+ * Raw TCP upload helper for the destroy-on-cross pins (card 010 Phase 8). The
+ * `node:http` client destroys the request when the server closes mid-upload, so
+ * this reads the raw response off a `net` socket instead: that is exactly what a
+ * client sees on the wire. Writes a large body in 64 KiB frames, waiting for
+ * `drain` between writes, and counts the bytes the client could hand off. That
+ * count is the deterministic upper bound on what the server consumed: once the
+ * server answers 413 at the crossing and closes, the rest can never be written.
+ * No wall-clock assertions — resolution is driven purely by socket events.
+ */
+interface OversizeUploadResult {
+  status: number;
+  text: string;
+  sentBytes: number;
+  closed: boolean;
+}
+
+function slowOversizeUpload(
+  path: string,
+  body: Buffer,
+  chunked: boolean,
+): Promise<OversizeUploadResult> {
+  const url = new URL(path, app.url);
+  return new Promise((resolvePromise, rejectPromise) => {
+    const socket = netConnect(Number(url.port), url.hostname);
+    let raw = "";
+    let sentBytes = 0;
+    let settled = false;
+
+    const finish = (closed: boolean): void => {
+      if (settled) return;
+      settled = true;
+      const match = /^HTTP\/1\.1 (\d{3})/.exec(raw);
+      const separator = raw.indexOf("\r\n\r\n");
+      const text = separator === -1 ? "" : raw.slice(separator + 4);
+      socket.destroy();
+      resolvePromise({ status: match === null ? 0 : Number(match[1]), text, sentBytes, closed });
+    };
+
+    socket.setEncoding("latin1");
+    socket.on("data", (chunk: string) => {
+      raw += chunk;
+    });
+    socket.on("close", () => finish(true));
+    socket.on("error", (error: NodeJS.ErrnoException) => {
+      // A reset after the response bytes arrived is still a delivered 413.
+      if (raw.length > 0) {
+        finish(true);
+        return;
+      }
+      if (!settled) {
+        settled = true;
+        rejectPromise(
+          new Error(`upload failed before any response arrived (${error.code ?? error.message})`),
+        );
+      }
+    });
+
+    socket.on("connect", () => {
+      const head = [
+        `POST ${url.pathname}${url.search} HTTP/1.1`,
+        `Host: ${url.host}`,
+        "Content-Type: application/json",
+        chunked ? "Transfer-Encoding: chunked" : `Content-Length: ${body.length}`,
+        "",
+        "",
+      ].join("\r\n");
+      socket.write(head);
+
+      const chunkSize = 64 * 1024;
+      let offset = 0;
+      const pump = (): void => {
+        while (!settled && offset < body.length) {
+          const next = body.subarray(offset, offset + chunkSize);
+          offset += next.length;
+          sentBytes += next.length;
+          const frame = chunked
+            ? Buffer.concat([
+                Buffer.from(`${next.length.toString(16)}\r\n`, "latin1"),
+                next,
+                Buffer.from("\r\n", "latin1"),
+              ])
+            : next;
+          if (!socket.write(frame)) {
+            socket.once("drain", pump);
+            return;
+          }
+        }
+        if (!settled && chunked && offset >= body.length) socket.write("0\r\n\r\n");
+      };
+      pump();
+    });
+  });
+}
+
 function assertNoRawFixtureStrings(text: string): void {
   for (const raw of RAW_FIXTURE_STRINGS) {
     assert.equal(text.includes(raw), false, `response leaked raw fixture string: ${raw}`);
@@ -653,6 +754,161 @@ test("prints a ready login URL embedding the token once, plus the token-file fal
   assert.ok(printed.includes(app.tokenFilePath), "startup must keep printing the token file path");
   assert.ok(printed.includes("token file:"), "startup must label the token-file fallback");
   assert.ok(printed.includes("fallback"), "startup must mark the token file as the fallback");
+});
+
+/**
+ * Audit fingerprint `token-file-0600-mode-windows-unenforced-tmpdir-acl`: the
+ * default token location is user-profile-contained, never the shared OS temp
+ * dir. Pure resolution only — nothing is created (DR-10: no profile writes).
+ */
+test("defaultTokenDir resolves inside the user profile without touching the disk", () => {
+  assert.equal(defaultTokenDir(), join(homedir(), ".vscode-copilot-observability"));
+});
+
+test("startup creates the injected token directory recursively before writing", async () => {
+  const nestedTokenDir = join(tempRoot, "nested", "profile", "tokens");
+  const lines: string[] = [];
+  const running = await startServer({
+    host: "127.0.0.1",
+    port: 0,
+    root: scanRoot,
+    uiDir,
+    tokenDir: nestedTokenDir,
+    log: (line) => lines.push(line),
+  });
+
+  try {
+    assert.equal(existsSync(nestedTokenDir), true, "startup must create the token directory");
+    assert.equal(dirname(running.tokenFilePath), nestedTokenDir);
+    const contents = await readFile(running.tokenFilePath, "utf8");
+    assert.equal(contents.trim(), running.token);
+    const printed = lines.join("\n");
+    assert.ok(printed.includes(`token dir: ${nestedTokenDir}`), "startup must log the token dir");
+    assert.ok(printed.includes("caller-provided"), "an injected tokenDir is caller-owned");
+  } finally {
+    await running.close();
+  }
+
+  assert.equal(existsSync(running.tokenFilePath), false, "token file must be removed on close");
+  assert.equal(existsSync(nestedTokenDir), true, "shutdown must not remove the caller directory");
+});
+
+/**
+ * Register notes 27/28 (owner-approved 2026-12-02): the token file is created
+ * with an exclusive flag and the cleanup only ever removes a file THIS run
+ * created. A pre-existing file at the injected `tokenDir` path makes mkdir fail
+ * with EEXIST: startup must reject with the preserved error, never bind, and
+ * never touch the unrelated file.
+ */
+test("startup fails closed when the token directory path is already a file (EEXIST)", async () => {
+  const collidingPath = join(tempRoot, "token-dir-collision");
+  await writeFile(collidingPath, "not a directory", "utf8");
+  const lines: string[] = [];
+  try {
+    await assert.rejects(
+      startServer({
+        host: "127.0.0.1",
+        port: 0,
+        root: scanRoot,
+        uiDir,
+        tokenDir: collidingPath,
+        log: (line) => lines.push(line),
+      }),
+      (error: unknown) => {
+        assert.equal(
+          (error as NodeJS.ErrnoException).code,
+          "EEXIST",
+          "the original filesystem error must be preserved through the cleanup",
+        );
+        return true;
+      },
+    );
+    assert.deepEqual(lines, [], "no ready/login line may be logged after a failed token write");
+    assert.equal(existsSync(collidingPath), true, "the colliding path must not be unlinked");
+  } finally {
+    await rm(collidingPath, { force: true });
+  }
+});
+
+/**
+ * HIGH-1 regression pin: the exclusive `wx` create can also fail with EEXIST
+ * when a foreign file already occupies the injected token file name. That is a
+ * refusal, not a file this run created, so the fail-closed cleanup must leave
+ * it byte-identical on disk (pre-fix the unconditional unlink deleted it).
+ */
+test("startup fails closed when the token file already exists, preserving the foreign file (EEXIST)", async () => {
+  const tokenDir = join(tempRoot, "token-file-collision");
+  await mkdir(tokenDir, { recursive: true });
+  const foreignName = "foreign-token.txt";
+  const foreignPath = join(tokenDir, foreignName);
+  const foreignContents = "FOREIGN-TOKEN-DO-NOT-DELETE\n";
+  await writeFile(foreignPath, foreignContents, "utf8");
+  const lines: string[] = [];
+  try {
+    await assert.rejects(
+      startServer({
+        host: "127.0.0.1",
+        port: 0,
+        root: scanRoot,
+        uiDir,
+        tokenDir,
+        tokenFileName: foreignName,
+        log: (line) => lines.push(line),
+      }),
+      (error: unknown) => {
+        assert.equal(
+          (error as NodeJS.ErrnoException).code,
+          "EEXIST",
+          "the original filesystem error must be preserved through the cleanup",
+        );
+        return true;
+      },
+    );
+    assert.deepEqual(lines, [], "no ready/login line may be logged after a refused token write");
+    assert.equal(
+      await readFile(foreignPath, "utf8"),
+      foreignContents,
+      "the foreign file must not be unlinked or truncated by the fail-closed cleanup",
+    );
+  } finally {
+    await rm(tokenDir, { recursive: true, force: true });
+  }
+});
+
+test("a listen failure after the token write removes the token file (write→listen wrap)", async () => {
+  const firstDir = join(tempRoot, "wrap-first-tokens");
+  const secondDir = join(tempRoot, "wrap-second-tokens");
+  const first = await startServer({
+    host: "127.0.0.1",
+    port: 0,
+    root: scanRoot,
+    uiDir,
+    tokenDir: firstDir,
+    log: () => undefined,
+  });
+  try {
+    await assert.rejects(
+      startServer({
+        host: "127.0.0.1",
+        port: first.port,
+        root: scanRoot,
+        uiDir,
+        tokenDir: secondDir,
+        log: () => undefined,
+      }),
+      (error: unknown) => {
+        assert.equal((error as NodeJS.ErrnoException).code, "EADDRINUSE");
+        return true;
+      },
+    );
+    assert.deepEqual(
+      await readdir(secondDir),
+      [],
+      "a token file written before a failed listen must be unlinked",
+    );
+  } finally {
+    await first.close();
+  }
 });
 
 test("rejects a wrong token without setting a cookie", async () => {
@@ -1701,15 +1957,169 @@ test("returns 404 for unknown API routes only after the auth check", async () =>
   assert.deepEqual(JSON.parse(authorized.text), { error: "not_found" });
 });
 
-test("rejects request bodies over 1 MB with 413", async () => {
-  const oversized = "x".repeat(1024 * 1024 + 1);
+test("rejects a declared content-length body over 1 MB with 413 and stops consuming", async () => {
+  // Register note 38 (owner-approved 2026-12-02): the declared-CL shortcut
+  // answers at the crossing and destroys, so the client cannot hand off the
+  // whole oversized body.
+  const body = Buffer.from("x".repeat(8 * 1024 * 1024));
+  const result = await slowOversizeUpload("/login", body, false);
+  assert.equal(result.status, 413);
+  assert.deepEqual(JSON.parse(result.text), { error: "payload_too_large" });
+  assert.equal(result.closed, true, "the server must close the connection after the 413");
+  assert.ok(
+    result.sentBytes < body.length,
+    `the server must stop consuming early (sent ${result.sentBytes}/${body.length})`,
+  );
+});
+
+test("exchanges a form-urlencoded token for the session cookie with a 303 redirect", async () => {
+  const { response } = await request("/login", {
+    method: "POST",
+    contentType: "application/x-www-form-urlencoded",
+    body: `token=${encodeURIComponent(app.token)}`,
+  });
+  assert.equal(response.status, 303);
+  assert.equal(response.headers.get("location"), "/");
+
+  const setCookie = response.headers.get("set-cookie");
+  assert.ok(setCookie !== null, "a valid form login must set the session cookie");
+  assert.ok(setCookie.startsWith("session="), "cookie name must be session");
+  assert.match(setCookie, /HttpOnly/);
+  assert.match(setCookie, /SameSite=Strict/);
+  assert.match(setCookie, /Path=\//);
+  assert.match(setCookie, /Max-Age=86400/);
+  assert.equal(/Secure/i.test(setCookie), false, "loopback http must not set Secure");
+  assert.equal(response.headers.get("cache-control"), "no-store");
+});
+
+test("rejects a wrong form-urlencoded token without setting a cookie", async () => {
   const { response, text } = await request("/login", {
     method: "POST",
-    contentType: "application/json",
-    body: JSON.stringify({ token: oversized }),
+    contentType: "application/x-www-form-urlencoded",
+    body: `token=${"0".repeat(64)}`,
   });
-  assert.equal(response.status, 413);
-  assert.deepEqual(JSON.parse(text), { error: "payload_too_large" });
+  assert.equal(response.status, 401);
+  assert.equal(response.headers.get("set-cookie"), null);
+  assert.deepEqual(JSON.parse(text), { error: "unauthorized" });
+});
+
+test("rejects a chunked body over 1 MB with 413 and stops consuming at the crossing", async () => {
+  // No Content-Length: the declared-size shortcut cannot fire, so this pins the
+  // streaming branch of readBody (card 010 Phase 6). Phase 8 destroy-on-cross:
+  // the 413 is answered at the byte that crosses the limit and the connection is
+  // destroyed there, so the client never finishes uploading the payload.
+  const body = Buffer.from(JSON.stringify({ token: "x".repeat(8 * 1024 * 1024) }));
+  const result = await slowOversizeUpload("/login", body, true);
+  assert.equal(result.status, 413);
+  assert.deepEqual(JSON.parse(result.text), { error: "payload_too_large" });
+  assert.equal(result.closed, true, "the server must close the connection after the 413");
+  assert.ok(
+    result.sentBytes < body.length,
+    `the server must stop consuming at the crossing (sent ${result.sentBytes}/${body.length})`,
+  );
+});
+
+const OUTSIDE_MARKER = "synthetic-outside-secret-marker";
+
+/**
+ * Static-serving containment suite (card 010 Phase 6). A real temporary UI tree
+ * stands in for `dist/ui`; the sibling "outside" file is what a traversal or a
+ * planted symlink must never reach. Headers stay byte-identical for legitimate
+ * files: index `no-store`, hashed assets `public, max-age=3600`, always nosniff.
+ */
+test("serves the built UI with containment, pinned headers and index fallback", async (t) => {
+  const siteRoot = join(tempRoot, "static-site");
+  const staticUi = join(siteRoot, "ui");
+  const assetsDir = join(staticUi, "assets");
+  await mkdir(assetsDir, { recursive: true });
+
+  const indexBody = "<!doctype html><html><body>synthetic shell</body></html>\n";
+  const assetBody = "export const syntheticStaticAsset = 1;\n";
+  await writeFile(join(staticUi, "index.html"), indexBody, "utf8");
+  await writeFile(join(assetsDir, "app-1234abcd.js"), assetBody, "utf8");
+
+  // Sibling of uiDir: containment must never serve this through /ui/*.
+  const outsideFile = join(siteRoot, "outside-secret.js");
+  await writeFile(outsideFile, `/* ${OUTSIDE_MARKER} */\n`, "utf8");
+
+  const running = await startServer({
+    host: "127.0.0.1",
+    port: 0,
+    root: scanRoot,
+    uiDir: staticUi,
+    tokenDir: join(tempRoot, "static-tokens"),
+    log: () => undefined,
+  });
+
+  try {
+    const get = (path: string) =>
+      fetch(new URL(path, running.url), { redirect: "manual" });
+
+    const index = await get("/");
+    assert.equal(index.status, 200);
+    assert.equal(await index.text(), indexBody);
+    assert.equal(index.headers.get("cache-control"), "no-store");
+    assert.equal(index.headers.get("x-content-type-options"), "nosniff");
+
+    const asset = await get("/ui/assets/app-1234abcd.js");
+    assert.equal(asset.status, 200);
+    assert.equal(await asset.text(), assetBody);
+    assert.equal(asset.headers.get("cache-control"), "public, max-age=3600");
+    assert.equal(asset.headers.get("x-content-type-options"), "nosniff");
+
+    // Containment + unknown-route fallback. Every payload either is rejected or
+    // resolves to the contained SPA shell; none may reach the sibling file.
+    const payloads = [
+      "/ui/%2e%2e/..",
+      "/ui/..%5C..%5C",
+      "/ui/%00",
+      "/ui//outside-secret.js",
+      "/ui/C:%5CWindows%5Cwin.ini",
+      "/ui/unknown/route.js",
+    ];
+    for (const payload of payloads) {
+      const response = await get(payload);
+      const body = await response.text();
+      assert.notEqual(response.status, 500, `${payload} must never 500`);
+      assert.equal(
+        body.includes(OUTSIDE_MARKER),
+        false,
+        `${payload} escaped uiDir containment`,
+      );
+      assert.equal(body, indexBody, `${payload} must resolve to the contained shell`);
+      assert.equal(response.headers.get("cache-control"), "no-store");
+      assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+    }
+
+    // Planted symlink: assets/link.js points at the sibling outside file. The
+    // realpath containment check must reject it. Windows refuses symlink
+    // creation without elevation/Developer Mode — soft-skip with a visible note.
+    let planted = false;
+    try {
+      await symlink(outsideFile, join(assetsDir, "link.js"), "file");
+      planted = true;
+    } catch {
+      planted = false;
+    }
+
+    if (!planted) {
+      t.skip("symlink creation is not permitted on this platform; realpath containment unexercised");
+    } else {
+      const link = await get("/ui/assets/link.js");
+      const linkBody = await link.text();
+      assert.equal(
+        linkBody.includes(OUTSIDE_MARKER),
+        false,
+        "a planted symlink must not serve a file outside uiDir",
+      );
+      assert.equal(link.status, 200);
+      assert.equal(linkBody, indexBody, "the symlink leg falls back to the contained shell");
+      assert.equal(link.headers.get("cache-control"), "no-store");
+      assert.equal(link.headers.get("x-content-type-options"), "nosniff");
+    }
+  } finally {
+    await running.close();
+  }
 });
 
 test("rescans in-process behind the cookie and preserves the project-path posture", async () => {

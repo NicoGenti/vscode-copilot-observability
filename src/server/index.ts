@@ -12,7 +12,8 @@
  *    `POST /api/rescan` rebuilds that snapshot and atomically replaces it
  *    without a restart; request handlers never scan on their own. Boot scan
  *    failures abort startup with a structural message only.
- * 3. Mint a 256-bit random token, write it to an OS temporary token file, print
+ * 3. Mint a 256-bit random token, write it to a 0600 token file inside a
+ *    per-user profile directory (`defaultTokenDir()`, created at startup), print
  *    a ready-to-use login URL embedding that token plus the token-file path as
  *    the copy/paste fallback, and use it as the in-process redaction run
  *    secret. The URL line is the only place the token is printed (sibling
@@ -32,13 +33,13 @@
 
 import { randomBytes } from "node:crypto";
 import { existsSync, unlinkSync } from "node:fs";
-import { unlink, writeFile } from "node:fs/promises";
+import { mkdir, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import type { Server } from "node:http";
 import { isIPv4 } from "node:net";
 import type { AddressInfo } from "node:net";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { homedir } from "node:os";
+import { join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { configureRedaction, runScan } from "../core/index.ts";
@@ -51,6 +52,8 @@ export const DEFAULT_PORT = 4173;
 
 const TOKEN_BYTES = 32;
 const TOKEN_DIR_PREFIX = "vscode-copilot-observability-token-";
+/** Profile-contained default token directory name (never the shared temp dir). */
+const DEFAULT_TOKEN_DIR_NAME = ".vscode-copilot-observability";
 const LOCALHOST_NAME = "localhost";
 const IPV4_LOOPBACK = "127.0.0.1";
 const IPV6_LOOPBACK = "::1";
@@ -69,8 +72,15 @@ export interface ServerOptions {
   root?: string;
   /** Built UI directory; defaults to `dist/ui` (falling back to `dist-ui`). */
   uiDir?: string;
-  /** Token-file directory; defaults to the OS temporary directory. */
+  /** Token-file directory; defaults to `defaultTokenDir()` in the user profile. */
   tokenDir?: string;
+  /**
+   * Token-file name override. Defaults to the per-run unique name
+   * (`vscode-copilot-observability-token-<pid>-<12 hex>.txt`). Exposed solely so
+   * tests can reach the exclusive-create (`wx` → EEXIST) branch; production and
+   * every existing caller leave it unset.
+   */
+  tokenFileName?: string;
   /** Startup line sink; defaults to `console.log`. Tests inject a collector. */
   log?: (line: string) => void;
 }
@@ -120,6 +130,8 @@ export function parsePort(value: string | undefined): number {
  * failure.
  */
 export async function startServer(options: ServerOptions = {}): Promise<RunningServer> {
+  // Register note 25 (accepted): an empty HOST fails closed in assertLoopbackHost
+  // instead of falling back — stricter than needed, never a non-loopback bind.
   const host = assertLoopbackHost(options.host ?? process.env.HOST ?? DEFAULT_HOST);
   const port = options.port ?? parsePort(process.env.PORT);
   const uiDir = options.uiDir ?? resolveUiDir();
@@ -135,35 +147,69 @@ export async function startServer(options: ServerOptions = {}): Promise<RunningS
   const token = randomBytes(TOKEN_BYTES).toString("hex");
   // H1: key every redaction placeholder with this run's secret. The token is
   // already minted for this single process run; it is never logged and never
-  // leaves the machine beyond the 0600 token file.
+  // leaves the machine beyond the 0600 token file (default: inside the user
+  // profile, not the shared OS temp directory).
   // Card 002 user decision (2026-11-26): full project folder paths are visible
   // in the UI and exports, while every other redactable string stays keyed.
   configureRedaction({ runSecret: token, showProjectPaths: true });
-  const tokenFilePath = join(options.tokenDir ?? tmpdir(), tokenFileName());
+  const tokenDirPath = options.tokenDir ?? defaultTokenDir();
+  const tokenFilePath = join(tokenDirPath, options.tokenFileName ?? tokenFileName());
 
+  let listeningServer: Server | undefined;
+  // Set only after the exclusive create resolves: the cleanup below must never
+  // unlink a file this run did not create.
+  let tokenFileCreated = false;
   try {
-    // Best-effort permission restriction; Windows ignores POSIX mode bits.
-    await writeFile(tokenFilePath, `${token}\n`, { encoding: "utf8", mode: 0o600 });
-  } catch {
-    throw new Error("could not write the token file in the OS temporary directory");
-  }
-
-  const server = createServer(
-    createRequestHandler({
-      token,
-      sessionSignature: signSessionToken(token),
-      uiDir,
-      normalized,
-      scanRoot,
-    }),
-  );
-
-  try {
-    await listen(server, port, host);
+    // Audit fingerprint token-file-0600-mode-windows-unenforced-tmpdir-acl:
+    // the default directory is profile-contained so the token's secrecy does not
+    // rest on the ambient temp-dir DACL. POSIX enforces mode 0o600; Windows
+    // ignores POSIX mode bits, so there the boundary is the per-user profile
+    // ACL, not the mode. Recursive mkdir provisions a fresh profile directory
+    // before the token is written; failure stays fail-closed.
+    await mkdir(tokenDirPath, { recursive: true });
+    // Register notes 27/28 (owner-approved 2026-12-02): `wx` is an exclusive
+    // create. The file name is per-run unique (pid + 12 random hex), so EEXIST
+    // can only mean a foreign file already sits at our path: fail closed
+    // instead of truncating it.
+    try {
+      await writeFile(tokenFilePath, `${token}\n`, {
+        encoding: "utf8",
+        mode: 0o600,
+        flag: "wx",
+      });
+    } catch (error) {
+      // A failed write after the exclusive create (ENOSPC/EIO) leaves OUR
+      // partial file behind: mark it ours so the cleanup below unlinks the
+      // token residue. EEXIST proves the file is a foreign one and stays.
+      const code = error instanceof Error ? (error as NodeJS.ErrnoException).code : undefined;
+      if (code !== "EEXIST") tokenFileCreated = true;
+      throw error;
+    }
+    tokenFileCreated = true;
+    listeningServer = createServer(
+      createRequestHandler({
+        token,
+        sessionSignature: signSessionToken(token),
+        uiDir,
+        normalized,
+        scanRoot,
+      }),
+    );
+    await listen(listeningServer, port, host);
   } catch (error) {
-    await unlink(tokenFilePath).catch(() => undefined);
+    // One span from the 0o600 write to a successful listen: a throw in between
+    // unlinks the token file only when THIS run created it. An EEXIST refusal
+    // (mkdir or `wx`) means a foreign file owns the path and stays untouched.
+    // The unlink is best-effort; the original error is preserved (note 28).
+    if (tokenFileCreated) {
+      await unlink(tokenFilePath).catch(() => undefined);
+    }
     throw error;
   }
+  if (listeningServer === undefined) {
+    throw new Error("server handle missing after a successful listen");
+  }
+  const server = listeningServer;
 
   // Post-bind assertion (DR-5): trust the socket, not the request string. A
   // non-loopback bound address is closed and refused structurally.
@@ -180,6 +226,7 @@ export async function startServer(options: ServerOptions = {}): Promise<RunningS
   log(`vscode-copilot-observability listening at ${url}`);
   log(`URL: ${url}/?token=${token}`);
   log(`token file: ${tokenFilePath} (fallback if you prefer copy/paste)`);
+  log(describeTokenDir(tokenDirPath, options.tokenDir !== undefined));
 
   let closed = false;
   const close = async (): Promise<void> => {
@@ -217,6 +264,33 @@ function isBoundLoopbackAddress(address: AddressInfo | string | null): boolean {
 function tokenFileName(): string {
   const suffix = randomBytes(6).toString("hex");
   return `${TOKEN_DIR_PREFIX}${process.pid}-${suffix}.txt`;
+}
+
+/**
+ * Default token-file directory (audit fingerprint
+ * `token-file-0600-mode-windows-unenforced-tmpdir-acl`): a profile-contained
+ * path so the token file's secrecy is not delegated to the shared OS temp
+ * dir's ambient ACL. Pure resolution — nothing is created here.
+ */
+export function defaultTokenDir(): string {
+  return join(homedir(), DEFAULT_TOKEN_DIR_NAME);
+}
+
+/**
+ * Structural (secret-free) startup note for the resolved token directory.
+ * Fail-soft profile sanity only: no ACL is read; Windows secrecy rests on the
+ * per-user profile boundary, and an injected directory is the caller's choice.
+ */
+function describeTokenDir(tokenDir: string, overridden: boolean): string {
+  if (overridden) {
+    return `token dir: ${tokenDir} (caller-provided override; ACL posture is the caller's)`;
+  }
+  const home = resolve(homedir());
+  const candidate = resolve(tokenDir);
+  const contained = candidate === home || candidate.startsWith(`${home}${sep}`);
+  return contained
+    ? `token dir: ${tokenDir} (inside the user profile)`
+    : `token dir: ${tokenDir} (WARNING: outside the user profile)`;
 }
 
 function resolveUiDir(): string {

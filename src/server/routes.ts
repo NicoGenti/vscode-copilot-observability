@@ -27,8 +27,8 @@
  */
 
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
-import { createReadStream } from "node:fs";
-import { stat } from "node:fs/promises";
+import { open, realpath } from "node:fs/promises";
+import type { FileHandle } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { extname, join, resolve, sep } from "node:path";
 
@@ -201,6 +201,8 @@ function parseIsoBound(raw: string, edge: "start" | "end"): number | null {
 
   const hourText = match[4];
   if (hourText === undefined) {
+    // Register note 35: date-only bounds defer to Date.parse; years 0000-0099 may
+    // parse leniently in some engines — unreachable for Copilot-era data.
     const startOfDay = Date.parse(raw);
     if (!Number.isFinite(startOfDay)) return null;
     return edge === "start" ? startOfDay : startOfDay + DAY_MS - 1;
@@ -373,7 +375,7 @@ async function handleLogin(
   try {
     rawBody = await readBody(request, MAX_BODY_BYTES);
   } catch (error) {
-    sendBodyError(response, error);
+    sendBodyError(request, response, error);
     return;
   }
 
@@ -394,6 +396,8 @@ async function handleLogin(
         : undefined;
   }
 
+  // Register note 20 (by design): no rate limit or lockout — the run token is
+  // 256-bit random on a loopback-only listener, so online guessing is infeasible.
   if (typeof provided !== "string" || !constantTimeEquals(provided, context.token)) {
     sendJson(response, 401, { error: "unauthorized" });
     return;
@@ -1319,7 +1323,7 @@ async function handleExport(
   try {
     rawBody = await readBody(request, MAX_BODY_BYTES);
   } catch (error) {
-    sendBodyError(response, error);
+    sendBodyError(request, response, error);
     return;
   }
 
@@ -1399,10 +1403,7 @@ async function handleExport(
 
 async function serveLoginShell(context: RouteContext, response: ServerResponse): Promise<void> {
   const indexFile = join(context.uiDir, "index.html");
-  if (await isFile(indexFile)) {
-    await sendFile(indexFile, response);
-    return;
-  }
+  if (await sendFile(context.uiDir, indexFile, response)) return;
   sendHtml(response, 200, LOGIN_FALLBACK_HTML);
 }
 
@@ -1414,22 +1415,30 @@ async function serveStatic(
   const indexFile = join(context.uiDir, "index.html");
 
   if (pathname === "/") {
-    await sendFile(indexFile, response);
+    await serveFileOrNotFound(context.uiDir, indexFile, response);
     return;
   }
 
   if (pathname.startsWith(UI_MOUNT)) {
+    // `resolveInside` stays the first, text-level gate (null = traversal). The
+    // descriptor open then re-checks containment against the resolved realpath.
     const candidate = resolveInside(context.uiDir, pathname.slice(UI_MOUNT.length));
-    if (candidate !== null && (await isFile(candidate))) {
-      await sendFile(candidate, response);
-      return;
-    }
-    await sendFile(indexFile, response);
+    if (candidate !== null && (await sendFile(context.uiDir, candidate, response))) return;
+    await serveFileOrNotFound(context.uiDir, indexFile, response);
     return;
   }
 
   // SPA fallback: every non-API GET is the client-rendered shell.
-  await sendFile(indexFile, response);
+  await serveFileOrNotFound(context.uiDir, indexFile, response);
+}
+
+async function serveFileOrNotFound(
+  root: string,
+  filePath: string,
+  response: ServerResponse,
+): Promise<void> {
+  if (await sendFile(root, filePath, response)) return;
+  sendJson(response, 404, { error: "not_found" });
 }
 
 function resolveInside(root: string, relativePath: string): string | null {
@@ -1440,30 +1449,64 @@ function resolveInside(root: string, relativePath: string): string | null {
   return candidate;
 }
 
-async function isFile(filePath: string): Promise<boolean> {
+interface ContainedFile {
+  handle: FileHandle;
+  size: number;
+}
+
+/**
+ * Resolve and open a file inside `root` in a single guarded step (card 010
+ * Phase 6). `resolveInside` already rejected textual traversal; this re-checks
+ * the REAL path so a symlink planted under the UI directory cannot point at a
+ * file outside it. The descriptor returned here is the only handle used: `fstat`
+ * supplies the file check and Content-Length and the caller streams from it, so
+ * there is no stat-then-open (TOCTOU) gap between the check and the read.
+ * Returns null for anything not a contained regular file (never throws).
+ */
+async function openContainedFile(root: string, filePath: string): Promise<ContainedFile | null> {
+  const rootReal = await realpath(resolve(root)).catch(() => null);
+  if (rootReal === null) return null;
+  const fileReal = await realpath(filePath).catch(() => null);
+  if (fileReal === null) return null;
+  if (fileReal !== rootReal && !fileReal.startsWith(rootReal + sep)) return null;
+
+  const handle = await open(fileReal, "r").catch(() => null);
+  if (handle === null) return null;
   try {
-    return (await stat(filePath)).isFile();
+    const info = await handle.stat();
+    if (!info.isFile()) {
+      await handle.close().catch(() => undefined);
+      return null;
+    }
+    return { handle, size: info.size };
   } catch {
-    return false;
+    await handle.close().catch(() => undefined);
+    return null;
   }
 }
 
-async function sendFile(filePath: string, response: ServerResponse): Promise<void> {
-  const info = await stat(filePath).catch(() => null);
-  if (info === null || !info.isFile()) {
-    sendJson(response, 404, { error: "not_found" });
-    return;
-  }
+/**
+ * Stream a contained file and report whether it was served. Response headers
+ * are unchanged (`contentTypeFor` / `cacheControlFor` / nosniff); the stream
+ * closes the descriptor when it ends or errors.
+ */
+async function sendFile(
+  root: string,
+  filePath: string,
+  response: ServerResponse,
+): Promise<boolean> {
+  const contained = await openContainedFile(root, filePath);
+  if (contained === null) return false;
 
   response.writeHead(200, {
     "Content-Type": contentTypeFor(filePath),
-    "Content-Length": String(info.size),
+    "Content-Length": String(contained.size),
     "Cache-Control": cacheControlFor(filePath),
     "X-Content-Type-Options": "nosniff",
   });
 
   await new Promise<void>((resolveStream) => {
-    const stream = createReadStream(filePath);
+    const stream = contained.handle.createReadStream();
     stream.on("error", () => {
       response.destroy();
       resolveStream();
@@ -1471,6 +1514,7 @@ async function sendFile(filePath: string, response: ServerResponse): Promise<voi
     stream.on("close", () => resolveStream());
     stream.pipe(response);
   });
+  return true;
 }
 
 function contentTypeFor(filePath: string): string {
@@ -1504,6 +1548,8 @@ function contentTypeFor(filePath: string): string {
   }
 }
 
+// Register note 41 invariant: only the data-free static shell may be cacheable; any
+// future route serving user-influenced content under /ui/* must switch to no-store.
 function cacheControlFor(filePath: string): string {
   return filePath.endsWith("index.html") ? "no-store" : "public, max-age=3600";
 }
@@ -1543,20 +1589,46 @@ function sendJson(
   response.end(body);
 }
 
-function sendBodyError(response: ServerResponse, error: unknown): void {
+function sendBodyError(
+  request: IncomingMessage,
+  response: ServerResponse,
+  error: unknown,
+): void {
   if (error instanceof HttpError) {
+    if (error.status === 413) {
+      // Register note 38 (owner-approved 2026-12-02): stop consuming at the
+      // crossing and close the connection once the status line flushes. A hard
+      // `socket.destroy()` while the upload is unfinished RSTs the loopback
+      // connection and discards the 413 before the client can read it, so the
+      // teardown is an orderly FIN (`socket.end`): the client gets the 413, sees
+      // the exchange close and aborts the rest of the body. The request stays
+      // paused, so the server never drains the payload.
+      sendJson(response, error.status, { error: error.code });
+      response.once("finish", () => {
+        request.socket.end();
+      });
+      return;
+    }
     sendJson(response, error.status, { error: error.code });
     return;
   }
   sendJson(response, 400, { error: "bad_request" });
 }
 
-/** Bounded request-body reader; over-limit bodies yield 413 (never buffered). */
+/**
+ * Bounded request-body reader; over-limit bodies yield 413 (never buffered).
+ *
+ * Register note 38 (owner-approved 2026-12-02): the limit is answered at the
+ * crossing, not only at `end`. The request is paused and the 413 rejection fires
+ * immediately; `sendBodyError` closes the connection after the status line, so a
+ * chunked or lying declared-length upload cannot make the server consume the
+ * rest of the payload.
+ */
 function readBody(request: IncomingMessage, limit: number): Promise<string> {
   return new Promise((resolveBody, rejectBody) => {
     const declared = Number(request.headers["content-length"]);
     if (Number.isFinite(declared) && declared > limit) {
-      request.resume();
+      request.pause();
       rejectBody(new HttpError(413, "payload_too_large"));
       return;
     }
@@ -1571,18 +1643,19 @@ function readBody(request: IncomingMessage, limit: number): Promise<string> {
       if (total > limit) {
         tooLarge = true;
         chunks.length = 0;
+        request.pause();
+        rejectBody(new HttpError(413, "payload_too_large"));
         return;
       }
       chunks.push(chunk);
     });
     request.on("end", () => {
-      if (tooLarge) {
-        rejectBody(new HttpError(413, "payload_too_large"));
-        return;
-      }
+      if (tooLarge) return;
       resolveBody(Buffer.concat(chunks).toString("utf8"));
     });
-    request.on("error", () => rejectBody(new HttpError(400, "request_error")));
+    request.on("error", () => {
+      if (!tooLarge) rejectBody(new HttpError(400, "request_error"));
+    });
   });
 }
 
@@ -1603,6 +1676,8 @@ function isAuthenticated(context: RouteContext, request: IncomingMessage): boole
   return constantTimeEquals(provided, context.sessionSignature);
 }
 
+// Register note 23 (accepted): the first matching pair wins, so a sibling
+// loopback process can shadow the cookie (owner lockout only; HMAC unforgeable).
 function readCookie(header: string | undefined, name: string): string | null {
   if (header === undefined) return null;
   for (const part of header.split(";")) {
@@ -1614,6 +1689,8 @@ function readCookie(header: string | undefined, name: string): string | null {
   return null;
 }
 
+// Register notes 22/32: no Secure flag — DR-5 keeps transport loopback-only HTTP;
+// any future non-loopback transport must add TLS plus Secure here.
 function serializeSessionCookie(signature: string): string {
   return [
     `${SESSION_COOKIE_NAME}=${signature}`,
