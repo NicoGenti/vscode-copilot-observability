@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented here, in Keep a Changelog shape. Versions are plain headings; no external links.
 
-## 0.1.0 (unreleased)
+## 0.1.0 (2026-12-02)
 
 ### Added
 
