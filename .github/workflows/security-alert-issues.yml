@@ -34,7 +34,14 @@ jobs:
 
           alerts=$(gh api \
             "repos/${REPO}/code-scanning/alerts?state=open&per_page=100" \
-            --paginate)
+            --paginate \
+            --jq '.[]' \
+            2>/dev/null || true)
+
+          if [[ -z "${alerts}" ]]; then
+            echo "::notice::Code scanning alerts unavailable or empty — nothing to triage"
+            exit 0
+          fi
 
           # Some Snyk rules reach the alerts API without
           # rule.security_severity_level, so the most recent Snyk Code SARIF
@@ -54,7 +61,7 @@ jobs:
               2>/dev/null || true)
 
             if [[ -n "${sarif}" ]]; then
-              severity_map=$(echo "${sarif}" | jq -c '
+              severity_map=$(printf '%s\n' "${sarif}" | jq -c '
                 [
                   .runs[]?.tool.driver.rules[]?
                   | (.properties | if type == "object" then . else {} end) as $props
@@ -102,40 +109,39 @@ jobs:
 
           echo "Resolved Snyk SARIF severity map: ${severity_map}"
 
-          echo "$alerts" | jq -c '.[]' | while read -r alert; do
-            alert_number=$(echo "$alert" | jq -r '.number')
-            title=$(echo "$alert" | jq -r '.rule.description // .rule.id')
-            rule=$(echo "$alert" | jq -r '.rule.id // empty')
-            tool=$(echo "$alert" | jq -r '.tool.name')
-            html_url=$(echo "$alert" | jq -r '.html_url')
-            instance=$(echo "$alert" | jq -r '.most_recent_instance')
-            file=$(echo "$instance" | jq -r '.location.path // "unknown"')
-            line=$(echo "$instance" | jq -r '.location.start_line // "unknown"')
-            message=$(echo "$instance" | jq -r '.message.text // "No message available."')
+          # One lookup of every existing issue body (closed issues included), so
+          # the per-alert dedup below is a local grep with no API call.
+          existing_bodies=$(
+            gh issue list \
+              --repo "${REPO}" \
+              --state all \
+              --limit 200 \
+              --json body \
+              --jq '.[].body' 2>/dev/null || true
+          )
+          existing_tokens=$(printf '%s\n' "${existing_bodies}" | grep -o 'code-scanning-alert:[0-9]*' || true)
 
-            reported_severity=$(echo "$alert" | jq -r '.rule.security_severity_level // empty')
+          printf '%s\n' "${alerts}" | while read -r alert; do
+            alert_number=$(printf '%s\n' "${alert}" | jq -r '.number')
+            title=$(printf '%s\n' "${alert}" | jq -r '.rule.description // .rule.id')
+            rule=$(printf '%s\n' "${alert}" | jq -r '.rule.id // empty')
+            tool=$(printf '%s\n' "${alert}" | jq -r '.tool.name')
+            html_url=$(printf '%s\n' "${alert}" | jq -r '.html_url')
+            instance=$(printf '%s\n' "${alert}" | jq -r '.most_recent_instance')
+            file=$(printf '%s\n' "${instance}" | jq -r '.location.path // "unknown"')
+            line=$(printf '%s\n' "${instance}" | jq -r '.location.start_line // "unknown"')
+            message=$(printf '%s\n' "${instance}" | jq -r '.message.text // "No message available."')
+
+            reported_severity=$(printf '%s\n' "${alert}" | jq -r '.rule.security_severity_level // empty')
             severity=""
             if [[ -n "${reported_severity}" ]]; then
-              severity=$(echo "${reported_severity}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+              severity=$(printf '%s\n' "${reported_severity}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
             fi
             if [[ -z "${severity}" || "${severity}" == "null" || "${severity}" == "unknown" ]]; then
-              severity=$(echo "${severity_map}" | jq -r --arg rule "${rule}" '.[$rule] // empty')
+              severity=$(printf '%s\n' "${severity_map}" | jq -r --arg rule "${rule}" '.[$rule] // empty')
             fi
             if [[ -z "${severity}" || "${severity}" == "null" ]]; then
               severity="unknown"
-            fi
-
-            marker="<!-- code-scanning-alert:${alert_number} -->"
-
-            existing=$(gh issue list \
-              --repo "${REPO}" \
-              --search "in:body \"${marker}\"" \
-              --json number \
-              --jq '.[0].number // ""')
-
-            if [[ -n "$existing" ]]; then
-              echo "Issue already exists for alert #${alert_number}: #$existing"
-              continue
             fi
 
             if [[ "${severity}" == "unknown" ]]; then
@@ -146,6 +152,14 @@ jobs:
               echo "::notice::Skipping alert #${alert_number} (${rule}): effective severity '${severity}' is below the high threshold"
               continue
             fi
+
+            if printf '%s\n' "${existing_tokens}" | grep -qx "code-scanning-alert:${alert_number}"; then
+              echo "Alert #${alert_number} is already tracked; skipping"
+              continue
+            fi
+
+            marker="<!-- code-scanning-alert:${alert_number} -->"
+            token="code-scanning-alert:${alert_number}"
 
             case "${rule}" in
               *XSS*|*xss*)
@@ -170,6 +184,7 @@ jobs:
 
             body=$(cat <<EOF
           ${marker}
+          ${token}
 
           ## Security alert
 
@@ -192,9 +207,11 @@ jobs:
           EOF
           )
 
-            gh issue create \
+            if ! gh issue create \
               --repo "${REPO}" \
               --title "Security: ${title} (${file}:${line})" \
               --body "$body" \
-              --label "bug" --label "needs-triage"
+              --label "bug" --label "needs-triage"; then
+              echo "::error::Failed to create issue for alert #${alert_number} (${rule})"
+            fi
           done
