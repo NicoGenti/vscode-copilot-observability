@@ -271,6 +271,34 @@ test("Fixture C: missing/malformed/empty provider_data falls back to the uuid jo
     result.diagnostics.some((diagnostic) => diagnostic.code === "unexpected-schema-version"),
     false,
   );
+
+  // The normalized fallback is the pre-fix uuid join: one session per C uuid,
+  // one request on it, and no new orphan/link diagnostics.
+  const normalized = normalizeScan(result);
+  assert.equal(
+    normalized.diagnostics.some((diagnostic) => diagnostic.code === "orphan-usage"),
+    false,
+  );
+  assert.equal(
+    normalized.diagnostics.some(
+      (diagnostic) =>
+        diagnostic.code === "parent-cycle" ||
+        diagnostic.code === "unresolved-child-session",
+    ),
+    false,
+  );
+  for (const [sessionId] of cases) {
+    assert.equal(
+      normalized.sessions.filter((session) => session.id === `cli-${sessionId}`).length,
+      1,
+      sessionId,
+    );
+    assert.equal(
+      normalized.requests.filter((request) => request.sessionId === `cli-${sessionId}`).length,
+      1,
+      sessionId,
+    );
+  }
 });
 
 /**
