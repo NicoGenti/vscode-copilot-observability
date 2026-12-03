@@ -17,6 +17,7 @@ export default tseslint.config(
       ".context/**",
       "plan/**",
       ".opencode/**",
+      "site/.astro/**",
       "package-lock.json",
     ],
   },

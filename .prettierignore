@@ -6,3 +6,5 @@ package-lock.json
 .context/
 .opencode/
 plan/
+site/src/styles/theme/
+site/.astro/
