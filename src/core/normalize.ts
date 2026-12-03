@@ -24,7 +24,9 @@ import type {
   RawMessage,
   RawRequestRow,
   RawSession,
+  RawSessionStateEvent,
   RawSessionStateSession,
+  RawSessionStateToolExecution,
   RawStoreSession,
   RawStoreUsageEvent,
   RawSummaryUsage,
@@ -42,9 +44,11 @@ import type {
   RequestContentEntry,
   RequestContentPart,
   RequestContentRound,
+  RequestContentStep,
   RequestTiming,
   Session,
   TokenUsage,
+  VirtualTurnStats,
 } from "./types.ts";
 
 const UNKNOWN_MODEL = "unknown-model";
@@ -230,6 +234,23 @@ export function normalizeScan(
   const links = computeSessionLinks(result, sessions, sessionIds);
   extraDiagnostics.push(...links.diagnostics);
 
+  // Card 015 Phase 2: replace the per-usage-row requests of a session that
+  // carries materialized `events.jsonl` content with one virtual request per
+  // J1 turn group (usage = SUM, steps = J3-attached event turns only).
+  const accumulatorCountBySession = new Map<string, number>();
+  for (const accumulator of requests.values()) {
+    accumulatorCountBySession.set(
+      accumulator.sessionKey,
+      (accumulatorCountBySession.get(accumulator.sessionKey) ?? 0) + 1,
+    );
+  }
+  const virtualTurns = buildVirtualTurnRequests(
+    result,
+    sessions,
+    sessionIds,
+    accumulatorCountBySession,
+  );
+
   const diagnostics = dedupeDiagnostics([
     ...result.diagnostics,
     ...diagsFromAdapter,
@@ -239,6 +260,7 @@ export function normalizeScan(
   const materializedRequests: Request[] = [];
   const requestsBySessionKey = new Map<string, Request[]>();
   for (const accumulator of requests.values()) {
+    if (virtualTurns?.suppressedSessionKeys.has(accumulator.sessionKey) === true) continue;
     const sessionId =
       sessionIds.get(accumulator.sessionKey) ?? `session-${hash8(accumulator.sessionKey)}`;
     const request = materializeRequest(accumulator, sessionId);
@@ -246,6 +268,14 @@ export function normalizeScan(
     const bucket = requestsBySessionKey.get(accumulator.sessionKey);
     if (bucket === undefined) requestsBySessionKey.set(accumulator.sessionKey, [request]);
     else bucket.push(request);
+  }
+  if (virtualTurns !== undefined) {
+    for (const [sessionKey, virtualRequests] of virtualTurns.requestsBySessionKey) {
+      const bucket = requestsBySessionKey.get(sessionKey);
+      if (bucket === undefined) requestsBySessionKey.set(sessionKey, [...virtualRequests]);
+      else bucket.push(...virtualRequests);
+      materializedRequests.push(...virtualRequests);
+    }
   }
   materializedRequests.sort(compareRequests);
 
@@ -271,6 +301,7 @@ export function normalizeScan(
     requests: materializedRequests,
     diagnostics,
     stats: result.stats,
+    ...(virtualTurns === undefined ? {} : { virtualTurns: virtualTurns.stats }),
   };
 }
 
@@ -756,6 +787,619 @@ function reasoningTextFrom(
 /** `RawTextCarrier`: a non-empty string is text; the verified `[]` is absence. */
 function textCarrier(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+/* ---------------------------- card 015 Phase 2: virtual turn requests */
+
+/**
+ * J3 window (probe 576/625): the ONLY permitted cross-source correlation. A
+ * usage row and an event share a turn only within this distance; rows outside
+ * it stay metric-only and are never step-attributed.
+ */
+const USAGE_EVENT_WINDOW_MS = 1000;
+
+/** One `events.jsonl` agent turn, grouped by the events' own handles. */
+interface EventTurn {
+  events: RawSessionStateEvent[];
+  steps: RequestContentStep[];
+  /** Finite timestamps of the step-producing events (J3 anchors). */
+  anchors: number[];
+}
+
+/** One J1 turn group: every usage row carrying the same `turn_index`. */
+interface TurnUsageBucket {
+  turnIndex: number;
+  rows: RawStoreUsageEvent[];
+  timestamps: number[];
+  steps: RequestContentStep[];
+}
+
+interface VirtualTurnPlan {
+  /** Session keys whose per-usage-row requests are replaced. */
+  suppressedSessionKeys: Set<string>;
+  requestsBySessionKey: Map<string, Request[]>;
+  stats: VirtualTurnStats;
+}
+
+/**
+ * Build one virtual request per J1 turn group (card 015 Phase 2).
+ *
+ * Rules, in order:
+ * - inputs are the adapter's own records: `result.sessionState` (events) and
+ *   `stores.usageEvents` (J1 rows). Nothing else is read: the `turns` table
+ *   stays unread and `session.usage_record` is never a metric source.
+ * - a session takes part only when at least one of its event-turns yields a
+ *   step; a content-free session keeps today's per-usage-row requests
+ *   byte-identically (DR-11 fallback).
+ * - usage rows are grouped by `turnIndex` (J1: 625/625 in the probe). A row
+ *   without a numeric `turnIndex`, or a per-row request count that does not
+ *   match the row count, sends the whole session back to the fallback (never a
+ *   silent drop, never a double count).
+ * - an event-turn attaches to the nearest turn group whose usage rows are
+ *   within {@link USAGE_EVENT_WINDOW_MS} of one of its step timestamps
+ *   (J3: 576/625), at most once. `events.turnId` is an agent-turn handle and is
+ *   NEVER compared with `turn_index`; J2 (`event_id` <-> `events.id`) is unused.
+ * - the turn's usage is the SUM of its rows, so totals over the virtual requests
+ *   equal the pre-change totals; `content.usageRows` is the honesty label.
+ * - a turn without an attached event-turn keeps `content: null` (metrics intact,
+ *   honest empty state); unattached event-turns are counted, never displayed.
+ */
+function buildVirtualTurnRequests(
+  result: AdapterScanResult,
+  sessions: ReadonlyMap<string, SessionAccumulator>,
+  sessionIds: ReadonlyMap<string, string>,
+  accumulatorCountBySession: ReadonlyMap<string, number>,
+): VirtualTurnPlan | undefined {
+  const sessionState = result.sessionState ?? [];
+  const usageEvents = result.stores?.usageEvents ?? [];
+  if (sessionState.length === 0 || usageEvents.length === 0) return undefined;
+
+  const aliasToId = buildSessionAliasMap(sessions, sessionIds);
+  const keyById = new Map<string, string>();
+  for (const [key, id] of sessionIds) keyById.set(id, key);
+  const keyFor = (value: string | undefined): string | undefined => {
+    if (value === undefined || value.length === 0) return undefined;
+    for (const candidate of idAliases(value)) {
+      const id = aliasToId.get(candidate);
+      if (id === undefined) continue;
+      const key = keyById.get(id);
+      if (key !== undefined) return key;
+    }
+    return undefined;
+  };
+
+  const eventsBySession = new Map<string, RawSessionStateEvent[]>();
+  for (const entry of sessionState) {
+    const key = keyFor(entry.sessionId);
+    if (key === undefined || entry.events.length === 0) continue;
+    const bucket = eventsBySession.get(key);
+    if (bucket === undefined) eventsBySession.set(key, [...entry.events]);
+    else bucket.push(...entry.events);
+  }
+
+  const usageBySession = new Map<string, RawStoreUsageEvent[]>();
+  for (const usage of usageEvents) {
+    const key = keyFor(usage.sessionId);
+    if (key === undefined) continue;
+    const bucket = usageBySession.get(key);
+    if (bucket === undefined) usageBySession.set(key, [usage]);
+    else bucket.push(usage);
+  }
+
+  const stats: VirtualTurnStats = {
+    sessions: 0,
+    turns: 0,
+    usageRows: 0,
+    attachedRows: 0,
+    metricOnlyRows: 0,
+    unattachedEventTurns: 0,
+    fallbackSessions: 0,
+  };
+  const suppressedSessionKeys = new Set<string>();
+  const requestsBySessionKey = new Map<string, Request[]>();
+
+  for (const [sessionKey, events] of eventsBySession) {
+    const rows = usageBySession.get(sessionKey);
+    if (rows === undefined || rows.length === 0) continue;
+
+    const eventTurns = eventTurnsFrom(events).filter((turn) => turn.steps.length > 0);
+    if (eventTurns.length === 0) continue;
+
+    const buckets: TurnUsageBucket[] = [];
+    if (!groupUsageByTurn(rows, buckets)) {
+      stats.fallbackSessions += 1;
+      continue;
+    }
+    // Double-count guard: every usage row must have exactly one per-row request
+    // to replace; anything else keeps today's rows (never a silent drop).
+    if ((accumulatorCountBySession.get(sessionKey) ?? 0) !== rows.length) {
+      stats.fallbackSessions += 1;
+      continue;
+    }
+
+    const anchors = eventTurns.flatMap((turn) => turn.anchors);
+    let unattached = 0;
+    for (const turn of eventTurns) {
+      const target = nearestTurnBucket(turn.anchors, buckets);
+      if (target === null) {
+        unattached += 1;
+        continue;
+      }
+      target.steps.push(...turn.steps);
+    }
+
+    let attached = 0;
+    let metricOnly = 0;
+    for (const bucket of buckets) {
+      for (const row of bucket.rows) {
+        if (anchorsWithinWindow(usageRowTimestamp(row), anchors)) attached += 1;
+        else metricOnly += 1;
+      }
+    }
+
+    const sessionId = sessionIds.get(sessionKey) ?? `session-${hash8(sessionKey)}`;
+    const requests = buckets
+      .sort((left, right) => left.turnIndex - right.turnIndex)
+      .map((bucket) => virtualTurnRequest(sessionKey, sessionId, bucket));
+
+    suppressedSessionKeys.add(sessionKey);
+    requestsBySessionKey.set(sessionKey, requests);
+    stats.sessions += 1;
+    stats.turns += requests.length;
+    stats.usageRows += rows.length;
+    stats.attachedRows += attached;
+    stats.metricOnlyRows += metricOnly;
+    stats.unattachedEventTurns += unattached;
+  }
+
+  return { suppressedSessionKeys, requestsBySessionKey, stats };
+}
+
+/**
+ * Group the session's usage rows by `turn_index` (J1). Returns `false` when any
+ * row has no integer `turnIndex`: the caller then keeps today's rows instead of
+ * inventing a group.
+ */
+function groupUsageByTurn(
+  rows: readonly RawStoreUsageEvent[],
+  buckets: TurnUsageBucket[],
+): boolean {
+  const byTurnIndex = new Map<number, TurnUsageBucket>();
+  for (const row of rows) {
+    const turnIndex = row.turnIndex;
+    if (typeof turnIndex !== "number" || !Number.isInteger(turnIndex)) return false;
+    let bucket = byTurnIndex.get(turnIndex);
+    if (bucket === undefined) {
+      bucket = { turnIndex, rows: [], timestamps: [], steps: [] };
+      byTurnIndex.set(turnIndex, bucket);
+      buckets.push(bucket);
+    }
+    bucket.rows.push(row);
+  }
+  for (const bucket of buckets) {
+    bucket.rows = sortUsageRows(bucket.rows);
+    bucket.timestamps = bucket.rows.map(usageRowTimestamp).filter(isFiniteNumber);
+  }
+  return true;
+}
+
+/** Deterministic row order inside one turn: timestamp, then a structural tiebreak. */
+function sortUsageRows(rows: readonly RawStoreUsageEvent[]): RawStoreUsageEvent[] {
+  return [...rows].sort((left, right) => {
+    const leftTime = usageRowTimestamp(left);
+    const rightTime = usageRowTimestamp(right);
+    if (leftTime !== rightTime) {
+      if (leftTime === null) return 1;
+      if (rightTime === null) return -1;
+      return leftTime - rightTime;
+    }
+    return usageRowIdentity(left).localeCompare(usageRowIdentity(right));
+  });
+}
+
+/** Content-free structural identity of one usage row (never user text). */
+function usageRowIdentity(row: RawStoreUsageEvent): string {
+  return [
+    row.eventId ?? "",
+    row.agentId ?? "",
+    row.model ?? "",
+    row.createdAt ?? "",
+    row.inputTokens ?? "",
+    row.outputTokens ?? "",
+    row.cacheReadTokens ?? "",
+    row.reasoningTokens ?? "",
+  ].join("|");
+}
+
+function usageRowTimestamp(row: RawStoreUsageEvent): number | null {
+  const createdAt = row.createdAt;
+  if (createdAt === undefined || createdAt.length === 0) return null;
+  const parsed = Date.parse(createdAt);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/** Nearest J3-compatible turn group; ties break on the lower `turnIndex`. */
+function nearestTurnBucket(
+  anchors: readonly number[],
+  buckets: readonly TurnUsageBucket[],
+): TurnUsageBucket | null {
+  let best: TurnUsageBucket | null = null;
+  let bestDistance = Number.POSITIVE_INFINITY;
+  for (const bucket of buckets) {
+    for (const anchor of anchors) {
+      for (const timestamp of bucket.timestamps) {
+        const distance = Math.abs(anchor - timestamp);
+        if (distance > USAGE_EVENT_WINDOW_MS) continue;
+        const closer = distance < bestDistance;
+        const tiedLower =
+          distance === bestDistance && best !== null && bucket.turnIndex < best.turnIndex;
+        if (closer || tiedLower) {
+          best = bucket;
+          bestDistance = distance;
+        }
+      }
+    }
+  }
+  return best;
+}
+
+/** `true` when some anchor is inside the J3 window of the timestamp. */
+function anchorsWithinWindow(timestamp: number | null, anchors: readonly number[]): boolean {
+  if (timestamp === null) return false;
+  for (const anchor of anchors) {
+    if (Math.abs(anchor - timestamp) <= USAGE_EVENT_WINDOW_MS) return true;
+  }
+  return false;
+}
+
+/**
+ * One virtual turn request. `timing.firstProgressMs` stays `null` (store usage
+ * rows carry no first-progress anchor); elapsed and wait are SUMS so the
+ * per-session distributions keep their total mass.
+ */
+function virtualTurnRequest(
+  sessionKey: string,
+  sessionId: string,
+  bucket: TurnUsageBucket,
+): Request {
+  const timestamp = bucket.timestamps.length === 0 ? null : Math.min(...bucket.timestamps);
+  const modelId =
+    bucket.rows.map((row) => nonEmpty(row.model)).find((value) => value !== null) ??
+    UNKNOWN_MODEL;
+  const usage = sumUsageRows(bucket.rows);
+  const elapsed = sumPresent(bucket.rows.map((row) => finiteOrNull(row.durationMs)));
+  const wait = sumPresent(bucket.rows.map((row) => finiteOrNull(row.timeToFirstTokenMs)));
+  const content: RequestContent | null =
+    bucket.steps.length === 0
+      ? null
+      : {
+          promptText: null,
+          promptParts: [],
+          responseEntries: [],
+          toolCallRounds: [],
+          reasoningText: [],
+          steps: bucket.steps,
+          usageRows: bucket.rows.length,
+        };
+  return {
+    id: virtualTurnRequestId(sessionKey, bucket.turnIndex, bucket.rows),
+    sessionId,
+    timestamp,
+    modelId,
+    timing: { firstProgressMs: null, totalElapsedMs: elapsed },
+    waitMs: wait,
+    usage,
+    vote: null,
+    content,
+  };
+}
+
+/**
+ * Deterministic virtual request id (card 015 Phase 2, SC6).
+ *
+ * Derivation: `turn-<sha256(session key | turnIndex | first contributing usage
+ * event_id)[0..16]>`. Two scans of unchanged storage produce the same string,
+ * and it matches `/^[A-Za-z0-9._-]{1,128}$/` (DR-3), so it passes the id gate
+ * verbatim. The event id comes from the turn's deterministically ordered rows;
+ * a row without one contributes the empty string.
+ */
+function virtualTurnRequestId(
+  sessionKey: string,
+  turnIndex: number,
+  rows: readonly RawStoreUsageEvent[],
+): string {
+  const firstEventId =
+    rows.map((row) => nonEmpty(row.eventId)).find((value) => value !== null) ?? "";
+  const identity = `${sessionKey}|turn:${turnIndex}|${firstEventId}`;
+  return `turn-${createHash("sha256").update(identity, "utf8").digest("hex").slice(0, 16)}`;
+}
+
+/**
+ * SUM of the group's usage counters, total-preserving: each row contributes the
+ * effective total `computeTokenTotal` used per row before aggregation, so the
+ * session total is identical to the pre-change one.
+ */
+function sumUsageRows(rows: readonly RawStoreUsageEvent[]): TokenUsage | null {
+  if (rows.length === 0) return null;
+  const promptTokens = sumPresent(rows.map((row) => finiteOrNull(row.inputTokens)));
+  const outputTokens = sumPresent(rows.map((row) => finiteOrNull(row.outputTokens)));
+  const cachedTokens = sumPresent(rows.map((row) => finiteOrNull(row.cacheReadTokens)));
+  const reasoningTokens = sumPresent(rows.map((row) => finiteOrNull(row.reasoningTokens)));
+  let totalTokens = 0;
+  let seen = false;
+  for (const row of rows) {
+    const input = finiteOrNull(row.inputTokens);
+    const output = finiteOrNull(row.outputTokens);
+    if (input === null && output === null) continue;
+    totalTokens += (input ?? 0) + (output ?? 0);
+    seen = true;
+  }
+  if (
+    promptTokens === null &&
+    outputTokens === null &&
+    !seen &&
+    cachedTokens === null &&
+    reasoningTokens === null
+  ) {
+    return null;
+  }
+  return {
+    promptTokens,
+    outputTokens,
+    totalTokens: seen ? totalTokens : null,
+    cachedTokens,
+    reasoningTokens,
+  };
+}
+
+/**
+ * Group the session's events into event-turns by the events' OWN handles:
+ * `assistant.turn_start`/`turn_end` and `tool.execution_start` carry `turnId`;
+ * `user.message` carries `turnId`. `assistant.message` and
+ * `tool.execution_complete` carry no turn handle, so they join the open turn in
+ * file order (within-source only, never cross-source inference). Out-of-scope
+ * types are ignored (DR-11).
+ */
+function eventTurnsFrom(events: readonly RawSessionStateEvent[]): EventTurn[] {
+  const turns: EventTurn[] = [];
+  const byTurnId = new Map<string, EventTurn>();
+  let current: EventTurn | null = null;
+
+  const create = (): EventTurn => {
+    const turn: EventTurn = { events: [], steps: [], anchors: [] };
+    turns.push(turn);
+    return turn;
+  };
+  const open = (turnId: string | undefined): EventTurn => {
+    const handle = nonEmpty(turnId);
+    if (handle !== null) {
+      const existing = byTurnId.get(handle);
+      if (existing !== undefined) {
+        current = existing;
+        return existing;
+      }
+      const created = create();
+      byTurnId.set(handle, created);
+      current = created;
+      return created;
+    }
+    if (current === null) current = create();
+    return current;
+  };
+
+  for (const event of events) {
+    switch (event.type) {
+      case "user.message":
+        open(event.userMessage?.turnId).events.push(event);
+        break;
+      case "assistant.turn_start":
+        open(event.turn?.turnId).events.push(event);
+        break;
+      case "assistant.turn_end":
+        open(event.turn?.turnId).events.push(event);
+        break;
+      case "tool.execution_start":
+        open(event.toolExecution?.turnId).events.push(event);
+        break;
+      case "assistant.message":
+      case "tool.execution_complete":
+        open(undefined).events.push(event);
+        break;
+      default:
+        break;
+    }
+  }
+
+  for (const turn of turns) {
+    const collected = stepsFromEventTurn(turn.events);
+    turn.steps = collected.steps;
+    turn.anchors = collected.anchors;
+  }
+  return turns;
+}
+
+/**
+ * Ordered steps of one event-turn, plus the J3 anchor timestamps of the events
+ * that produced them. A tool `start`/`complete` pair with the same
+ * `toolCallId` becomes ONE step (the completion enriches the start).
+ */
+function stepsFromEventTurn(events: readonly RawSessionStateEvent[]): {
+  steps: RequestContentStep[];
+  anchors: number[];
+} {
+  const steps: RequestContentStep[] = [];
+  const anchors: number[] = [];
+  const toolIndex = new Map<string, number>();
+
+  for (const event of events) {
+    const timestamp = eventTimestamp(event);
+    switch (event.type) {
+      case "user.message": {
+        const text = nonEmpty(event.userMessage?.content);
+        if (text === null) break;
+        steps.push(
+          contentStep(event, "user", timestamp, asRedactable(text), null, null, null, null),
+        );
+        if (timestamp !== null) anchors.push(timestamp);
+        break;
+      }
+      case "assistant.message": {
+        const text = nonEmpty(event.assistantMessage?.content);
+        const reasoning = nonEmpty(event.assistantMessage?.reasoningText);
+        if (text === null && reasoning === null) break;
+        steps.push(
+          contentStep(
+            event,
+            "assistant",
+            timestamp,
+            text === null ? null : asRedactable(text),
+            reasoning === null ? null : asRedactable(reasoning),
+            null,
+            null,
+            null,
+          ),
+        );
+        if (timestamp !== null) anchors.push(timestamp);
+        break;
+      }
+      case "tool.execution_start": {
+        const execution = event.toolExecution;
+        if (execution === undefined) break;
+        const toolName = nonEmpty(execution.toolName);
+        steps.push(
+          contentStep(
+            event,
+            "tool",
+            timestamp,
+            null,
+            null,
+            toolName === null ? null : asRedactable(toolName),
+            toolArgumentsText(execution.arguments),
+            null,
+          ),
+        );
+        const toolCallId = nonEmpty(execution.toolCallId);
+        const index = steps.length - 1;
+        if (toolCallId !== null && !toolIndex.has(toolCallId)) toolIndex.set(toolCallId, index);
+        if (timestamp !== null) anchors.push(timestamp);
+        break;
+      }
+      case "tool.execution_complete": {
+        const execution = event.toolExecution;
+        if (execution === undefined) break;
+        const text = toolResultText(execution);
+        const success = typeof execution.success === "boolean" ? execution.success : null;
+        const toolName = nonEmpty(execution.toolName);
+        const toolCallId = nonEmpty(execution.toolCallId);
+        const pairedIndex = toolCallId === null ? undefined : toolIndex.get(toolCallId);
+        if (pairedIndex !== undefined) {
+          const paired = steps[pairedIndex];
+          if (paired !== undefined) {
+            steps[pairedIndex] = {
+              ...paired,
+              text: text === null ? paired.text : asRedactable(text),
+              toolSuccess: success,
+              toolName:
+                paired.toolName ?? (toolName === null ? null : asRedactable(toolName)),
+              toolArguments: paired.toolArguments ?? toolArgumentsText(execution.arguments),
+            };
+          }
+          // The completion is a content-bearing event (it carries the outcome),
+          // so its timestamp is a J3 anchor even though it enriches the step.
+          if (timestamp !== null) anchors.push(timestamp);
+          break;
+        }
+        steps.push(
+          contentStep(
+            event,
+            "tool",
+            timestamp,
+            text === null ? null : asRedactable(text),
+            null,
+            toolName === null ? null : asRedactable(toolName),
+            toolArgumentsText(execution.arguments),
+            success,
+          ),
+        );
+        if (timestamp !== null) anchors.push(timestamp);
+        break;
+      }
+      default:
+        break;
+    }
+  }
+  return { steps, anchors };
+}
+
+function contentStep(
+  event: RawSessionStateEvent,
+  role: RequestContentStep["role"],
+  timestamp: number | null,
+  text: Redactable | null,
+  reasoningText: Redactable | null,
+  toolName: Redactable | null,
+  toolArguments: Redactable | null,
+  toolSuccess: boolean | null,
+): RequestContentStep {
+  return {
+    id: nonEmpty(event.id),
+    role,
+    timestamp,
+    text,
+    reasoningText,
+    toolName,
+    toolArguments,
+    toolSuccess,
+  };
+}
+
+/** Envelope timestamp in epoch ms: `timestamp` first, then `occurredAt`. */
+function eventTimestamp(event: RawSessionStateEvent): number | null {
+  const raw = event.timestamp;
+  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+  if (typeof raw === "string" && raw.length > 0) {
+    const parsed = Date.parse(raw);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  const occurredAt = event.occurredAt;
+  if (typeof occurredAt === "string" && occurredAt.length > 0) {
+    const parsed = Date.parse(occurredAt);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+
+/** `arguments` serialized as JSON; an already-string carrier is kept verbatim. */
+function toolArgumentsText(value: unknown): Redactable | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value === "string") return value.length > 0 ? asRedactable(value) : null;
+  try {
+    const serialized = JSON.stringify(value);
+    return typeof serialized === "string" && serialized.length > 0
+      ? asRedactable(serialized)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Completion text: result content, else detailed content, else the error. */
+function toolResultText(execution: RawSessionStateToolExecution): string | null {
+  const result = execution.result;
+  const content = nonEmpty(result?.content);
+  if (content !== null) return content;
+  const detailed = nonEmpty(result?.detailedContent);
+  if (detailed !== null) return detailed;
+  const structured = result?.structuredContent;
+  if (structured !== undefined && structured !== null) {
+    try {
+      const serialized = JSON.stringify(structured);
+      if (typeof serialized === "string" && serialized.length > 0) return serialized;
+    } catch {
+      // Fall through to the error carrier; a drifted shape must not throw.
+    }
+  }
+  return nonEmpty(execution.error?.message) ?? nonEmpty(execution.error?.code);
 }
 
 function materializeSession(

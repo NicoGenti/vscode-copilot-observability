@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { copyFile, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -11,14 +12,25 @@ import {
   type RawSessionStateEvent,
   type RawSessionStateSession,
 } from "../src/adapter/index.ts";
+import {
+  buildViewData,
+  normalizeScan,
+  redactRequest,
+  sanitizeExportPayload,
+  stripExportContent,
+  type NormalizedScan,
+  type Request,
+} from "../src/core/index.ts";
 
 /**
- * Card 015 Phase 1 — typed `events.jsonl` content carriers.
+ * Card 015 — `events.jsonl` content carriers (Phase 1) and virtual turn
+ * requests (Phase 2).
  *
- * Every scan targets a synthetic session-state tree assembled from the committed
- * `session-state-content-v1` fixture; live storage is never read (DR-10). The
- * fixture carries synthetic structural values only (DR-12) and one deliberate
- * malformed line plus two out-of-scope event types (DR-11 tolerance legs).
+ * Every scan targets a synthetic tree assembled from the committed
+ * `session-state-content-v1` fixture (plus the Fixture U store SQL seed for
+ * the J1/J3 cases); live storage is never read (DR-10). The fixtures carry
+ * synthetic structural values only (DR-12), one deliberate malformed line and
+ * two out-of-scope event types (DR-11 tolerance legs).
  */
 
 const FIXTURES_ROOT = fileURLToPath(new URL("./fixtures/", import.meta.url));
@@ -35,6 +47,11 @@ function eventId(index: number): string {
 let tempRoot = "";
 let scan: AdapterScanResult | undefined;
 
+/** Card 015 Phase 2 — Fixture U tree (same events, plus a copilot-cli store). */
+let turnScan: AdapterScanResult | undefined;
+let virtualRoot = "";
+let virtualHome = "";
+
 before(async () => {
   tempRoot = await mkdtemp(join(tmpdir(), "vscode-copilot-session-state-content-"));
   const treeRoot = join(tempRoot, "appdata", "Code", "User");
@@ -47,7 +64,34 @@ before(async () => {
 
   // An empty root plus a synthetic home keeps the scan off live storage (DR-10).
   scan = await scanVsCodeStorage({ root: treeRoot, copilotHome: homeRoot });
+
+  // Fixture U: the same committed events fixture next to a store SQL seed, so
+  // J1/J3 can be exercised without reading live storage (DR-10/DR-12).
+  virtualRoot = join(tempRoot, "virtual", "user");
+  virtualHome = join(tempRoot, "virtual", "home");
+  const virtualTarget = join(virtualHome, ".copilot", "session-state", SESSION_ID);
+  await mkdir(virtualRoot, { recursive: true });
+  await mkdir(virtualTarget, { recursive: true });
+  await copyFile(join(FIXTURE_DIR, "events.jsonl"), join(virtualTarget, "events.jsonl"));
+  await copyFile(join(FIXTURE_DIR, "workspace.yaml"), join(virtualTarget, "workspace.yaml"));
+  await buildStoreFixture(join(virtualHome, ".copilot", "session-store.db"));
+  turnScan = await scanVsCodeStorage({ root: virtualRoot, copilotHome: virtualHome });
 });
+
+async function buildStoreFixture(absolutePath: string): Promise<void> {
+  await mkdir(dirname(absolutePath), { recursive: true });
+  const db = new DatabaseSync(absolutePath);
+  try {
+    db.exec(
+      await readFile(
+        join(FIXTURES_ROOT, "copilot-cli-session-store-virtual-turns-v10.sql"),
+        "utf8",
+      ),
+    );
+  } finally {
+    db.close();
+  }
+}
 
 after(async () => {
   if (tempRoot.length === 0) return;
@@ -266,4 +310,387 @@ test("malformed lines are diagnosed once, the scan continues and no content reac
       "adapter diagnostics must never carry fixture content (DR-2)",
     );
   }
+});
+
+/* ------------------- card 015 Phase 2 — virtual turn requests (J1/J3) */
+
+const VIRTUAL_SESSION_ID = `cli-${SESSION_ID}`;
+const FALLBACK_SESSION_ID = "cli-d8b8b8b8-0000-4000-8000-000000000008";
+const AUDIT_SESSION_KEY = "9f8e7d6c-5b4a-4392-8170-6f5e4d3c2b1a";
+const DR3_ID = /^[A-Za-z0-9._-]{1,128}$/u;
+
+function getTurnScan(): AdapterScanResult {
+  assert.ok(turnScan, "the before hook must run the Fixture U scan first");
+  return turnScan;
+}
+
+function virtualRequests(normalized: NormalizedScan): Request[] {
+  return normalized.requests
+    .filter((request) => request.sessionId === VIRTUAL_SESSION_ID)
+    .sort((left, right) => (left.timestamp ?? 0) - (right.timestamp ?? 0));
+}
+
+test("(v) 8 usage rows over 3 turn_index groups become 3 virtual requests with SUM metrics", () => {
+  const source = getTurnScan();
+  const normalized = normalizeScan(source);
+
+  const requests = virtualRequests(normalized);
+  assert.equal(requests.length, 3, "one virtual request per J1 turn group");
+  assert.deepEqual(
+    requests.map((request) => request.usage),
+    [
+      { promptTokens: 200, outputTokens: 20, totalTokens: 220, cachedTokens: 10, reasoningTokens: 7 },
+      { promptTokens: 75, outputTokens: 7, totalTokens: 82, cachedTokens: 5, reasoningTokens: 4 },
+      { promptTokens: 5, outputTokens: 1, totalTokens: 6, cachedTokens: 0, reasoningTokens: 0 },
+    ],
+    "each group carries the SUM of its rows",
+  );
+  assert.deepEqual(
+    requests.map((request) => request.timing.totalElapsedMs),
+    [2000, 750, 50],
+    "elapsed is a SUM so the total mass is preserved",
+  );
+  assert.deepEqual(
+    requests.map((request) => request.waitMs),
+    [400, 155, 10],
+  );
+  assert.deepEqual(
+    requests.map((request) => request.modelId),
+    ["synthetic-model-1", "synthetic-model-2", "synthetic-model-1"],
+    "first model in deterministic row order",
+  );
+  for (const request of requests) assert.equal(request.timing.firstProgressMs, null);
+
+  // Total-preserving vs the raw store rows (the pre-fix source of truth).
+  const rows = (source.stores?.usageEvents ?? []).filter(
+    (usage) => usage.sessionId === SESSION_ID,
+  );
+  assert.equal(rows.length, 8);
+  const rawPrompt = rows.reduce((sum, row) => sum + (row.inputTokens ?? 0), 0);
+  const rawOutput = rows.reduce((sum, row) => sum + (row.outputTokens ?? 0), 0);
+  assert.equal(rawPrompt, 280);
+  assert.equal(rawOutput, 28);
+  const virtualPrompt = requests.reduce((sum, request) => sum + (request.usage?.promptTokens ?? 0), 0);
+  const virtualOutput = requests.reduce((sum, request) => sum + (request.usage?.outputTokens ?? 0), 0);
+  assert.equal(virtualPrompt, rawPrompt);
+  assert.equal(virtualOutput, rawOutput);
+
+  const session = normalized.sessions.find((candidate) => candidate.id === VIRTUAL_SESSION_ID);
+  assert.ok(session);
+  assert.equal(session.requestCount, 3, "625->23 style aggregation: rows become turns");
+  assert.equal(session.tokenTotal, rawPrompt + rawOutput);
+  assert.equal(session.tokenTotal, 308);
+  assert.equal(session.hasTokenUsage, true);
+
+  const stats = normalized.virtualTurns;
+  assert.ok(stats);
+  assert.equal(stats.sessions, 1);
+  assert.equal(stats.turns, 3);
+  assert.equal(stats.usageRows, 8);
+  assert.equal(stats.fallbackSessions, 0);
+});
+
+test("(iv) the out-of-window row stays metric-only and is never step-attributed", () => {
+  const normalized = normalizeScan(getTurnScan());
+  const stats = normalized.virtualTurns;
+  assert.ok(stats);
+  assert.equal(stats.attachedRows, 7, "J3 <=1s attaches every row except the simulation");
+  assert.equal(stats.metricOnlyRows, 1);
+  assert.equal(
+    stats.attachedRows + stats.metricOnlyRows,
+    stats.usageRows,
+    "double-count guard: every usage row is attached or metric-only, never both",
+  );
+  assert.equal(stats.unattachedEventTurns, 0, "both event turns found a turn group");
+
+  const requests = virtualRequests(normalized);
+  const metricOnlyTurn = requests[2];
+  assert.ok(metricOnlyTurn);
+  assert.equal(
+    metricOnlyTurn.content,
+    null,
+    "a turn with usage but no J3-attached event keeps metrics and an honest empty state",
+  );
+  assert.equal(metricOnlyTurn.timestamp, Date.parse("2026-02-01T10:05:00.000Z"));
+  assert.deepEqual(metricOnlyTurn.usage, {
+    promptTokens: 5,
+    outputTokens: 1,
+    totalTokens: 6,
+    cachedTokens: 0,
+    reasoningTokens: 0,
+  });
+
+  // Negative no-false-join assertion: the unmatched row is 4 minutes from every
+  // event, so no step may sit inside its window.
+  const unmatchedTimestamp = Date.parse("2026-02-01T10:05:00.000Z");
+  for (const request of requests) {
+    for (const step of request.content?.steps ?? []) {
+      assert.ok(
+        step.timestamp === null || Math.abs(step.timestamp - unmatchedTimestamp) > 1000,
+        "no step may be attributed to the unmatched usage row",
+      );
+    }
+  }
+
+  // Steps come only from the attached event turns, and the aggregate is labeled.
+  const first = requests[0];
+  const second = requests[1];
+  assert.ok(first?.content);
+  assert.ok(second?.content);
+  assert.equal(first.content.usageRows, 4);
+  assert.equal(second.content.usageRows, 3);
+  assert.deepEqual(
+    first.content.steps?.map((step) => step.role),
+    ["user", "assistant", "tool"],
+  );
+  assert.deepEqual(
+    second.content.steps?.map((step) => step.role),
+    ["user", "assistant", "tool", "assistant"],
+  );
+
+  const [userStep, assistantStep, toolStep] = first.content.steps ?? [];
+  assert.equal(userStep?.id, eventId(2));
+  assert.equal(userStep?.text, "<synthetic prompt one>");
+  assert.equal(userStep?.timestamp, Date.parse("2026-02-01T10:00:05.000Z"));
+  assert.equal(assistantStep?.id, eventId(4));
+  assert.equal(assistantStep?.text, "<synthetic assistant reply one>");
+  assert.equal(toolStep?.id, eventId(5), "the start event keeps the paired step id");
+  assert.equal(toolStep?.toolName, "read_file");
+  assert.equal(
+    toolStep?.toolArguments,
+    '{"path":"C:/work/synthetic-cli-content-project/notes.txt"}',
+  );
+  assert.equal(toolStep?.text, "<synthetic tool result one>");
+  assert.equal(toolStep?.toolSuccess, true);
+
+  // An empty assistant body with reasoning still becomes one honest step.
+  const emptyBody = second.content.steps?.[1];
+  assert.equal(emptyBody?.id, eventId(10));
+  assert.equal(emptyBody?.text, null);
+  assert.equal(emptyBody?.reasoningText, "<synthetic reasoning two>");
+  const failedTool = second.content.steps?.[2];
+  assert.equal(failedTool?.toolName, "run_shell");
+  assert.equal(failedTool?.text, "<synthetic tool error two>");
+  assert.equal(failedTool?.toolSuccess, false);
+});
+
+test("(SC6) two scans yield byte-identical virtual requests with DR-3 ids", async () => {
+  const first = normalizeScan(getTurnScan());
+  const second = normalizeScan(
+    await scanVsCodeStorage({ root: virtualRoot, copilotHome: virtualHome }),
+  );
+
+  const firstRequests = virtualRequests(first);
+  assert.deepEqual(virtualRequests(second), firstRequests, "ids and payload are deterministic");
+  assert.equal(new Set(firstRequests.map((request) => request.id)).size, 3);
+  for (const request of firstRequests) {
+    assert.match(request.id, DR3_ID);
+    assert.equal(request.id.startsWith("turn-"), true);
+    assert.equal(request.id.length <= 128, true);
+  }
+});
+
+test("(SC5) a session without events content keeps per-usage-row requests byte-identically", () => {
+  const normalized = normalizeScan(getTurnScan());
+  const fallback = normalized.requests.filter(
+    (request) => request.sessionId === FALLBACK_SESSION_ID,
+  );
+  assert.equal(fallback.length, 3, "no suppression for a content-free session");
+  for (const request of fallback) {
+    assert.equal(request.content, null);
+    assert.equal(request.id.startsWith("turn-"), false);
+  }
+  assert.equal(
+    normalized.virtualTurns?.sessions,
+    1,
+    "only the content-bearing session takes part",
+  );
+
+  // Byte-identical to a scan whose sessionState carries no events at all.
+  const withoutEvents: AdapterScanResult = { ...getTurnScan(), sessionState: [] };
+  const reference = normalizeScan(withoutEvents);
+  assert.equal(reference.virtualTurns, undefined);
+  assert.deepEqual(
+    normalized.requests.filter((request) => request.sessionId === FALLBACK_SESSION_ID),
+    reference.requests.filter((request) => request.sessionId === FALLBACK_SESSION_ID),
+  );
+});
+
+test("(fixture audit) non-content event types never suppress the per-row requests", () => {
+  // Shaped like `session-state-v1` (session.start / user.message without body /
+  // assistant.turn): no carrier yields a step, so the fallback must stay intact.
+  const result: AdapterScanResult = {
+    sessions: [],
+    requests: [
+      {
+        workspaceHash: "copilot-cli",
+        relativePath: ".copilot/session-store.db",
+        sizeBytes: 0,
+        source: "store",
+        sessionId: `cli-${AUDIT_SESSION_KEY}`,
+        requestId: "usage-audit-1",
+        timestamp: Date.parse("2026-01-02T03:04:30.000Z"),
+        result: { metadata: { promptTokens: 5, outputTokens: 1 } },
+      },
+    ],
+    diagnostics: [],
+    stats: { filesScanned: 0, jsonlLines: 0, skipped: 0 },
+    stores: {
+      sessions: [{ store: "copilot-cli", sessionId: AUDIT_SESSION_KEY }],
+      usageEvents: [
+        {
+          store: "copilot-cli",
+          sessionId: AUDIT_SESSION_KEY,
+          turnIndex: 0,
+          model: "synthetic-model-1",
+          inputTokens: 5,
+          outputTokens: 1,
+          createdAt: "2026-01-02T03:04:30.000Z",
+          eventId: "audit-1",
+        },
+      ],
+      chatLinks: [],
+      agentHostProjectState: [],
+      storesScanned: ["copilot-cli"],
+      filteredProviderCounts: {},
+    },
+    projectMappings: [],
+    sessionState: [
+      {
+        sessionId: AUDIT_SESSION_KEY,
+        relativePath: `.copilot/session-state/${AUDIT_SESSION_KEY}`,
+        workspacePresent: true,
+        workspace: { id: AUDIT_SESSION_KEY },
+        eventsPresent: true,
+        eventCount: 3,
+        events: [
+          { id: "evt-1", type: "session.start", timestamp: "2026-01-02T03:04:05.000Z" },
+          { id: "evt-2", type: "user.message", timestamp: "2026-01-02T03:04:30.000Z" },
+          { id: "evt-3", type: "assistant.turn", timestamp: "2026-01-02T03:05:06.000Z" },
+        ],
+      },
+    ],
+  };
+
+  const normalized = normalizeScan(result);
+  assert.equal(normalized.requests.length, 1);
+  assert.equal(normalized.requests[0]?.id, "usage-audit-1");
+  assert.equal(normalized.requests[0]?.content, null);
+  assert.equal(normalized.virtualTurns?.sessions, 0);
+  assert.equal(normalized.virtualTurns?.fallbackSessions, 0);
+});
+
+test("steps ride the DR-3 gate verbatim and strip cleanly (redact verify-only)", () => {
+  const normalized = normalizeScan(getTurnScan());
+  const request = virtualRequests(normalized)[0];
+  assert.ok(request?.content);
+
+  const redacted = redactRequest(request);
+  assert.deepEqual(redacted.content, request.content, "redactRequest emits content verbatim");
+
+  const view = buildViewData(normalized, { generatedAt: "2026-12-03T00:00:00.000Z" });
+  const served = view.requests.find((candidate) => candidate.id === request.id);
+  assert.ok(served?.content?.steps);
+  assert.equal(served.content.steps.length, 3);
+  assert.equal(JSON.stringify(view).includes("<synthetic prompt one>"), true);
+
+  const scrubbed = sanitizeExportPayload(view);
+  assert.deepEqual(
+    scrubbed.requests.find((candidate) => candidate.id === request.id)?.content,
+    served.content,
+    "the content subtree allowance covers the new keys",
+  );
+
+  const stripped = stripExportContent(view);
+  const afterStrip = stripped.requests.find((candidate) => candidate.id === request.id);
+  assert.equal(afterStrip?.content, null);
+  assert.equal(JSON.stringify(stripped).includes("<synthetic prompt one>"), false);
+});
+
+test("(vi) the sessions list stays flat with parentId/childIds (B tree deferred to 016)", () => {
+  const parent = "b4000000-0000-4000-8000-000000000001";
+  const childOne = "b4000000-0000-4000-8000-000000000002";
+  const childTwo = "b4000000-0000-4000-8000-000000000003";
+  const result: AdapterScanResult = {
+    sessions: [],
+    requests: [],
+    diagnostics: [],
+    stats: { filesScanned: 0, jsonlLines: 0, skipped: 0 },
+    stores: {
+      sessions: [
+        { store: "agent-host", sessionId: `copilotcli:/${parent}` },
+        { store: "copilot-cli", sessionId: childOne },
+        { store: "copilot-cli", sessionId: childTwo },
+      ],
+      usageEvents: [],
+      chatLinks: [
+        {
+          store: "agent-host",
+          chatUri: "chat://shape/default",
+          ownerSessionUri: `copilotcli:/${parent}`,
+        },
+        {
+          store: "agent-host",
+          chatUri: "chat://shape/one",
+          ownerSessionUri: `copilotcli:/${childOne}`,
+          parentChat: "chat://shape/default",
+        },
+        {
+          store: "agent-host",
+          chatUri: "chat://shape/two",
+          ownerSessionUri: `copilotcli:/${childTwo}`,
+          parentChat: "chat://shape/default",
+        },
+      ],
+      agentHostProjectState: [],
+      storesScanned: ["agent-host", "copilot-cli"],
+      filteredProviderCounts: {},
+    },
+    projectMappings: [],
+    sessionState: [],
+  };
+
+  const view = buildViewData(normalizeScan(result), {
+    generatedAt: "2026-12-03T00:00:00.000Z",
+  });
+  assert.equal(view.sessions.length, 3);
+  const expectedKeys = [
+    "childIds",
+    "createdAt",
+    "diagnostics",
+    "hasTokenUsage",
+    "id",
+    "initialLocation",
+    "lastActivityAt",
+    "modelIds",
+    "originStore",
+    "parentId",
+    "projectPath",
+    "requestCount",
+    "requesterUsername",
+    "responderUsername",
+    "title",
+    "tokenTotal",
+    "workspaceHash",
+  ];
+  for (const row of view.sessions) {
+    assert.deepEqual(Object.keys(row).sort(), expectedKeys, "flat list row, no tree field");
+  }
+
+  const parentRow = view.sessions.find((row) => row.id === `cli-${parent}`);
+  assert.ok(parentRow);
+  assert.equal(parentRow.parentId, null);
+  assert.deepEqual(parentRow.childIds, [`cli-${childOne}`, `cli-${childTwo}`].sort());
+  for (const child of [childOne, childTwo]) {
+    const row = view.sessions.find((candidate) => candidate.id === `cli-${child}`);
+    assert.ok(row);
+    assert.equal(row.parentId, `cli-${parent}`);
+    assert.deepEqual(row.childIds, []);
+  }
+
+  // The card's pass is a no-op without sessionState: same list payload.
+  const reference = buildViewData(normalizeScan({ ...result, sessionState: undefined }), {
+    generatedAt: "2026-12-03T00:00:00.000Z",
+  });
+  assert.deepEqual(view.sessions, reference.sessions);
 });

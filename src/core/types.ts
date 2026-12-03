@@ -116,6 +116,35 @@ export type RequestContentEntry = ContentString<RawResponseEntry>;
 export type RequestContentRound = ContentString<RawToolCallRound>;
 
 /**
+ * One ordered step of a virtual turn request (card 015 Phase 2).
+ *
+ * Built ONLY from the adapter's probe-verified `events.jsonl` carriers; the
+ * values are the storage strings verbatim (re-branded as `Redactable`), so the
+ * display amendment's content posture covers them. `id` is the structural
+ * `events.jsonl.id` handle (an identifier, never user text), and every other
+ * string is content. A step never carries usage: the turn's metrics are a SUM
+ * over its usage rows, so a step can never be presented as usage-attributed.
+ */
+export interface RequestContentStep {
+  /** `events.jsonl.id` of the contributing event, when the line carried one. */
+  id: string | null;
+  /** Derived from the event type only (never from content). */
+  role: "user" | "assistant" | "tool";
+  /** Envelope timestamp (epoch ms), when the event carried a parseable one. */
+  timestamp: number | null;
+  /** Prompt / assistant body / tool outcome text. */
+  text: Redactable | null;
+  /** `assistant.message.reasoningText`, when present. */
+  reasoningText: Redactable | null;
+  /** `toolName` for a `tool` step. */
+  toolName: Redactable | null;
+  /** `arguments` serialized as JSON (retention-only unknown shape). */
+  toolArguments: Redactable | null;
+  /** `tool.execution_complete.success`; `null` before the completion. */
+  toolSuccess: boolean | null;
+}
+
+/**
  * Chat content retained for the same-user local display (card 009 Phase 3).
  *
  * Lossless by design: this model does not truncate or cap. Server-side preview
@@ -133,6 +162,18 @@ export interface RequestContent {
   toolCallRounds: RequestContentRound[];
   /** Reasoning bodies from the two verified carriers, in source order (§ 2.5). */
   reasoningText: Redactable[];
+  /**
+   * Virtual turn steps (card 015 Phase 2), in source order. Present ONLY on a
+   * request built from `events.jsonl`; absent for carrier-based requests and
+   * for a turn whose usage rows matched no event within the 1 s window.
+   */
+  steps?: RequestContentStep[];
+  /**
+   * How many `assistant_usage_events` rows this request's metrics aggregate
+   * (card 015 Phase 2). The numbers are a SUM, so this is the honesty label for
+   * the aggregate; it counts every row of the turn, including a metric-only row.
+   */
+  usageRows?: number;
 }
 
 /** Plain-string mirror of {@link RequestContent}: the outbound content shape. */
@@ -208,12 +249,41 @@ export interface Request {
   content: RequestContent | null;
 }
 
+/**
+ * Structural counters for the card-015 Phase 2 virtual-turn pass.
+ *
+ * Count-only by construction (DR-2): no step text, no arguments, no ids. It is
+ * internal to `src/core` (never exported directly), so an honest aggregate can
+ * be asserted without widening any outbound payload.
+ */
+export interface VirtualTurnStats {
+  /** Sessions whose per-usage-row requests were replaced by turn requests. */
+  sessions: number;
+  /** Virtual turn requests emitted. */
+  turns: number;
+  /** `assistant_usage_events` rows aggregated into those turns. */
+  usageRows: number;
+  /** Rows with at least one event timestamp inside the J3 1 s window. */
+  attachedRows: number;
+  /** Rows with no event inside the window: metrics-only, never step-attributed. */
+  metricOnlyRows: number;
+  /** Content-bearing event turns with no turn group inside the window. */
+  unattachedEventTurns: number;
+  /** Sessions kept on today's per-usage-row requests (no content / guard). */
+  fallbackSessions: number;
+}
+
 /** Output of `normalizeScan`; raw-only and never exported directly. */
 export interface NormalizedScan {
   sessions: Session[];
   requests: Request[];
   diagnostics: CoreDiagnostic[];
   stats: AdapterStats;
+  /**
+   * Virtual-turn pass counters (card 015 Phase 2). Absent when the pass did not
+   * run at all (no `sessionState` / no store usage rows).
+   */
+  virtualTurns?: VirtualTurnStats;
 }
 
 /** Outbound session shape: every free-form string is already a placeholder. */
