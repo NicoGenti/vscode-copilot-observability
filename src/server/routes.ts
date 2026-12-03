@@ -780,8 +780,60 @@ export interface ContentPreview {
   toolCallRoundsTruncated: boolean;
 }
 
+/**
+ * One bounded preview of a virtual-turn step (card 015 Phase 3).
+ *
+ * Mirrors {@link RequestContentStep} on the wire: `id`, `role` and
+ * `toolSuccess` are structural, while every text carrier goes through
+ * {@link previewContentText} so the detail payload never carries more than
+ * `CONTENT_PREVIEW_CHARS` per carrier and the exact source size stays visible.
+ */
+export interface ContentStepPreview {
+  id: string | null;
+  role: "user" | "assistant" | "tool";
+  timestamp: number | null;
+  text: ContentTextPreview | null;
+  reasoningText: ContentTextPreview | null;
+  toolName: string | null;
+  toolArguments: ContentTextPreview | null;
+  toolSuccess: boolean | null;
+}
+
+/**
+ * Card 015 Phase 3 additive step preview.
+ *
+ * Kept as an intersection instead of new fields on {@link ContentPreview} on
+ * purpose: `ContentPreview` is pinned field-for-field against the web mirror
+ * (`test/web-content.test.ts`), and the web side is Phase 4 scope. The served
+ * `content` object is `ContentPreview & ContentStepsPreview`, so steps ride the
+ * existing `?content=1` gate without widening the card-009 interface early.
+ *
+ * `stepCount` is the EXACT count before the `CONTENT_MAX_RESPONSE_ENTRIES` cap
+ * and `stepsTruncated` is true only when the array was actually cut (DR-11
+ * honesty, mirroring entries/rounds). `usageRows` is the card-015 honesty
+ * label: the turn's metrics are a SUM over that many usage rows, so the server
+ * reports the aggregate width beside the steps.
+ */
+export interface ContentStepsPreview {
+  steps: ContentStepPreview[];
+  stepCount: number;
+  stepsTruncated: boolean;
+  usageRows: number | null;
+}
+
+/** `?content=1` content shape: the card-009 preview plus the card-015 steps. */
+export type ContentPreviewWithSteps = ContentPreview & ContentStepsPreview;
+
 /** The parts accepted by the paged content sub-route. */
 export type ContentPart = "prompt" | "response" | "invocation" | "round";
+
+/**
+ * Card 015 Phase 3: `step` pages one virtual-turn step through the SAME
+ * sub-route. Kept as an additive union for the same reason as
+ * {@link ContentPreviewWithSteps}: the card-009 `ContentPart` union stays the
+ * pinned web mirror until Phase 4 extends it.
+ */
+export type ContentPagingPart = ContentPart | "step";
 
 /**
  * One page of a single text carrier (`GET /api/sessions/:id/requests/:id/content`).
@@ -804,11 +856,16 @@ export interface RequestContentPage {
   nextOffset: number | null;
 }
 
+/** Card 015 Phase 3: one page of any carrier including a virtual-turn step. */
+export type RequestContentPageWithStep = Omit<RequestContentPage, "part"> & {
+  part: ContentPagingPart;
+};
+
 /** Detail request row without content: the default (back-compatible) shape. */
 type ContentlessRequest = Omit<RedactedRequest, "content">;
 
 /** Detail request row with a bounded preview: the `?content=1` shape. */
-type PreviewedRequest = ContentlessRequest & { content: ContentPreview | null };
+type PreviewedRequest = ContentlessRequest & { content: ContentPreviewWithSteps | null };
 
 /** One retained response entry, as mirrored by the redacted content type. */
 type ContentEntry = RedactedRequestContent["responseEntries"][number];
@@ -851,11 +908,14 @@ function previewContentText(value: string | null): ContentTextPreview | null {
 }
 
 /** Build the bounded preview for one request's retained content. */
-function previewRequestContent(content: RedactedRequestContent | null): ContentPreview | null {
+function previewRequestContent(
+  content: RedactedRequestContent | null,
+): ContentPreviewWithSteps | null {
   if (content === null) return null;
   const entries = content.responseEntries;
   const rounds = content.toolCallRounds;
   const parts = content.promptParts;
+  const steps = content.steps ?? [];
   return {
     promptText: previewContentText(content.promptText),
     promptParts: parts.slice(0, CONTENT_MAX_RESPONSE_ENTRIES).map((part) => ({
@@ -874,6 +934,27 @@ function previewRequestContent(content: RedactedRequestContent | null): ContentP
       .map((round, index) => previewToolRound(round, index)),
     toolCallRoundCount: rounds.length,
     toolCallRoundsTruncated: rounds.length > CONTENT_MAX_RESPONSE_ENTRIES,
+    steps: steps.slice(0, CONTENT_MAX_RESPONSE_ENTRIES).map(previewStep),
+    stepCount: steps.length,
+    stepsTruncated: steps.length > CONTENT_MAX_RESPONSE_ENTRIES,
+    usageRows: content.usageRows ?? null,
+  };
+}
+
+/** One redacted step carrier, as served inside `content`. */
+type RedactedStep = NonNullable<RedactedRequestContent["steps"]>[number];
+
+/** Project one virtual-turn step to its bounded wire preview. */
+function previewStep(step: RedactedStep): ContentStepPreview {
+  return {
+    id: step.id,
+    role: step.role,
+    timestamp: step.timestamp,
+    text: previewContentText(step.text),
+    reasoningText: previewContentText(step.reasoningText),
+    toolName: step.toolName,
+    toolArguments: previewContentText(step.toolArguments),
+    toolSuccess: step.toolSuccess,
   };
 }
 
@@ -912,12 +993,13 @@ function previewToolRound(round: ContentRound, index: number): ContentRoundPrevi
 }
 
 /** Parse `part=`; an absent value defaults to the prompt carrier. */
-function parseContentPart(value: string | null): ContentPart | null {
+function parseContentPart(value: string | null): ContentPagingPart | null {
   if (value === null || value.length === 0) return "prompt";
   return value === "prompt" ||
     value === "response" ||
     value === "invocation" ||
-    value === "round"
+    value === "round" ||
+    value === "step"
     ? value
     : null;
 }
@@ -936,10 +1018,13 @@ function parseContentPart(value: string | null): ContentPart | null {
  * - `round`: `toolCallRounds[index]` flattened in source order — response,
  *   reasoning text, then each tool call name and JSON arguments — separated by
  *   a blank line, so the whole round stays reachable through paging.
+ * - `step`: `steps[index]` flattened the same way — body, reasoning text,
+ *   tool name and JSON arguments — so a bounded step preview never hides text
+ *   (card 015 Phase 3; same sub-route, no new endpoint).
  */
 function resolveContentCarrier(
   content: RedactedRequestContent,
-  part: ContentPart,
+  part: ContentPagingPart,
   index: number,
 ): string | null {
   switch (part) {
@@ -978,6 +1063,23 @@ function resolveContentCarrier(
         if (typeof call.arguments === "string" && call.arguments.length > 0) {
           segments.push(call.arguments);
         }
+      }
+      return segments.join("\n\n");
+    }
+    case "step": {
+      const step = content.steps?.[index];
+      if (step === undefined) return null;
+      // Flatten one step in source order (body, reasoning, tool name,
+      // arguments), mirroring the `round` contract, so every text carrier the
+      // preview caps has a real path to its full source through paging.
+      const segments: string[] = [];
+      if (step.text !== null && step.text.length > 0) segments.push(step.text);
+      if (step.reasoningText !== null && step.reasoningText.length > 0) {
+        segments.push(step.reasoningText);
+      }
+      if (step.toolName !== null && step.toolName.length > 0) segments.push(step.toolName);
+      if (step.toolArguments !== null && step.toolArguments.length > 0) {
+        segments.push(step.toolArguments);
       }
       return segments.join("\n\n");
     }
@@ -1042,7 +1144,7 @@ function handleRequestContent(
   const text = source.slice(offset, offset + limit);
   const hasMore = offset + text.length < totalChars;
 
-  const body: RequestContentPage = {
+  const body: RequestContentPageWithStep = {
     sessionId,
     requestId,
     part,

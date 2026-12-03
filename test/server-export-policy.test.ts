@@ -307,6 +307,55 @@ test("stripExportContent removes content from every format without stubs", () =>
   assert.equal(json.includes(PROMPT_HEAD), false);
 });
 
+test("content: include carries the step carrier and omit strips it (card 015 Phase 3)", () => {
+  const payload = exportPayload();
+  const request = payload.requests.find((candidate) => candidate.id === "exp-long");
+  assert.ok(request?.content, "the long fixture request must carry content");
+  const STEP_TEXT = "<synthetic export step text>";
+  const STEP_ARGS = '{"path":"<synthetic export step path>"}';
+  request.content.steps = [
+    {
+      id: "step-1",
+      role: "user",
+      timestamp: 1742000000000,
+      text: STEP_TEXT,
+      reasoningText: null,
+      toolName: null,
+      toolArguments: null,
+      toolSuccess: null,
+    },
+    {
+      id: "step-2",
+      role: "tool",
+      timestamp: null,
+      text: null,
+      reasoningText: null,
+      toolName: "read_file",
+      toolArguments: STEP_ARGS,
+      toolSuccess: true,
+    },
+  ];
+  request.content.usageRows = 8;
+
+  const json = composeExportDocument("json", payload);
+  const content = requestFrom(json, "exp-long").content as {
+    steps: Array<Record<string, unknown>>;
+    usageRows: number;
+  };
+  assert.equal(content.usageRows, 8, "the aggregate width rides the export");
+  assert.equal(content.steps.length, 2);
+  assert.equal(content.steps[0]?.role, "user");
+  assert.equal(content.steps[0]?.text, STEP_TEXT);
+  assert.equal(content.steps[1]?.toolName, "read_file");
+  assert.equal(content.steps[1]?.toolArguments, STEP_ARGS);
+  assert.equal(content.steps[1]?.toolSuccess, true);
+
+  const omitted = composeExportDocument("json", stripExportContent(payload));
+  assert.equal(omitted.includes(STEP_TEXT), false, "omit strips the step body");
+  assert.equal(omitted.includes("synthetic export step path"), false, "omit strips tool arguments");
+  assert.equal(omitted.includes('"steps"'), false, "omit drops the steps key entirely");
+});
+
 test("content-free exports keep the metric report unchanged", () => {
   const markdown = composeExportDocument("markdown", stripExportContent(exportPayload()));
   assert.ok(markdown.startsWith("# VS Code Copilot usage report"));
