@@ -244,7 +244,14 @@ export function computeSessionMetrics(
   return {
     sessionId: session.id,
     requestCount: own.length,
-    modelIds: [...new Set(own.map((request) => request.modelId))].sort(),
+    modelIds: [
+      ...new Set(
+        own.flatMap((request) => [
+          request.modelId,
+          ...(request.usageByModel ?? []).map((entry) => entry.modelId),
+        ]),
+      ),
+    ].sort(),
     hasTokenUsage: own.some((request) => request.usage !== null),
     usage: sumUsage(own),
     tokenTotal: session.tokenTotal ?? computeTokenTotal(own),
@@ -291,12 +298,39 @@ function computeDaily(requests: readonly MetricsRequest[]): DailyRequestCount[] 
     .map(([date, requestsInDay]) => ({ date, requests: requestsInDay }));
 }
 
+/**
+ * One per-model contribution inside a request: a single-model request
+ * contributes once with its own usage, while a virtual turn carrying
+ * `usageByModel` contributes once per model with that model's token SUM
+ * (card 015 fix P1-2). Timing is attributed to every model the request used;
+ * session-level timing is unaffected (it never reads this vector).
+ */
+interface ModelContribution {
+  request: MetricsRequest;
+  modelId: string;
+  usage: TokenUsage | null;
+}
+
+function modelContributions(request: MetricsRequest): ModelContribution[] {
+  const vector = request.usageByModel;
+  if (vector === undefined || vector.length === 0) {
+    return [{ request, modelId: request.modelId, usage: request.usage }];
+  }
+  return vector.map((entry) => ({
+    request,
+    modelId: entry.modelId,
+    usage: entry.usage,
+  }));
+}
+
 function computeModelUsage(requests: readonly MetricsRequest[]): ModelUsage[] {
-  const groups = new Map<string, MetricsRequest[]>();
+  const groups = new Map<string, ModelContribution[]>();
   for (const request of requests) {
-    const bucket = groups.get(request.modelId);
-    if (bucket === undefined) groups.set(request.modelId, [request]);
-    else bucket.push(request);
+    for (const contribution of modelContributions(request)) {
+      const bucket = groups.get(contribution.modelId);
+      if (bucket === undefined) groups.set(contribution.modelId, [contribution]);
+      else bucket.push(contribution);
+    }
   }
 
   return [...groups.entries()]
@@ -304,8 +338,8 @@ function computeModelUsage(requests: readonly MetricsRequest[]): ModelUsage[] {
       modelId,
       requestCount: rows.length,
       requestsWithUsage: rows.filter((row) => row.usage !== null).length,
-      tokenUsage: sumUsage(rows),
-      timing: computeModelTiming(rows),
+      tokenUsage: sumUsageValues(rows.map((row) => row.usage)),
+      timing: computeModelTiming(rows.map((row) => row.request)),
     }))
     .sort(
       (left, right) =>
@@ -368,14 +402,16 @@ function medianOfSorted(samples: readonly number[]): number {
  * no request reported contributes `0`.
  */
 function sumUsage(requests: readonly MetricsRequest[]): TokenTotals | null {
-  const usages = requests
-    .map((request) => request.usage)
-    .filter((usage): usage is TokenUsage => usage !== null);
-  if (usages.length === 0) return null;
+  return sumUsageValues(requests.map((request) => request.usage));
+}
 
-  const promptTokens = sumPresent(usages.map((usage) => usage.promptTokens));
-  const outputTokens = sumPresent(usages.map((usage) => usage.outputTokens));
-  let totalTokens = sumPresent(usages.map((usage) => usage.totalTokens));
+function sumUsageValues(usages: readonly (TokenUsage | null)[]): TokenTotals | null {
+  const present = usages.filter((usage): usage is TokenUsage => usage !== null);
+  if (present.length === 0) return null;
+
+  const promptTokens = sumPresent(present.map((usage) => usage.promptTokens));
+  const outputTokens = sumPresent(present.map((usage) => usage.outputTokens));
+  let totalTokens = sumPresent(present.map((usage) => usage.totalTokens));
   if (totalTokens === null && promptTokens !== null && outputTokens !== null) {
     totalTokens = promptTokens + outputTokens;
   }
@@ -384,8 +420,8 @@ function sumUsage(requests: readonly MetricsRequest[]): TokenTotals | null {
     promptTokens: promptTokens ?? 0,
     outputTokens: outputTokens ?? 0,
     totalTokens: totalTokens ?? 0,
-    cachedTokens: sumPresent(usages.map((usage) => usage.cachedTokens)) ?? 0,
-    reasoningTokens: sumPresent(usages.map((usage) => usage.reasoningTokens)) ?? 0,
+    cachedTokens: sumPresent(present.map((usage) => usage.cachedTokens)) ?? 0,
+    reasoningTokens: sumPresent(present.map((usage) => usage.reasoningTokens)) ?? 0,
   };
 }
 

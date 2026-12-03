@@ -101,9 +101,12 @@ Join and honesty rules (unchanged by display):
   49 rows outside the window in the probe stay **metric-only**: never widened,
   never step-attributed, never dropped from the aggregate.
 - **J2** (`event_id` ↔ `events.id` / `interactionId`) is rejected and unused.
-- A turn's numbers are a **SUM** over that turn's usage rows; the server labels
+- Token counters and elapsed time are a **SUM** over that turn's usage rows; the server labels
   the aggregate width (`usageRows`) and no step is ever presented as
-  usage-attributed. `totalElapsedMs` / `waitMs` keep the same SUM semantics.
+  usage-attributed. `waitMs` is the turn's **MAX** row wait (never a sum),
+  so aggregation cannot fabricate a p90 above the default budget (fix P1-1);
+  `totalElapsedMs` keeps the SUM. The numeric `usageByModel` vector preserves
+  the per-model token breakdown of a mixed-model turn (fix P1-2).
 
 Display treatment (through the existing gates only, § 3): each virtual turn
 renders a step list with a role badge (`user`/`assistant`/`tool`), the

@@ -45,6 +45,7 @@ import type {
   RequestContentPart,
   RequestContentRound,
   RequestContentStep,
+  RequestModelUsage,
   RequestTiming,
   Session,
   TokenUsage,
@@ -1054,8 +1055,13 @@ function anchorsWithinWindow(timestamp: number | null, anchors: readonly number[
 
 /**
  * One virtual turn request. `timing.firstProgressMs` stays `null` (store usage
- * rows carry no first-progress anchor); elapsed and wait are SUMS so the
- * per-session distributions keep their total mass.
+ * rows carry no first-progress anchor); elapsed stays a SUM so the per-session
+ * total mass is preserved.
+ *
+ * `waitMs` is the turn's MAX row wait, never the SUM (card 015 fix P1-1): a
+ * 27-row turn must not fabricate a p90 above the default 30 s budget from
+ * unrelated per-row waits. `usageByModel` preserves the token breakdown when
+ * the turn spans models (P1-2); `modelId` keeps the first row for back-compat.
  */
 function virtualTurnRequest(
   sessionKey: string,
@@ -1068,7 +1074,8 @@ function virtualTurnRequest(
     UNKNOWN_MODEL;
   const usage = sumUsageRows(bucket.rows);
   const elapsed = sumPresent(bucket.rows.map((row) => finiteOrNull(row.durationMs)));
-  const wait = sumPresent(bucket.rows.map((row) => finiteOrNull(row.timeToFirstTokenMs)));
+  const wait = maxPresent(bucket.rows.map((row) => finiteOrNull(row.timeToFirstTokenMs)));
+  const usageByModel = modelUsageVector(bucket.rows);
   const content: RequestContent | null =
     bucket.steps.length === 0
       ? null
@@ -1090,8 +1097,41 @@ function virtualTurnRequest(
     waitMs: wait,
     usage,
     vote: null,
+    ...(usageByModel === undefined ? {} : { usageByModel }),
     content,
   };
+}
+
+/**
+ * Per-model SUM vector for one turn group, or `undefined` when the rows share a
+ * single model (the request's own `modelId` + `usage` then stay sufficient).
+ * Structural counters only; never content.
+ */
+function modelUsageVector(rows: readonly RawStoreUsageEvent[]): RequestModelUsage[] | undefined {
+  const byModel = new Map<string, RawStoreUsageEvent[]>();
+  for (const row of rows) {
+    const modelId = nonEmpty(row.model) ?? UNKNOWN_MODEL;
+    const bucket = byModel.get(modelId);
+    if (bucket === undefined) byModel.set(modelId, [row]);
+    else bucket.push(row);
+  }
+  if (byModel.size < 2) return undefined;
+  const vector: RequestModelUsage[] = [];
+  for (const [modelId, modelRows] of byModel) {
+    const usage = sumUsageRows(modelRows);
+    if (usage !== null) vector.push({ modelId, usage });
+  }
+  return vector.length < 2 ? undefined : vector;
+}
+
+/** Largest finite present value, or `null` when none was reported. */
+function maxPresent(values: readonly (number | null)[]): number | null {
+  let max: number | null = null;
+  for (const value of values) {
+    if (value === null) continue;
+    if (max === null || value > max) max = value;
+  }
+  return max;
 }
 
 /**
@@ -1163,6 +1203,10 @@ function sumUsageRows(rows: readonly RawStoreUsageEvent[]): TokenUsage | null {
 function eventTurnsFrom(events: readonly RawSessionStateEvent[]): EventTurn[] {
   const turns: EventTurn[] = [];
   const byTurnId = new Map<string, EventTurn>();
+  // Session-level tool pairing (card 015 fix P2-5): a completion in a later
+  // turn still enriches its start, so a cross-turn tool is ONE step in the
+  // start's turn instead of two fragments.
+  const toolSteps = new Map<string, RequestContentStep>();
   let current: EventTurn | null = null;
 
   const create = (): EventTurn => {
@@ -1211,7 +1255,7 @@ function eventTurnsFrom(events: readonly RawSessionStateEvent[]): EventTurn[] {
   }
 
   for (const turn of turns) {
-    const collected = stepsFromEventTurn(turn.events);
+    const collected = stepsFromEventTurn(turn.events, toolSteps);
     turn.steps = collected.steps;
     turn.anchors = collected.anchors;
   }
@@ -1223,13 +1267,15 @@ function eventTurnsFrom(events: readonly RawSessionStateEvent[]): EventTurn[] {
  * that produced them. A tool `start`/`complete` pair with the same
  * `toolCallId` becomes ONE step (the completion enriches the start).
  */
-function stepsFromEventTurn(events: readonly RawSessionStateEvent[]): {
+function stepsFromEventTurn(
+  events: readonly RawSessionStateEvent[],
+  toolSteps: Map<string, RequestContentStep>,
+): {
   steps: RequestContentStep[];
   anchors: number[];
 } {
   const steps: RequestContentStep[] = [];
   const anchors: number[] = [];
-  const toolIndex = new Map<string, number>();
 
   for (const event of events) {
     const timestamp = eventTimestamp(event);
@@ -1279,8 +1325,10 @@ function stepsFromEventTurn(events: readonly RawSessionStateEvent[]): {
           ),
         );
         const toolCallId = nonEmpty(execution.toolCallId);
-        const index = steps.length - 1;
-        if (toolCallId !== null && !toolIndex.has(toolCallId)) toolIndex.set(toolCallId, index);
+        const created = steps[steps.length - 1];
+        if (toolCallId !== null && created !== undefined && !toolSteps.has(toolCallId)) {
+          toolSteps.set(toolCallId, created);
+        }
         if (timestamp !== null) anchors.push(timestamp);
         break;
       }
@@ -1291,36 +1339,36 @@ function stepsFromEventTurn(events: readonly RawSessionStateEvent[]): {
         const success = typeof execution.success === "boolean" ? execution.success : null;
         const toolName = nonEmpty(execution.toolName);
         const toolCallId = nonEmpty(execution.toolCallId);
-        const pairedIndex = toolCallId === null ? undefined : toolIndex.get(toolCallId);
-        if (pairedIndex !== undefined) {
-          const paired = steps[pairedIndex];
-          if (paired !== undefined) {
-            steps[pairedIndex] = {
-              ...paired,
-              text: text === null ? paired.text : asRedactable(text),
-              toolSuccess: success,
-              toolName:
-                paired.toolName ?? (toolName === null ? null : asRedactable(toolName)),
-              toolArguments: paired.toolArguments ?? toolArgumentsText(execution.arguments),
-            };
-          }
-          // The completion is a content-bearing event (it carries the outcome),
-          // so its timestamp is a J3 anchor even though it enriches the step.
+        // Session-level pairing: the start may live in an EARLIER event-turn.
+        const paired = toolCallId === null ? undefined : toolSteps.get(toolCallId);
+        if (paired !== undefined) {
+          // Enrich the start's step IN PLACE (it stays in the start's turn);
+          // this turn contributes no fragment.
+          paired.text = text === null ? paired.text : asRedactable(text);
+          paired.toolSuccess = success;
+          paired.toolName =
+            paired.toolName ?? (toolName === null ? null : asRedactable(toolName));
+          paired.toolArguments =
+            paired.toolArguments ?? toolArgumentsText(execution.arguments);
+          // The completion is still a content-bearing event (it carries the
+          // outcome), so its timestamp remains a J3 anchor for THIS turn.
           if (timestamp !== null) anchors.push(timestamp);
           break;
         }
-        steps.push(
-          contentStep(
-            event,
-            "tool",
-            timestamp,
-            text === null ? null : asRedactable(text),
-            null,
-            toolName === null ? null : asRedactable(toolName),
-            toolArgumentsText(execution.arguments),
-            success,
-          ),
+        const fragment = contentStep(
+          event,
+          "tool",
+          timestamp,
+          text === null ? null : asRedactable(text),
+          null,
+          toolName === null ? null : asRedactable(toolName),
+          toolArgumentsText(execution.arguments),
+          success,
         );
+        steps.push(fragment);
+        if (toolCallId !== null && !toolSteps.has(toolCallId)) {
+          toolSteps.set(toolCallId, fragment);
+        }
         if (timestamp !== null) anchors.push(timestamp);
         break;
       }
@@ -1437,7 +1485,14 @@ function materializeSession(
     requesterUsername: accumulator.requesterUsername,
     responderUsername: accumulator.responderUsername,
     requestCount: sessionRequests.length,
-    modelIds: [...new Set(sessionRequests.map((request) => request.modelId))]
+    modelIds: [
+      ...new Set(
+        sessionRequests.flatMap((request) => [
+          request.modelId,
+          ...(request.usageByModel ?? []).map((entry) => entry.modelId),
+        ]),
+      ),
+    ]
       .filter((modelId) => modelId !== UNKNOWN_MODEL)
       .sort(),
     hasTokenUsage: sessionRequests.some((request) => request.usage !== null),

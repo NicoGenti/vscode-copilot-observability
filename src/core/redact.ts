@@ -270,6 +270,23 @@ export function redactRequest(request: Request): RedactedRequest {
             reasoningTokens: request.usage.reasoningTokens,
           },
     vote: request.vote,
+    // Numeric per-model SUM vector (card 015 P1-2): structural identifiers and
+    // counters only, so it needs no per-string redaction and cannot broaden the
+    // gate. Absent when the request has a single model.
+    ...(request.usageByModel === undefined
+      ? {}
+      : {
+          usageByModel: request.usageByModel.map((entry) => ({
+            modelId: entry.modelId,
+            usage: {
+              promptTokens: entry.usage.promptTokens,
+              outputTokens: entry.usage.outputTokens,
+              totalTokens: entry.usage.totalTokens,
+              cachedTokens: entry.usage.cachedTokens,
+              reasoningTokens: entry.usage.reasoningTokens,
+            },
+          })),
+        }),
     // Display posture (card 009): content is emitted verbatim. The branded
     // internal strings are compile-time only; the outbound type mirrors them as
     // plain strings, so no raw identifier brand escapes with them.

@@ -145,6 +145,19 @@ export interface RequestContentStep {
 }
 
 /**
+ * Per-model token usage inside one virtual turn (card 015 fix P1-2).
+ *
+ * A J1 turn group can span several models; collapsing it to the first
+ * `modelId` would misattribute tokens. The vector keeps the SUM per model so
+ * `computeModelUsage` can preserve the breakdown while the request stays one
+ * turn. Numeric only (never content), so it passes the DR-3 gate unchanged.
+ */
+export interface RequestModelUsage {
+  modelId: string;
+  usage: TokenUsage;
+}
+
+/**
  * Chat content retained for the same-user local display (card 009 Phase 3).
  *
  * Lossless by design: this model does not truncate or cap. Server-side preview
@@ -243,6 +256,11 @@ export interface Request {
   usage: TokenUsage | null;
   vote: number | null;
   /**
+   * Per-model token SUM when this request aggregates usage rows from more than
+   * one model (card 015 P1-2). Absent means "use `modelId` + `usage`".
+   */
+  usageByModel?: RequestModelUsage[];
+  /**
    * Retained chat content, or `null` when no carrier row carried any. Internal:
    * the outbound shape is `RedactedRequest.content`, produced by `redact.ts`.
    */
@@ -322,6 +340,12 @@ export interface RedactedRequest {
   waitMs: number | null;
   usage: TokenUsage | null;
   vote: number | null;
+  /**
+   * Per-model token SUM for a request that aggregated several models (card 015
+   * P1-2). Numeric passthrough through the same DR-3 gate; absent means the
+   * request has a single `modelId`.
+   */
+  usageByModel?: RequestModelUsage[];
   /**
    * Plain-string content mirror (`docs/content-display-policy.md` § 2). The
    * server applies preview/paging caps (Phase 4); core stays lossless.

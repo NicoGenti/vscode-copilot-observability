@@ -5,7 +5,9 @@
 -- content table is created and every value is a synthetic placeholder.
 --
 --   Content session <C7A1> (events from `session-state-content-v1`):
---     turn 0: 4 usage rows inside the J3 1 s window of event-turn 1
+--     turn 0: 4 usage rows inside the J3 1 s window of event-turn 1;
+--       it spans synthetic-model-1/2 and its waits SUM to 32 500 ms while
+--       every single row stays below the 30 000 ms default wait budget
 --     turn 1: 3 usage rows inside the window of event-turn 2
 --     turn 2: 1 row 4 minutes away from every event = the 49-unmatched
 --             simulation (metric-only, never step-attributed)
@@ -61,10 +63,10 @@ INSERT INTO sessions (id, cwd, repository, host_type, branch, summary, created_a
   ('d8b8b8b8-0000-4000-8000-000000000008', 'C:/work/synthetic-virtual-fallback', 'synthetic-org/synthetic-virtual-fallback', 'cli', 'main', NULL, '2026-02-01T09:00:00.000Z', '2026-02-01T09:10:00.000Z');
 
 INSERT INTO assistant_usage_events (id, session_id, turn_index, agent_id, parent_tool_call_id, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, total_nano_aiu, request_multiplier, duration_ms, time_to_first_token_ms, inter_token_latency_ms, initiator, api_endpoint, reasoning_effort, finish_reason, content_filter_triggered, token_details_json, created_at, output_ttft_ms, copilot_usage_model, event_id) VALUES
-  (1, 'c7a1d2e3-4f5b-4c6d-8e9f-0a1b2c3d4e5f', 0, 'synthetic-agent-main', NULL, 'synthetic-model-1', 100, 10, 0, 0, 5, 0, 1.0, 1000, 200, 10, 'user', NULL, 'medium', 'stop', 0, NULL, '2026-02-01T10:00:05.500Z', 205.0, 'synthetic-usage-model', 'virtual-turn-event-1'),
-  (2, 'c7a1d2e3-4f5b-4c6d-8e9f-0a1b2c3d4e5f', 0, 'synthetic-agent-main', NULL, 'synthetic-model-1', 20, 2, 0, 0, 0, 0, 1.0, 200, 50, 5, 'user', NULL, 'medium', 'stop', 0, NULL, '2026-02-01T10:00:05.900Z', 55.0, 'synthetic-usage-model', 'virtual-turn-event-2'),
-  (3, 'c7a1d2e3-4f5b-4c6d-8e9f-0a1b2c3d4e5f', 0, 'synthetic-agent-sub-1', NULL, 'synthetic-model-1', 30, 3, 10, 0, 0, 0, 1.0, 300, 60, 6, 'agent', NULL, 'medium', 'stop', 0, NULL, '2026-02-01T10:00:10.400Z', 65.0, 'synthetic-usage-model', 'virtual-turn-event-3'),
-  (4, 'c7a1d2e3-4f5b-4c6d-8e9f-0a1b2c3d4e5f', 0, 'synthetic-agent-main', NULL, 'synthetic-model-1', 50, 5, 0, 0, 2, 0, 1.0, 500, 90, 9, 'user', NULL, 'medium', 'stop', 0, NULL, '2026-02-01T10:00:12.400Z', 95.0, 'synthetic-usage-model', 'virtual-turn-event-4'),
+  (1, 'c7a1d2e3-4f5b-4c6d-8e9f-0a1b2c3d4e5f', 0, 'synthetic-agent-main', NULL, 'synthetic-model-1', 100, 10, 0, 0, 5, 0, 1.0, 1000, 8000, 10, 'user', NULL, 'medium', 'stop', 0, NULL, '2026-02-01T10:00:05.500Z', 205.0, 'synthetic-usage-model', 'virtual-turn-event-1'),
+  (2, 'c7a1d2e3-4f5b-4c6d-8e9f-0a1b2c3d4e5f', 0, 'synthetic-agent-main', NULL, 'synthetic-model-1', 20, 2, 0, 0, 0, 0, 1.0, 200, 9000, 5, 'user', NULL, 'medium', 'stop', 0, NULL, '2026-02-01T10:00:05.900Z', 55.0, 'synthetic-usage-model', 'virtual-turn-event-2'),
+  (3, 'c7a1d2e3-4f5b-4c6d-8e9f-0a1b2c3d4e5f', 0, 'synthetic-agent-sub-1', NULL, 'synthetic-model-2', 30, 3, 10, 0, 0, 0, 1.0, 300, 8500, 6, 'agent', NULL, 'medium', 'stop', 0, NULL, '2026-02-01T10:00:10.400Z', 65.0, 'synthetic-usage-model', 'virtual-turn-event-3'),
+  (4, 'c7a1d2e3-4f5b-4c6d-8e9f-0a1b2c3d4e5f', 0, 'synthetic-agent-main', NULL, 'synthetic-model-1', 50, 5, 0, 0, 2, 0, 1.0, 500, 7000, 9, 'user', NULL, 'medium', 'stop', 0, NULL, '2026-02-01T10:00:12.400Z', 95.0, 'synthetic-usage-model', 'virtual-turn-event-4'),
   (5, 'c7a1d2e3-4f5b-4c6d-8e9f-0a1b2c3d4e5f', 1, 'synthetic-agent-main', NULL, 'synthetic-model-2', 10, 1, 0, 0, 1, 0, 1.0, 100, 20, 2, 'user', NULL, 'medium', 'stop', 0, NULL, '2026-02-01T10:01:00.500Z', 25.0, 'synthetic-usage-model', 'virtual-turn-event-5'),
   (6, 'c7a1d2e3-4f5b-4c6d-8e9f-0a1b2c3d4e5f', 1, 'synthetic-agent-sub-2', 'synthetic-tool-call-2', 'synthetic-model-2', 40, 4, 5, 0, 0, 0, 1.0, 400, 80, 8, 'agent', NULL, 'medium', 'stop', 0, NULL, '2026-02-01T10:01:02.300Z', 85.0, 'synthetic-usage-model', 'virtual-turn-event-6'),
   (7, 'c7a1d2e3-4f5b-4c6d-8e9f-0a1b2c3d4e5f', 1, 'synthetic-agent-main', NULL, 'synthetic-model-2', 25, 2, 0, 0, 3, 0, 1.0, 250, 55, 5, 'user', NULL, 'medium', 'stop', 0, NULL, '2026-02-01T10:01:04.700Z', 60.0, 'synthetic-usage-model', 'virtual-turn-event-7'),

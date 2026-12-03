@@ -14,6 +14,9 @@ import {
 } from "../src/adapter/index.ts";
 import {
   buildViewData,
+  computeSessionMetrics,
+  DEFAULT_GUARDRAILS,
+  evaluateGuardrails,
   normalizeScan,
   redactRequest,
   sanitizeExportPayload,
@@ -350,9 +353,11 @@ test("(v) 8 usage rows over 3 turn_index groups become 3 virtual requests with S
     [2000, 750, 50],
     "elapsed is a SUM so the total mass is preserved",
   );
+  // P1-1: wait is the turn's MAX row wait, never the SUM (turn 0 sums to
+  // 32 500 ms, which would fabricate a p90 above the default 30 s budget).
   assert.deepEqual(
     requests.map((request) => request.waitMs),
-    [400, 155, 10],
+    [9000, 80, 10],
   );
   assert.deepEqual(
     requests.map((request) => request.modelId),
@@ -388,6 +393,124 @@ test("(v) 8 usage rows over 3 turn_index groups become 3 virtual requests with S
   assert.equal(stats.turns, 3);
   assert.equal(stats.usageRows, 8);
   assert.equal(stats.fallbackSessions, 0);
+});
+
+test("(P1-1) waitMs is the turn MAX row wait and cannot fabricate a guardrail breach", () => {
+  const source = getTurnScan();
+  const normalized = normalizeScan(source);
+  const requests = virtualRequests(normalized);
+  const rows = (source.stores?.usageEvents ?? []).filter(
+    (usage) => usage.sessionId === SESSION_ID && usage.turnIndex === 0,
+  );
+  const summedWait = rows.reduce((sum, row) => sum + (row.timeToFirstTokenMs ?? 0), 0);
+
+  assert.equal(rows.length, 4);
+  assert.equal(summedWait, 32_500, "the turn's rows sum above the default wait budget");
+  assert.equal(DEFAULT_GUARDRAILS.waitP90, 30_000);
+  assert.equal(summedWait > DEFAULT_GUARDRAILS.waitP90, true);
+
+  assert.equal(requests[0]?.waitMs, 9_000, "the slowest row describes the turn");
+
+  const session = normalized.sessions.find((candidate) => candidate.id === VIRTUAL_SESSION_ID);
+  assert.ok(session);
+  const metrics = computeSessionMetrics(session, requests);
+  assert.equal(metrics.timing.waitMs.p90Ms, 9_000, "p90 is pinned on the MAX waits");
+
+  const waitRow = evaluateGuardrails(metrics).find((row) => row.budget === "waitP90");
+  assert.ok(waitRow);
+  assert.equal(waitRow.value, 9_000);
+  assert.equal(waitRow.state, "ok", "the default budget stays unbreached after the fix");
+
+  const singleRowBreach = evaluateGuardrails({
+    ...metrics,
+    timing: {
+      ...metrics.timing,
+      waitMs: { count: 1, medianMs: 31_000, p90Ms: 31_000 },
+    },
+  }).find((row) => row.budget === "waitP90");
+  assert.ok(singleRowBreach);
+  assert.equal(singleRowBreach.state, "exceeded", "a real slow row still breaches");
+});
+
+test("(P1-2) a mixed-model turn keeps the per-model token breakdown through redaction", () => {
+  const normalized = normalizeScan(getTurnScan());
+  const requests = virtualRequests(normalized);
+  const first = requests[0];
+  assert.ok(first);
+
+  // The turn now spans synthetic-model-1 (3 rows) and synthetic-model-2 (1 row).
+  assert.equal(first.modelId, "synthetic-model-1", "first-row modelId stays the display default");
+  assert.deepEqual(first.usageByModel, [
+    {
+      modelId: "synthetic-model-1",
+      usage: {
+        promptTokens: 170,
+        outputTokens: 17,
+        totalTokens: 187,
+        cachedTokens: 0,
+        reasoningTokens: 7,
+      },
+    },
+    {
+      modelId: "synthetic-model-2",
+      usage: {
+        promptTokens: 30,
+        outputTokens: 3,
+        totalTokens: 33,
+        cachedTokens: 10,
+        reasoningTokens: 0,
+      },
+    },
+  ]);
+
+  const session = normalized.sessions.find((candidate) => candidate.id === VIRTUAL_SESSION_ID);
+  assert.ok(session);
+  assert.deepEqual(session.modelIds, ["synthetic-model-1", "synthetic-model-2"]);
+
+  const expected = new Map([
+    [
+      "synthetic-model-1",
+      {
+        promptTokens: 175,
+        outputTokens: 18,
+        totalTokens: 193,
+        cachedTokens: 0,
+        reasoningTokens: 7,
+      },
+    ],
+    [
+      "synthetic-model-2",
+      {
+        promptTokens: 105,
+        outputTokens: 10,
+        totalTokens: 115,
+        cachedTokens: 15,
+        reasoningTokens: 4,
+      },
+    ],
+  ]);
+  const metrics = computeSessionMetrics(session, requests);
+  assert.deepEqual(metrics.modelIds, ["synthetic-model-1", "synthetic-model-2"]);
+  for (const [modelId, tokens] of expected) {
+    const row = metrics.models.find((model) => model.modelId === modelId);
+    assert.ok(row, "model row must exist: " + modelId);
+    assert.deepEqual(row.tokenUsage, tokens, "token SUM per model: " + modelId);
+  }
+
+  // Same breakdown through the redacted payload (numeric passthrough, DR-3).
+  const view = buildViewData(normalized);
+  const servedSession = view.sessions.find((candidate) => candidate.id === VIRTUAL_SESSION_ID);
+  assert.ok(servedSession);
+  const servedRequests = view.requests.filter(
+    (request) => request.sessionId === VIRTUAL_SESSION_ID,
+  );
+  assert.deepEqual(servedRequests[0]?.usageByModel, first.usageByModel);
+  const servedMetrics = computeSessionMetrics(servedSession, servedRequests);
+  for (const [modelId, tokens] of expected) {
+    const row = servedMetrics.models.find((model) => model.modelId === modelId);
+    assert.ok(row, "served model row must exist: " + modelId);
+    assert.deepEqual(row.tokenUsage, tokens, "served token SUM per model: " + modelId);
+  }
 });
 
 test("(iv) the out-of-window row stays metric-only and is never step-attributed", () => {
@@ -605,6 +728,148 @@ test("steps ride the DR-3 gate verbatim and strip cleanly (redact verify-only)",
   const afterStrip = stripped.requests.find((candidate) => candidate.id === request.id);
   assert.equal(afterStrip?.content, null);
   assert.equal(JSON.stringify(stripped).includes("<synthetic prompt one>"), false);
+});
+
+test("(P2-5) a session-level tool start/complete pair is ONE step in the start's turn", () => {
+  const key = "f7000000-0000-4000-8000-000000000001";
+  const sessionId = `cli-${key}`;
+  const events = [
+    {
+      id: "p5-user-1",
+      type: "user.message",
+      timestamp: "2026-03-01T12:00:00.000Z",
+      userMessage: { content: "<synthetic cross prompt one>", turnId: "synthetic-cross-t1" },
+    },
+    {
+      id: "p5-tool-start",
+      type: "tool.execution_start",
+      timestamp: "2026-03-01T12:00:00.100Z",
+      toolExecution: {
+        toolCallId: "synthetic-cross-call",
+        toolName: "read_file",
+        arguments: { path: "<synthetic cross path>" },
+        turnId: "synthetic-cross-t1",
+      },
+    },
+    {
+      id: "p5-turn-end-1",
+      type: "assistant.turn_end",
+      timestamp: "2026-03-01T12:00:00.900Z",
+      turn: { turnId: "synthetic-cross-t1", interactionId: "synthetic-cross" },
+    },
+    {
+      id: "p5-user-2",
+      type: "user.message",
+      timestamp: "2026-03-01T12:00:10.000Z",
+      userMessage: { content: "<synthetic cross prompt two>", turnId: "synthetic-cross-t2" },
+    },
+    {
+      id: "p5-tool-complete",
+      type: "tool.execution_complete",
+      timestamp: "2026-03-01T12:00:10.100Z",
+      toolExecution: {
+        toolCallId: "synthetic-cross-call",
+        toolName: "read_file",
+        success: true,
+        result: { content: "<synthetic cross result>" },
+      },
+    },
+    {
+      id: "p5-turn-end-2",
+      type: "assistant.turn_end",
+      timestamp: "2026-03-01T12:00:10.900Z",
+      turn: { turnId: "synthetic-cross-t2", interactionId: "synthetic-cross" },
+    },
+  ];
+  const result: AdapterScanResult = {
+    sessions: [],
+    requests: [
+      {
+        workspaceHash: "copilot-cli",
+        relativePath: ".copilot/session-store.db",
+        sizeBytes: 0,
+        source: "store",
+        sessionId,
+        requestId: "usage-cross-1",
+        timestamp: Date.parse("2026-03-01T12:00:00.500Z"),
+        result: { metadata: { promptTokens: 10, outputTokens: 1 } },
+      },
+      {
+        workspaceHash: "copilot-cli",
+        relativePath: ".copilot/session-store.db",
+        sizeBytes: 0,
+        source: "store",
+        sessionId,
+        requestId: "usage-cross-2",
+        timestamp: Date.parse("2026-03-01T12:00:10.500Z"),
+        result: { metadata: { promptTokens: 20, outputTokens: 2 } },
+      },
+    ],
+    diagnostics: [],
+    stats: { filesScanned: 0, jsonlLines: 0, skipped: 0 },
+    stores: {
+      sessions: [{ store: "copilot-cli", sessionId: key }],
+      usageEvents: [
+        {
+          store: "copilot-cli",
+          sessionId: key,
+          turnIndex: 0,
+          model: "synthetic-model-1",
+          inputTokens: 10,
+          outputTokens: 1,
+          createdAt: "2026-03-01T12:00:00.500Z",
+          eventId: "cross-usage-1",
+        },
+        {
+          store: "copilot-cli",
+          sessionId: key,
+          turnIndex: 1,
+          model: "synthetic-model-2",
+          inputTokens: 20,
+          outputTokens: 2,
+          createdAt: "2026-03-01T12:00:10.500Z",
+          eventId: "cross-usage-2",
+        },
+      ],
+      chatLinks: [],
+      agentHostProjectState: [],
+      storesScanned: ["copilot-cli"],
+      filteredProviderCounts: {},
+    },
+    projectMappings: [],
+    sessionState: [
+      {
+        sessionId: key,
+        relativePath: `.copilot/session-state/${key}`,
+        workspacePresent: true,
+        workspace: { id: key },
+        eventsPresent: true,
+        eventCount: events.length,
+        events,
+      },
+    ],
+  };
+
+  const normalized = normalizeScan(result);
+  const turns = normalized.requests
+    .filter((request) => request.sessionId === sessionId)
+    .sort((left, right) => (left.timestamp ?? 0) - (right.timestamp ?? 0));
+  assert.equal(turns.length, 2, "one virtual request per J1 turn group");
+  assert.equal(normalized.virtualTurns?.attachedRows, 2, "the completion anchors turn 2 too");
+
+  const [first, second] = turns;
+  assert.ok(first?.content);
+  assert.ok(second?.content);
+  const firstTools = first.content.steps?.filter((step) => step.role === "tool") ?? [];
+  assert.equal(firstTools.length, 1, "the start keeps ONE tool step");
+  assert.equal(firstTools[0]?.toolName, "read_file");
+  assert.equal(firstTools[0]?.text, "<synthetic cross result>");
+  assert.equal(firstTools[0]?.toolSuccess, true);
+  assert.equal(first.content.steps?.length, 2, "user prompt + the paired tool step");
+
+  const secondTools = second.content.steps?.filter((step) => step.role === "tool") ?? [];
+  assert.equal(secondTools.length, 0, "the completion never becomes a second fragment");
+  assert.equal(second.content.steps?.length, 1, "turn 2 keeps only its own user prompt");
 });
 
 test("(vi) the sessions list stays flat with parentId/childIds (B tree deferred to 016)", () => {
