@@ -452,3 +452,65 @@ test("storeLabel mirrors canonical labels and omits unknown keys", () => {
   assert.equal(storeLabel(null), null);
   assert.equal(storeLabel(undefined), null);
 });
+
+/* --------------------------------------------------- card 014 Phase 3 join */
+
+const JOIN_SESSION_ID = "cli-a1a1a1a1-0000-4000-8000-000000000001";
+
+/** Payload shape served for Fixture A: three usage rows re-keyed to cli-<uuidA>. */
+function joinedFixtureRequests(): RedactedRequest[] {
+  const at = (iso: string): number => Date.parse(iso);
+  return [
+    request({
+      id: "usage-join-a-1",
+      sessionId: JOIN_SESSION_ID,
+      timestamp: at("2026-02-01T10:00:00.000Z"),
+      modelId: "synthetic-model",
+      usage: usage({
+        promptTokens: 100,
+        outputTokens: 20,
+        totalTokens: 120,
+        reasoningTokens: 5,
+      }),
+    }),
+    request({
+      id: "usage-join-a-2",
+      sessionId: JOIN_SESSION_ID,
+      timestamp: at("2026-02-01T10:05:00.000Z"),
+      modelId: "synthetic-model",
+      usage: usage({
+        promptTokens: 200,
+        outputTokens: 40,
+        totalTokens: 240,
+        cachedTokens: 10,
+      }),
+    }),
+    request({
+      id: "usage-join-a-3",
+      sessionId: JOIN_SESSION_ID,
+      timestamp: at("2026-02-01T10:10:00.000Z"),
+      modelId: "synthetic-model-2",
+      usage: usage({ promptTokens: 50, outputTokens: 10, totalTokens: 60 }),
+    }),
+  ];
+}
+
+test("Fixture A joined requests project the Advanced token breakdown (card 014)", () => {
+  const requests = joinedFixtureRequests();
+  assert.deepEqual(requestTokenBreakdown(requests), {
+    promptTokens: 350,
+    outputTokens: 70,
+    cachedTokens: 10,
+    reasoningTokens: 5,
+    totalTokens: 420,
+  });
+
+  const rows = buildTrajectory(requests);
+  assert.equal(rows.length, 3);
+  assert.deepEqual(
+    rows.map((row) => row.index),
+    [1, 2, 3],
+  );
+  assert.equal(trajectoryIsScrollable(rows.length), false);
+  assert.equal(rows.length <= TRAJECTORY_VISIBLE_ITEMS, true);
+});

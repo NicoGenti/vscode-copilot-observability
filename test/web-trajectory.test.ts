@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 
 import type { RedactedRequest, SessionMetrics, TokenUsage } from "../src/web/lib/apiTypes.ts";
 import {
@@ -29,6 +32,8 @@ import {
   sortRequestsByTime,
   summarizeVotes,
 } from "../src/web/lib/trajectory.ts";
+
+const WEB_ROOT = fileURLToPath(new URL("../src/web/", import.meta.url));
 
 function usage(overrides: Partial<TokenUsage> = {}): TokenUsage {
   return {
@@ -441,5 +446,76 @@ test("modelTokenBreakdown drops rows whose every counter is null", () => {
   assert.deepEqual(
     mixed.map((r) => r.modelId),
     ["has-cached"],
+  );
+});
+
+
+/* --------------------------------------------------- card 014 Phase 3 join */
+
+const JOIN_SESSION_ID = "cli-a1a1a1a1-0000-4000-8000-000000000001";
+const JOIN_SDK_ID = "b2b2b2b2-0000-4000-8000-000000000002";
+
+/** Payload shape served for Fixture A: three usage rows re-keyed to cli-<uuidA>. */
+function joinedFixtureRequests(): RedactedRequest[] {
+  const at = (iso: string): number => Date.parse(iso);
+  return [
+    request({
+      id: `usage-${JOIN_SDK_ID}-join-a-event-1`,
+      sessionId: JOIN_SESSION_ID,
+      timestamp: at("2026-02-01T10:00:00.000Z"),
+      modelId: "synthetic-model",
+      usage: usage({
+        promptTokens: 100,
+        outputTokens: 20,
+        totalTokens: 120,
+        reasoningTokens: 5,
+      }),
+    }),
+    request({
+      id: "usage-1111111111111111",
+      sessionId: JOIN_SESSION_ID,
+      timestamp: at("2026-02-01T10:05:00.000Z"),
+      modelId: "synthetic-model",
+      usage: usage({
+        promptTokens: 200,
+        outputTokens: 40,
+        totalTokens: 240,
+        cachedTokens: 10,
+      }),
+    }),
+    request({
+      id: "usage-2222222222222222",
+      sessionId: JOIN_SESSION_ID,
+      timestamp: at("2026-02-01T10:10:00.000Z"),
+      modelId: "synthetic-model-2",
+      usage: usage({ promptTokens: 50, outputTokens: 10, totalTokens: 60 }),
+    }),
+  ];
+}
+
+test("Fixture A payload renders three trajectory rows, never the empty state (card 014)", async () => {
+  const requests = joinedFixtureRequests();
+  const rows = buildTrajectory(requests);
+  assert.equal(rows.length, 3);
+  assert.deepEqual(
+    rows.map((row) => row.totalTokens),
+    [120, 240, 60],
+  );
+  assert.equal(
+    rows.every((row) => row.sessionId === JOIN_SESSION_ID),
+    true,
+  );
+
+  const source = await readFile(
+    join(WEB_ROOT, "components", "SessionTrajectory.tsx"),
+    "utf8",
+  );
+  const emptyStateIndex = source.indexOf("No requests recorded for this session.");
+  const rowsMapIndex = source.indexOf("rows.map((row) => (");
+  assert.ok(emptyStateIndex > 0, "the empty state still exists for genuinely empty sessions");
+  assert.ok(source.includes("rows.length === 0 ? ("), "the empty state is gated on zero rows");
+  assert.ok(
+    rowsMapIndex > emptyStateIndex,
+    "non-empty rows render the list branch, not the empty state",
   );
 });

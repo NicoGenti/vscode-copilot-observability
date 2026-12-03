@@ -3,6 +3,7 @@ import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } f
 import { existsSync } from "node:fs";
 import { connect as netConnect } from "node:net";
 import { homedir, tmpdir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
 import { basename, dirname, join } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -331,6 +332,16 @@ async function writeGeneratedFixtures(): Promise<void> {
     promptTokens: 600,
     outputTokens: 300,
   });
+}
+
+async function buildSqliteFixture(absolutePath: string, script: string): Promise<void> {
+  await mkdir(dirname(absolutePath), { recursive: true });
+  const db = new DatabaseSync(absolutePath);
+  try {
+    db.exec(await readFile(join(FIXTURES_ROOT, script), "utf8"));
+  } finally {
+    db.close();
+  }
 }
 
 async function writeWorkspaceDescriptor(workspaceHash: string, projectPath: string): Promise<void> {
@@ -2184,4 +2195,140 @@ test("shutdown closes the server and deletes the token file", async () => {
   assert.ok(existsSync(app.tokenFilePath));
   await app.close();
   assert.equal(existsSync(app.tokenFilePath), false, "token file must be removed on shutdown");
+});
+
+
+/**
+ * Card 014 Phase 3: the Phase 1-2 join must survive to the HTTP payload.
+ *
+ * Self-contained (own synthetic tree + in-process server) because the shared
+ * fixture tree has no SQLite stores and `startServer` resolves the Copilot home
+ * from the environment. The env override only lives for the boot scan (DR-10:
+ * synthetic temp DBs, never live storage).
+ */
+test("session detail serves Fixture A usage under cli-<session uuid> (card 014)", async () => {
+  const JOIN_SESSION_A = "a1a1a1a1-0000-4000-8000-000000000001";
+  const JOIN_SDK_A = "b2b2b2b2-0000-4000-8000-000000000002";
+  const JOIN_SESSION_B = "c3c3c3c3-0000-4000-8000-000000000003";
+
+  const originalAppData = process.env.APPDATA;
+  const originalUserProfile = process.env.USERPROFILE;
+  const previousSecret = getRedactionRunSecret();
+  const joinBase = await mkdtemp(join(tmpdir(), "vscode-copilot-join-server-"));
+  const joinAppData = join(joinBase, "appdata");
+  const joinRoot = join(joinAppData, "Code", "User");
+  const joinHome = join(joinBase, "home");
+  const joinTokenDir = join(joinBase, "tokens");
+  let joinApp: RunningServer | undefined;
+
+  const restoreEnv = (): void => {
+    if (originalAppData === undefined) delete process.env.APPDATA;
+    else process.env.APPDATA = originalAppData;
+    if (originalUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = originalUserProfile;
+  };
+
+  try {
+    await mkdir(joinTokenDir, { recursive: true });
+    await buildSqliteFixture(
+      join(joinRoot, "globalStorage", "agent-host.db"),
+      "agent-host-sdk-session-join.sql",
+    );
+    await buildSqliteFixture(
+      join(joinHome, ".copilot", "session-store.db"),
+      "copilot-cli-sdk-session-join-v10.sql",
+    );
+
+    process.env.APPDATA = joinAppData;
+    process.env.USERPROFILE = joinHome;
+    try {
+      joinApp = await startServer({
+        host: "127.0.0.1",
+        port: 0,
+        uiDir: join(joinBase, "dist", "ui"),
+        tokenDir: joinTokenDir,
+        log: () => undefined,
+      });
+    } finally {
+      // The scan runs at boot; restore the process env before any assertion.
+      restoreEnv();
+    }
+    assert.ok(joinApp, "the join fixture server must start");
+    const running = joinApp;
+
+    const login = await fetch(new URL("/login", running.url), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ token: running.token }),
+    });
+    const cookie = login.headers.get("set-cookie")?.split(";")[0] ?? "";
+    assert.ok(cookie.startsWith("session="), "login must set the session cookie");
+
+    const getDetail = async (sessionId: string) => {
+      const response = await fetch(new URL(`/api/sessions/${sessionId}`, running.url), {
+        headers: { cookie },
+        redirect: "manual",
+      });
+      return { status: response.status, text: await response.text() };
+    };
+
+    const detail = await getDetail(`cli-${JOIN_SESSION_A}`);
+    assert.equal(detail.status, 200);
+    const body = JSON.parse(detail.text) as {
+      session: {
+        id: string;
+        requestCount: number;
+        tokenTotal: number | null;
+        hasTokenUsage: boolean;
+      };
+      requests: Array<{
+        id: string;
+        sessionId: string;
+        usage: { totalTokens: number | null } | null;
+      }>;
+      metrics: { sessionId: string; requestCount: number } | null;
+    };
+    assert.equal(body.session.id, `cli-${JOIN_SESSION_A}`);
+    assert.equal(body.session.requestCount, 3);
+    assert.equal(body.session.tokenTotal, 420);
+    assert.equal(body.session.hasTokenUsage, true);
+    assert.equal(body.requests.length, 3, "the :1079-1082 sessionId filter keeps all three");
+    for (const request of body.requests) {
+      assert.equal(request.sessionId, `cli-${JOIN_SESSION_A}`);
+      assert.match(request.id, /^[A-Za-z0-9._-]{1,128}$/u);
+    }
+    assert.equal(
+      body.requests.reduce((sum, request) => sum + (request.usage?.totalTokens ?? 0), 0),
+      420,
+    );
+    assert.equal(body.metrics?.requestCount, 3);
+
+    // Phase 2 merged the CLI `sessions` row under the sdkSessionId: no split
+    // detail route can serve it any more.
+    const split = await getDetail(`cli-${JOIN_SDK_A}`);
+    assert.equal(split.status, 404);
+    assert.deepEqual(JSON.parse(split.text), { error: "not_found" });
+
+    // Coincident ids keep their pre-fix detail payload.
+    const coincident = await getDetail(`cli-${JOIN_SESSION_B}`);
+    assert.equal(coincident.status, 200);
+    const coincidentBody = JSON.parse(coincident.text) as {
+      session: { requestCount: number; tokenTotal: number | null };
+      requests: Array<{ sessionId: string }>;
+    };
+    assert.equal(coincidentBody.session.requestCount, 2);
+    assert.equal(coincidentBody.session.tokenTotal, 192);
+    assert.equal(coincidentBody.requests.length, 2);
+    assert.equal(
+      coincidentBody.requests.every(
+        (request) => request.sessionId === `cli-${JOIN_SESSION_B}`,
+      ),
+      true,
+    );
+  } finally {
+    restoreEnv();
+    configureRedaction({ runSecret: previousSecret, showProjectPaths: true });
+    await joinApp?.close();
+    await rm(joinBase, { recursive: true, force: true });
+  }
 });

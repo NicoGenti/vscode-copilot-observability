@@ -324,3 +324,78 @@ test("session series tolerates non-finite counters and never mutates input", () 
   assert.equal(input[0]?.tokenTotal, Number.POSITIVE_INFINITY, "input is untouched");
   assert.deepEqual(buildSessionTokenSeries([]), []);
 });
+
+/* --------------------------------------------------- card 014 Phase 3 join */
+
+const JOIN_SESSION_ID = "cli-a1a1a1a1-0000-4000-8000-000000000001";
+
+/** Payload shape served for Fixture A: three usage rows re-keyed to cli-<uuidA>. */
+function joinedFixtureRequests(): RedactedRequest[] {
+  const at = (iso: string): number => Date.parse(iso);
+  return [
+    request({
+      id: "usage-join-a-1",
+      sessionId: JOIN_SESSION_ID,
+      timestamp: at("2026-02-01T10:00:00.000Z"),
+      modelId: "synthetic-model",
+      usage: usage({
+        promptTokens: 100,
+        outputTokens: 20,
+        totalTokens: 120,
+        reasoningTokens: 5,
+      }),
+    }),
+    request({
+      id: "usage-join-a-2",
+      sessionId: JOIN_SESSION_ID,
+      timestamp: at("2026-02-01T10:05:00.000Z"),
+      modelId: "synthetic-model",
+      usage: usage({
+        promptTokens: 200,
+        outputTokens: 40,
+        totalTokens: 240,
+        cachedTokens: 10,
+      }),
+    }),
+    request({
+      id: "usage-join-a-3",
+      sessionId: JOIN_SESSION_ID,
+      timestamp: at("2026-02-01T10:10:00.000Z"),
+      modelId: "synthetic-model-2",
+      usage: usage({ promptTokens: 50, outputTokens: 10, totalTokens: 60 }),
+    }),
+  ];
+}
+
+test("Fixture A joined requests feed both chart series with usage (card 014)", async () => {
+  const requests = joinedFixtureRequests();
+  assert.equal(hasUsage(requests), true);
+
+  const context = buildContextGrowthSeries(requests);
+  assert.deepEqual(
+    context.map((point) => point.cumulativePromptTokens),
+    [100, 300, 350],
+  );
+  assert.equal(hasContextPoints(context), true);
+
+  const distribution = buildTokenDistributionSeries(requests);
+  assert.deepEqual(
+    distribution.map((point) => point.promptTokens),
+    [100, 200, 50],
+  );
+  assert.deepEqual(
+    distribution.map((point) => point.outputTokens),
+    [20, 40, 10],
+  );
+  assert.deepEqual(
+    distribution.map((point) => point.cachedTokens),
+    [null, 10, null],
+  );
+  assert.equal(hasDistributionPoints(distribution), true);
+
+  const source = await readFile(
+    join(WEB_ROOT, "components", "SessionTrajectory.tsx"),
+    "utf8",
+  );
+  assert.ok(source.includes("<SessionCharts requests={detail.requests} />"));
+});
