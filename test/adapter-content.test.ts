@@ -45,6 +45,7 @@ const CONTENT_FIXTURES = [
 
 const DRIFT_FILE = "drift.json";
 const DRIFT_HASH = "dddddddddddddddddddddddddddddddd";
+const SESSION_STATE_CONTENT_ID = "c7a1d2e3-4f5b-4c6d-8e9f-0a1b2c3d4e5f";
 
 /**
  * Drift probe: shapes the Phase 0 verdict did NOT pin (missing `value`, a
@@ -495,5 +496,67 @@ test("drifted entries and rounds are retained unchanged, with no throw and no co
       false,
       "adapter diagnostics must never carry content (DR-2)",
     );
+  }
+});
+
+/**
+ * Session-state extension (card 015 Phase 1): the typed carriers are additive.
+ * Every modeled event keeps its raw `data` object unchanged, and out-of-scope
+ * types gain no carrier. The fixture is synthetic only (DR-12).
+ */
+test("session-state events keep their raw data wholesale while carriers stay additive", async () => {
+  const fixtureDir = join(
+    FIXTURES_ROOT,
+    "session-state-content-v1",
+    SESSION_STATE_CONTENT_ID,
+  );
+  const home = await mkdtemp(join(tmpdir(), "vscode-copilot-adapter-content-state-"));
+  const emptyRoot = await mkdtemp(join(tmpdir(), "vscode-copilot-adapter-content-root-"));
+  try {
+    const target = join(home, ".copilot", "session-state", SESSION_STATE_CONTENT_ID);
+    await mkdir(target, { recursive: true });
+    await copyFile(join(fixtureDir, "events.jsonl"), join(target, "events.jsonl"));
+    await copyFile(join(fixtureDir, "workspace.yaml"), join(target, "workspace.yaml"));
+
+    const result = await scanVsCodeStorage({ root: emptyRoot, copilotHome: home });
+    const session = result.sessionState?.find(
+      (candidate) => candidate.sessionId === SESSION_STATE_CONTENT_ID,
+    );
+    assert.ok(session);
+
+    const rawEvents = (await readFile(join(fixtureDir, "events.jsonl"), "utf8"))
+      .split("\n")
+      .filter((line) => line.startsWith("{"))
+      .map((line) => JSON.parse(line) as { id?: string; data?: unknown });
+    assert.equal(session.events.length, 16);
+    assert.equal(rawEvents.length, 16);
+
+    for (const [index, event] of session.events.entries()) {
+      assert.equal(event.id, rawEvents[index]?.id);
+      assert.deepEqual(event.data, rawEvents[index]?.data);
+    }
+
+    // The typed view sits beside `data`, never inside it: an out-of-scope type
+    // keeps its payload raw and gains no carrier.
+    const notification = session.events.find(
+      (event) => event.type === "system.notification",
+    );
+    assert.ok(notification);
+    assert.equal("notification" in (notification.data ?? {}), true);
+    assert.equal(notification.userMessage, undefined);
+    assert.equal(notification.assistantMessage, undefined);
+    assert.equal(notification.toolExecution, undefined);
+    assert.equal(notification.turn, undefined);
+
+    for (const diagnostic of result.diagnostics) {
+      assert.equal(
+        diagnostic.message.includes("<synthetic"),
+        false,
+        "adapter diagnostics must never carry fixture content (DR-2)",
+      );
+    }
+  } finally {
+    await rm(home, { recursive: true, force: true });
+    await rm(emptyRoot, { recursive: true, force: true });
   }
 });

@@ -549,13 +549,134 @@ export interface RawSessionStateWorkspace {
   updatedAt?: string;
 }
 
-/** One line of `~/.copilot/session-state/<uuid>/events.jsonl`. */
+/** Metadata of one `user.message` attachment (never the asset content). */
+export interface RawSessionStateAttachment {
+  type?: string;
+  path?: string;
+  displayName?: string;
+  assetId?: string;
+  mimeType?: string;
+  byteLength?: number;
+}
+
+/** One `toolRequests[]` element of an `assistant.message` event. */
+export interface RawSessionStateToolRequest {
+  toolCallId?: string;
+  name?: string;
+  /** Retention-only: the probe pinned the key, not its encoding. */
+  arguments?: unknown;
+  type?: string;
+  intentionSummary?: string;
+  toolTitle?: string;
+  mcpServerName?: string;
+  mcpToolName?: string;
+}
+
+/** `user.message` payload — the probe-verified keys only. */
+export interface RawSessionStateUserMessage {
+  content?: string;
+  attachments?: RawSessionStateAttachment[];
+  messageId?: string;
+  turnId?: string;
+  interactionId?: string;
+  parentAgentTaskId?: string;
+}
+
+/** `assistant.message` payload — the probe-verified keys only. */
+export interface RawSessionStateAssistantMessage {
+  content?: string;
+  /** The only verified reasoning carrier on this event type. */
+  reasoningText?: string;
+  toolRequests?: RawSessionStateToolRequest[];
+  messageId?: string;
+  model?: string;
+}
+
+/** `tool.execution_complete.data.result` — the probe-verified keys only. */
+export interface RawSessionStateToolResult {
+  content?: string;
+  detailedContent?: string;
+  /** Retention-only: the probe pinned the key, not its shape. */
+  structuredContent?: unknown;
+}
+
+/** `tool.execution_complete.data.error` — the probe-verified keys only. */
+export interface RawSessionStateToolError {
+  message?: string;
+  code?: string;
+}
+
+/** One `tool.execution_complete.data.fileEdits[]` element. */
+export interface RawSessionStateFileEdit {
+  path?: string;
+  kind?: string;
+}
+
+/** `tool.execution_complete.data.shellExecution` — exit code only. */
+export interface RawSessionStateShellExecution {
+  exitCode?: number;
+}
+
+/**
+ * `tool.execution_start` / `tool.execution_complete` payload.
+ *
+ * One carrier covers both sides of the probe-verified pair: the start event
+ * carries the handle/arguments/model, the complete event the outcome. Every
+ * field is optional so a drifted or half-written pair yields a typed partial
+ * (DR-11) instead of a throw.
+ */
+export interface RawSessionStateToolExecution {
+  toolCallId?: string;
+  toolName?: string;
+  /** Retention-only: the probe pinned the key, not its encoding. */
+  arguments?: unknown;
+  /** `tool.execution_start` only. */
+  turnId?: string;
+  /** `tool.execution_start` only. */
+  model?: string;
+  /** `tool.execution_complete` only. */
+  success?: boolean;
+  result?: RawSessionStateToolResult;
+  error?: RawSessionStateToolError;
+  fileEdits?: RawSessionStateFileEdit[];
+  shellExecution?: RawSessionStateShellExecution;
+}
+
+/** `assistant.turn_start` / `assistant.turn_end` payload. */
+export interface RawSessionStateTurn {
+  turnId?: string;
+  interactionId?: string;
+  agentMode?: string;
+  parentToolCallId?: string;
+}
+
+/**
+ * One line of `~/.copilot/session-state/<uuid>/events.jsonl`.
+ *
+ * `data` keeps the whole raw record (wholesale retention, DR-11); the typed
+ * carriers below are an additive view over the probe-verified keys of the five
+ * modeled types only. A carrier is present only on its own event type and may
+ * be a partial object (schema drift): consumers must treat every field as
+ * optional.
+ */
 export interface RawSessionStateEvent {
   id?: string;
   type?: string;
+  /** Envelope `agentId` (probe-verified). */
+  agentId?: string;
   timestamp?: string | number;
+  /** Envelope `occurredAt` (probe-verified ISO string). */
+  occurredAt?: string;
   parentId?: string;
   data?: Record<string, unknown>;
+  /** `user.message` carrier. */
+  userMessage?: RawSessionStateUserMessage;
+  /** `assistant.message` carrier. */
+  assistantMessage?: RawSessionStateAssistantMessage;
+  /** `tool.execution_start` / `tool.execution_complete` carrier. */
+  toolExecution?: RawSessionStateToolExecution;
+  /** `assistant.turn_start` / `assistant.turn_end` carrier. */
+  turn?: RawSessionStateTurn;
 }
 
 /** A CLI session-state directory: `workspace.yaml` + `events.jsonl`. */

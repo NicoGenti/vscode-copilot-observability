@@ -42,8 +42,18 @@ import type {
   RawRequestRow,
   RawResponseEntry,
   RawSession,
+  RawSessionStateAssistantMessage,
+  RawSessionStateAttachment,
   RawSessionStateEvent,
+  RawSessionStateFileEdit,
   RawSessionStateSession,
+  RawSessionStateShellExecution,
+  RawSessionStateToolError,
+  RawSessionStateToolExecution,
+  RawSessionStateToolRequest,
+  RawSessionStateToolResult,
+  RawSessionStateTurn,
+  RawSessionStateUserMessage,
   RawSessionStateWorkspace,
   RawStoreChatLink,
   RawStoreScan,
@@ -1252,6 +1262,8 @@ async function readSessionStateEvents(
       const event: RawSessionStateEvent = {};
       assignString(event, "id", record, "id");
       assignString(event, "type", record, "type");
+      assignString(event, "agentId", record, "agentId");
+      assignString(event, "occurredAt", record, "occurredAt");
       assignString(event, "parentId", record, "parentId");
       const timestamp = record.timestamp;
       if (
@@ -1261,7 +1273,10 @@ async function readSessionStateEvents(
         event.timestamp = timestamp;
       }
       const data = asRecord(record.data);
-      if (data !== undefined) event.data = data;
+      if (data !== undefined) {
+        event.data = data;
+        extractSessionStateCarriers(event, data);
+      }
       events.push(event);
     }
   } catch {
@@ -1274,6 +1289,161 @@ async function readSessionStateEvents(
     lines.close();
     stream.destroy();
   }
+}
+
+/**
+ * Extract the probe-verified typed carriers from one modeled `events.jsonl`
+ * record (card 015 Phase 1).
+ *
+ * Additive by construction: `event.data` keeps the whole raw record and is
+ * never replaced. Only the five probe-verified types get a carrier; an unknown
+ * type is left raw (skip, DR-11), and a missing/drifted field yields a typed
+ * partial instead of a throw. Diagnostics are never emitted from here — no
+ * content ever leaves this function except on the event itself (DR-2).
+ */
+function extractSessionStateCarriers(
+  event: RawSessionStateEvent,
+  data: Record<string, unknown>,
+): void {
+  switch (event.type) {
+    case "user.message": {
+      const carrier: RawSessionStateUserMessage = {};
+      assignString(carrier, "content", data, "content");
+      assignString(carrier, "messageId", data, "messageId");
+      assignString(carrier, "turnId", data, "turnId");
+      assignString(carrier, "interactionId", data, "interactionId");
+      assignString(carrier, "parentAgentTaskId", data, "parentAgentTaskId");
+      const attachments = sessionStateAttachments(data.attachments);
+      if (attachments !== undefined) carrier.attachments = attachments;
+      event.userMessage = carrier;
+      return;
+    }
+    case "assistant.message": {
+      const carrier: RawSessionStateAssistantMessage = {};
+      assignString(carrier, "content", data, "content");
+      assignString(carrier, "reasoningText", data, "reasoningText");
+      assignString(carrier, "messageId", data, "messageId");
+      assignString(carrier, "model", data, "model");
+      const toolRequests = sessionStateToolRequests(data.toolRequests);
+      if (toolRequests !== undefined) carrier.toolRequests = toolRequests;
+      event.assistantMessage = carrier;
+      return;
+    }
+    case "tool.execution_start":
+    case "tool.execution_complete": {
+      const carrier: RawSessionStateToolExecution = {};
+      assignString(carrier, "toolCallId", data, "toolCallId");
+      assignString(carrier, "toolName", data, "toolName");
+      if (data.arguments !== undefined) carrier.arguments = data.arguments;
+      assignString(carrier, "turnId", data, "turnId");
+      assignString(carrier, "model", data, "model");
+      if (typeof data.success === "boolean") carrier.success = data.success;
+      const result = sessionStateToolResult(data.result);
+      if (result !== undefined) carrier.result = result;
+      const error = sessionStateToolError(data.error);
+      if (error !== undefined) carrier.error = error;
+      const fileEdits = sessionStateFileEdits(data.fileEdits);
+      if (fileEdits !== undefined) carrier.fileEdits = fileEdits;
+      const shellExecution = sessionStateShellExecution(data.shellExecution);
+      if (shellExecution !== undefined) carrier.shellExecution = shellExecution;
+      event.toolExecution = carrier;
+      return;
+    }
+    case "assistant.turn_start":
+    case "assistant.turn_end": {
+      const carrier: RawSessionStateTurn = {};
+      assignString(carrier, "turnId", data, "turnId");
+      assignString(carrier, "interactionId", data, "interactionId");
+      assignString(carrier, "agentMode", data, "agentMode");
+      assignString(carrier, "parentToolCallId", data, "parentToolCallId");
+      event.turn = carrier;
+      return;
+    }
+    default:
+      return;
+  }
+}
+
+/** Attachment metadata only: no asset content is ever read into the carrier. */
+function sessionStateAttachments(value: unknown): RawSessionStateAttachment[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const attachments: RawSessionStateAttachment[] = [];
+  for (const entry of value) {
+    const record = asRecord(entry);
+    if (record === undefined) continue;
+    const attachment: RawSessionStateAttachment = {};
+    assignString(attachment, "type", record, "type");
+    assignString(attachment, "path", record, "path");
+    assignString(attachment, "displayName", record, "displayName");
+    assignString(attachment, "assetId", record, "assetId");
+    assignString(attachment, "mimeType", record, "mimeType");
+    assignNumber(attachment, "byteLength", record, "byteLength");
+    attachments.push(attachment);
+  }
+  return attachments;
+}
+
+function sessionStateToolRequests(value: unknown): RawSessionStateToolRequest[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const requests: RawSessionStateToolRequest[] = [];
+  for (const entry of value) {
+    const record = asRecord(entry);
+    if (record === undefined) continue;
+    const request: RawSessionStateToolRequest = {};
+    assignString(request, "toolCallId", record, "toolCallId");
+    assignString(request, "name", record, "name");
+    if (record.arguments !== undefined) request.arguments = record.arguments;
+    assignString(request, "type", record, "type");
+    assignString(request, "intentionSummary", record, "intentionSummary");
+    assignString(request, "toolTitle", record, "toolTitle");
+    assignString(request, "mcpServerName", record, "mcpServerName");
+    assignString(request, "mcpToolName", record, "mcpToolName");
+    requests.push(request);
+  }
+  return requests;
+}
+
+function sessionStateToolResult(value: unknown): RawSessionStateToolResult | undefined {
+  const record = asRecord(value);
+  if (record === undefined) return undefined;
+  const result: RawSessionStateToolResult = {};
+  assignString(result, "content", record, "content");
+  assignString(result, "detailedContent", record, "detailedContent");
+  if ("structuredContent" in record) result.structuredContent = record.structuredContent;
+  return result;
+}
+
+function sessionStateToolError(value: unknown): RawSessionStateToolError | undefined {
+  const record = asRecord(value);
+  if (record === undefined) return undefined;
+  const error: RawSessionStateToolError = {};
+  assignString(error, "message", record, "message");
+  assignString(error, "code", record, "code");
+  return error;
+}
+
+function sessionStateFileEdits(value: unknown): RawSessionStateFileEdit[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const edits: RawSessionStateFileEdit[] = [];
+  for (const entry of value) {
+    const record = asRecord(entry);
+    if (record === undefined) continue;
+    const edit: RawSessionStateFileEdit = {};
+    assignString(edit, "path", record, "path");
+    assignString(edit, "kind", record, "kind");
+    edits.push(edit);
+  }
+  return edits;
+}
+
+function sessionStateShellExecution(
+  value: unknown,
+): RawSessionStateShellExecution | undefined {
+  const record = asRecord(value);
+  if (record === undefined) return undefined;
+  const execution: RawSessionStateShellExecution = {};
+  assignNumber(execution, "exitCode", record, "exitCode");
+  return execution;
 }
 
 async function scanSnapshotFile(
@@ -2105,8 +2275,18 @@ export type {
   RawOpLogRootLine,
   RawRequestRow,
   RawSession,
+  RawSessionStateAssistantMessage,
+  RawSessionStateAttachment,
   RawSessionStateEvent,
+  RawSessionStateFileEdit,
   RawSessionStateSession,
+  RawSessionStateShellExecution,
+  RawSessionStateToolError,
+  RawSessionStateToolExecution,
+  RawSessionStateToolRequest,
+  RawSessionStateToolResult,
+  RawSessionStateTurn,
+  RawSessionStateUserMessage,
   RawSessionStateWorkspace,
   RawSnapshotRequest,
   RawStoreChatLink,
