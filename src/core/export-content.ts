@@ -41,6 +41,7 @@ export const CONTENT_EXPORT_MAX_CHARS = 64_000;
 /** One retained response entry / tool-call round, as served by the wire types. */
 type ContentEntry = RedactedRequestContent["responseEntries"][number];
 type ContentRound = RedactedRequestContent["toolCallRounds"][number];
+type ContentStep = NonNullable<RedactedRequestContent["steps"]>[number];
 
 /**
  * Copy a payload with every content carrier capped. Content-free requests are
@@ -179,7 +180,7 @@ function markdownContentSection(payload: ExportPayload): string[] {
   const lines: string[] = [];
   for (const request of payload.requests) {
     const content = request.content;
-    if (content === null) continue;
+    if (content === null || !requestHasExportableContent(content)) continue;
     lines.push(`### Request ${markdownInline(request.id)}`, "");
     lines.push(`- Session: ${markdownInline(sessionLabels.get(request.sessionId) ?? "untitled")}`);
     lines.push(`- Model: ${markdownInline(request.modelId)}`, "");
@@ -202,7 +203,45 @@ function markdownContentSection(payload: ExportPayload): string[] {
     content.toolCallRounds.forEach((round, index) => {
       lines.push(...markdownRound(round, index));
     });
+
+    (content.steps ?? []).forEach((step, index) => {
+      lines.push(...markdownStep(step, index));
+    });
   }
+  return lines;
+}
+
+/**
+ * One virtual-turn step as inert fenced blocks (card 015 fix P2-3). A step with
+ * nothing displayable renders no heading, so a virtual turn can never export an
+ * empty section. Tool arguments are fenced exactly like a round's.
+ */
+function markdownStep(step: ContentStep, index: number): string[] {
+  const text = typeof step.text === "string" && step.text.length > 0 ? step.text : null;
+  const reasoning =
+    typeof step.reasoningText === "string" && step.reasoningText.length > 0
+      ? step.reasoningText
+      : null;
+  const toolName =
+    typeof step.toolName === "string" && step.toolName.length > 0 ? step.toolName : null;
+  const args =
+    typeof step.toolArguments === "string" && step.toolArguments.length > 0
+      ? step.toolArguments
+      : null;
+  if (text === null && reasoning === null && toolName === null && args === null) return [];
+
+  const outcome =
+    step.toolSuccess === true ? ", ok" : step.toolSuccess === false ? ", failed" : "";
+  const lines: string[] = [
+    `**Step ${index + 1}** (${markdownInline(step.role)}${outcome})`,
+    "",
+  ];
+  if (text !== null) lines.push(...markdownFence(text), "");
+  if (reasoning !== null) {
+    lines.push("_Reasoning_", "", ...markdownFence(reasoning), "");
+  }
+  if (toolName !== null) lines.push(`_Tool call: ${markdownInline(toolName)}_`, "");
+  if (args !== null) lines.push(...markdownFence(args), "");
   return lines;
 }
 
@@ -264,7 +303,7 @@ function htmlContentSection(payload: ExportPayload): string | null {
   const articles: string[] = [];
   for (const request of payload.requests) {
     const content = request.content;
-    if (content === null) continue;
+    if (content === null || !requestHasExportableContent(content)) continue;
     const blocks: string[] = [
       `<h3>Request ${escapeHtml(request.id)}</h3>`,
       `<p class="meta">Session: ${escapeHtml(sessionLabels.get(request.sessionId) ?? "untitled")} · Model: ${escapeHtml(request.modelId)}</p>`,
@@ -284,11 +323,44 @@ function htmlContentSection(payload: ExportPayload): string | null {
       blocks.push(...htmlRound(round, index));
     });
 
+    (content.steps ?? []).forEach((step, index) => {
+      blocks.push(...htmlStep(step, index));
+    });
+
     articles.push(`<article>${blocks.join("")}</article>`);
   }
   return articles.length === 0
     ? null
     : `<section><h2>Session content</h2>${articles.join("")}</section>`;
+}
+
+/** One virtual-turn step as escaped, inert HTML (card 015 fix P2-3). */
+function htmlStep(step: ContentStep, index: number): string[] {
+  const text = typeof step.text === "string" && step.text.length > 0 ? step.text : null;
+  const reasoning =
+    typeof step.reasoningText === "string" && step.reasoningText.length > 0
+      ? step.reasoningText
+      : null;
+  const toolName =
+    typeof step.toolName === "string" && step.toolName.length > 0 ? step.toolName : null;
+  const args =
+    typeof step.toolArguments === "string" && step.toolArguments.length > 0
+      ? step.toolArguments
+      : null;
+  if (text === null && reasoning === null && toolName === null && args === null) return [];
+
+  const outcome =
+    step.toolSuccess === true ? ", ok" : step.toolSuccess === false ? ", failed" : "";
+  const blocks: string[] = [
+    `<h4>Step ${index + 1} (${escapeHtml(step.role)}${outcome})</h4>`,
+  ];
+  if (text !== null) blocks.push(htmlPre(text));
+  if (reasoning !== null) blocks.push('<p class="meta">Reasoning</p>', htmlPre(reasoning));
+  if (toolName !== null) {
+    blocks.push(`<p class="meta">Tool call: ${escapeHtml(toolName)}</p>`);
+  }
+  if (args !== null) blocks.push(htmlPre(args));
+  return blocks;
 }
 
 function htmlRound(round: ContentRound, index: number): string[] {
@@ -315,6 +387,32 @@ function htmlPre(text: string): string {
 }
 
 /* ------------------------------------------------------------- shared */
+
+/**
+ * True when an export section for this request would render at least one body.
+ * Prevents a request heading with nothing under it (card 015 virtual turns).
+ */
+function requestHasExportableContent(content: RedactedRequestContent): boolean {
+  if (content.promptText !== null && content.promptText.length > 0) return true;
+  if (content.responseEntries.some((entry) => entryBodyText(entry) !== null)) return true;
+  if (content.toolCallRounds.some((round) => roundHasBody(round))) return true;
+  return (content.steps ?? []).some((step) => stepHasBody(step));
+}
+
+function roundHasBody(round: ContentRound): boolean {
+  if (typeof round.response === "string" && round.response.length > 0) return true;
+  if (typeof round.thinking?.text === "string" && round.thinking.text.length > 0) return true;
+  return (round.toolCalls?.length ?? 0) > 0;
+}
+
+function stepHasBody(step: ContentStep): boolean {
+  return (
+    (typeof step.text === "string" && step.text.length > 0) ||
+    (typeof step.reasoningText === "string" && step.reasoningText.length > 0) ||
+    (typeof step.toolName === "string" && step.toolName.length > 0) ||
+    (typeof step.toolArguments === "string" && step.toolArguments.length > 0)
+  );
+}
 
 /**
  * The displayable body of one response entry: its `value` string, else the

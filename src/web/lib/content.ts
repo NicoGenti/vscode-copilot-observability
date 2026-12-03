@@ -190,6 +190,41 @@ export function usageRowsLabel(usageRows: number | null | undefined): string | n
   return rows === 1 ? "metrics: sum of 1 usage row" : `metrics: sum of ${formatCount(rows)} usage rows`;
 }
 
+/**
+ * Next step index to request when the preview carries only the first page
+ * (card 015 fix P2-4). `null` means every step is already reachable. The
+ * sub-route is char-paged per index, so the caller only advances the INDEX.
+ */
+export function nextStepIndex(
+  stepsShown: number | null | undefined,
+  stepCount: number | null | undefined,
+): number | null {
+  if (
+    stepsShown === null ||
+    stepsShown === undefined ||
+    stepCount === null ||
+    stepCount === undefined ||
+    !Number.isFinite(stepsShown) ||
+    !Number.isFinite(stepCount)
+  ) {
+    return null;
+  }
+  const shown = Math.max(0, Math.trunc(stepsShown));
+  const total = Math.max(0, Math.trunc(stepCount));
+  return shown < total ? shown : null;
+}
+
+/** Honest overflow line: `showing first 50 of 63 steps`, or `null` when complete. */
+export function stepOverflowLabel(
+  stepsShown: number | null | undefined,
+  stepCount: number | null | undefined,
+): string | null {
+  if (nextStepIndex(stepsShown, stepCount) === null) return null;
+  const shown = Math.max(0, Math.trunc(stepsShown ?? 0));
+  const total = Math.max(0, Math.trunc(stepCount ?? 0));
+  return `showing first ${formatCount(shown)} of ${formatCount(total)} steps`;
+}
+
 /* ------------------------------------------------------------------- paging */
 
 /**

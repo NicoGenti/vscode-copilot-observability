@@ -17,7 +17,9 @@ import {
   contentIsEmpty,
   entriesCountLabel,
   hasPreviewText,
+  nextStepIndex,
   prettyJsonText,
+  stepOverflowLabel,
   technicalTextOrPlaceholder,
   truncationLabel,
   usageRowsLabel,
@@ -354,6 +356,128 @@ function StepRow({
   );
 }
 
+/** One overflow step body (beyond the server's per-view step cap). */
+interface OverflowStepBody {
+  index: number;
+  text: string;
+  cursor: number | null;
+}
+
+/**
+ * Reach the steps past the server cap (card 015 fix P2-4): the preview carries
+ * the first `CONTENT_MAX_RESPONSE_ENTRIES` steps plus the EXACT count, and each
+ * remaining step is fetched by INDEX through the existing content sub-route
+ * (`part=step&index=N`). The metadata beyond the cap is intentionally not
+ * invented: the overflow rows are labelled by position and show the real text.
+ */
+function StepOverflow({
+  client,
+  sessionId,
+  requestId,
+  firstIndex,
+  total,
+}: ContentRequestProps & { firstIndex: number; total: number }) {
+  const [rows, setRows] = useState<OverflowStepBody[]>([]);
+  const [nextIndex, setNextIndex] = useState<number | null>(() =>
+    nextStepIndex(firstIndex, total),
+  );
+  const [status, setStatus] = useState<"idle" | "loading" | "error">("idle");
+
+  async function loadNext(): Promise<void> {
+    if (nextIndex === null || status === "loading") return;
+    setStatus("loading");
+    try {
+      const page = await client.requestContent(sessionId, requestId, {
+        part: "step",
+        index: nextIndex,
+        offset: 0,
+      });
+      setRows((current) => [
+        ...current,
+        {
+          index: nextIndex,
+          text: page.text,
+          cursor: page.hasMore ? page.nextOffset : null,
+        },
+      ]);
+      setNextIndex(nextStepIndex(nextIndex + 1, total));
+      setStatus("idle");
+    } catch {
+      setStatus("error");
+    }
+  }
+
+  async function loadFull(index: number): Promise<void> {
+    const row = rows.find((candidate) => candidate.index === index);
+    if (row === undefined || row.cursor === null || status === "loading") return;
+    setStatus("loading");
+    try {
+      const page = await client.requestContent(sessionId, requestId, {
+        part: "step",
+        index,
+        offset: row.cursor,
+      });
+      setRows((current) =>
+        current.map((candidate) =>
+          candidate.index === index
+            ? {
+                index,
+                text: appendContentPage(candidate.text, page),
+                cursor: page.hasMore ? page.nextOffset : null,
+              }
+            : candidate,
+        ),
+      );
+      setStatus("idle");
+    } catch {
+      setStatus("error");
+    }
+  }
+
+  const overflow = stepOverflowLabel(firstIndex + rows.length, total);
+
+  return (
+    <div className="space-y-2">
+      {overflow !== null ? <p className="text-xs text-ink-muted">{overflow}</p> : null}
+      <ul className="space-y-2">
+        {rows.map((row) => (
+          <li key={row.index} className="glass-raised space-y-1 p-2.5">
+            <p className="text-xs font-medium text-ink-soft">Step {row.index + 1}</p>
+            <pre className={TEXT_BLOCK_CLASS}>{row.text}</pre>
+            {row.cursor !== null ? (
+              <button
+                type="button"
+                className="glass-button"
+                data-size="sm"
+                disabled={status === "loading"}
+                onClick={() => void loadFull(row.index)}
+              >
+                {status === "loading" ? "Loading…" : "Load full step text"}
+              </button>
+            ) : null}
+          </li>
+        ))}
+      </ul>
+      {nextIndex !== null ? (
+        <button
+          type="button"
+          className="glass-button"
+          data-size="sm"
+          disabled={status === "loading"}
+          onClick={() => void loadNext()}
+        >
+          {status === "loading" ? "Loading…" : "Load more steps"}
+        </button>
+      ) : null}
+      {status === "error" ? (
+        <p role="alert" className="text-xs text-danger">
+          Could not load the remaining steps.
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
 function RoundBlock({
   round,
   client,
@@ -587,6 +711,15 @@ export function RequestContentSection({
               />
             ))}
           </ul>
+          {stepOverflowLabel(content.steps.length, content.stepCount) !== null ? (
+            <StepOverflow
+              client={client}
+              sessionId={sessionId}
+              requestId={requestId}
+              firstIndex={content.steps.length}
+              total={content.stepCount}
+            />
+          ) : null}
         </div>
       )}
 

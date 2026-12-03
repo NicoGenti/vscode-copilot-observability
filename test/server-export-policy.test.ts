@@ -350,10 +350,58 @@ test("content: include carries the step carrier and omit strips it (card 015 Pha
   assert.equal(content.steps[1]?.toolArguments, STEP_ARGS);
   assert.equal(content.steps[1]?.toolSuccess, true);
 
+  const markdown = composeExportDocument("markdown", payload);
+  assert.ok(markdown.includes("**Step 1** (user)"), "MD renders the first step heading");
+  assert.ok(markdown.includes(STEP_TEXT), "MD fences the step body");
+  assert.ok(markdown.includes("**Step 2** (tool, ok)"), "MD marks the tool outcome");
+  assert.ok(markdown.includes("Tool call: read"), "MD labels the tool name");
+  assert.ok(markdown.includes(STEP_ARGS), "MD fences the tool arguments");
+
+  const html = composeExportDocument("html", payload);
+  assert.ok(html.includes("Step 1 (user)"), "HTML renders the first step heading");
+  assert.ok(html.includes("synthetic export step text"), "HTML escapes and shows the step body");
+  assert.ok(html.includes("Step 2 (tool, ok)"), "HTML marks the tool outcome");
+  assert.ok(html.includes("Tool call: read_file"), "HTML labels the tool name");
+  assert.ok(html.includes("synthetic export step path"), "HTML escapes and shows the arguments");
+
   const omitted = composeExportDocument("json", stripExportContent(payload));
   assert.equal(omitted.includes(STEP_TEXT), false, "omit strips the step body");
   assert.equal(omitted.includes("synthetic export step path"), false, "omit strips tool arguments");
   assert.equal(omitted.includes('"steps"'), false, "omit drops the steps key entirely");
+
+  // A steps-only virtual turn exports its body, never a heading with nothing
+  // under it (card 015 fix P2-3).
+  const stepsOnly = exportPayload();
+  const stepsRequest = stepsOnly.requests.find((candidate) => candidate.id === "exp-long");
+  assert.ok(stepsRequest?.content);
+  stepsRequest.content = {
+    promptText: null,
+    promptParts: [],
+    responseEntries: [],
+    toolCallRounds: [],
+    reasoningText: [],
+    steps: [
+      {
+        id: "only-step",
+        role: "user",
+        timestamp: null,
+        text: "<synthetic steps-only body>",
+        reasoningText: null,
+        toolName: null,
+        toolArguments: null,
+        toolSuccess: null,
+      },
+    ],
+    usageRows: 2,
+  };
+  const stepsMarkdown = composeExportDocument("markdown", stepsOnly);
+  assert.ok(stepsMarkdown.includes("### Request exp-long"));
+  assert.ok(stepsMarkdown.includes("**Step 1** (user)"));
+  assert.ok(stepsMarkdown.includes("<synthetic steps-only body>"));
+  const stepsHtml = composeExportDocument("html", stepsOnly);
+  assert.ok(stepsHtml.includes("Request exp-long"));
+  assert.ok(stepsHtml.includes("Step 1 (user)"));
+  assert.ok(stepsHtml.includes("synthetic steps-only body"));
 });
 
 test("content-free exports keep the metric report unchanged", () => {

@@ -62,7 +62,9 @@ import {
   hasPreviewText,
   isTechnicalKind,
   nextContentCursor,
+  nextStepIndex,
   prettyJsonText,
+  stepOverflowLabel,
   TECHNICAL_ENTRY_KINDS,
   technicalTextOrPlaceholder,
   truncationLabel,
@@ -477,6 +479,31 @@ test("card 015 step labels and the empty-state guard are honest", () => {
   );
 });
 
+test("card 015 overflow steps stay reachable by index past the server cap", () => {
+  assert.equal(nextStepIndex(0, 0), null);
+  assert.equal(nextStepIndex(50, 50), null, "a complete preview needs no overflow");
+  assert.equal(nextStepIndex(50, 63), 50, "the first unreachable step index");
+  assert.equal(nextStepIndex(62, 63), 62);
+  assert.equal(nextStepIndex(63, 63), null);
+  assert.equal(nextStepIndex(60, 50), null, "never page past the exact count");
+  for (const invalid of [null, undefined, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.equal(nextStepIndex(invalid, 63), null);
+    assert.equal(nextStepIndex(50, invalid), null);
+  }
+
+  assert.equal(stepOverflowLabel(50, 63), "showing first 50 of 63 steps");
+  assert.equal(stepOverflowLabel(1, 2), "showing first 1 of 2 steps");
+  assert.equal(stepOverflowLabel(50, 50), null);
+  assert.equal(stepOverflowLabel(0, 0), null);
+
+  // The sub-route URL reaches step 50+ with the existing contract (no new
+  // endpoint): part=step&index=50.
+  assert.equal(
+    requestContentPath("s1", "r1", { part: "step", index: 50, offset: 0 }),
+    "/api/sessions/s1/requests/r1/content?part=step&index=50&offset=0",
+  );
+});
+
 test("prettyJsonText pretty-prints valid JSON and falls back to inert raw text", () => {
   const parsed = prettyJsonText('{"path":"<synthetic>","count":2}');
   assert.equal(parsed.parsed, true);
@@ -574,6 +601,11 @@ test("the request content section renders the card-015 step list (SC1)", async (
   assert.ok(source.includes("content.steps.map((step, position) => ("));
   assert.ok(source.includes("contentIsEmpty(content)"), "the empty state must include steps");
   assert.ok(source.includes("const emptySteps = content.steps.length === 0 && content.stepCount === 0;"));
+  assert.ok(source.includes("StepOverflow"), "steps past the cap need a loader");
+  assert.ok(source.includes("Load more steps"));
+  assert.ok(source.includes("Could not load the remaining steps."));
+  assert.ok(source.includes("stepOverflowLabel(content.steps.length, content.stepCount)"));
+  assert.ok(source.includes("nextStepIndex("));
 
   // Inert only: no HTML injection (the global guard also scans this file) and
   // every disclosure starts collapsed.
