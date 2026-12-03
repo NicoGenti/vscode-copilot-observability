@@ -594,6 +594,104 @@ function sqliteRows(
   }
 }
 
+/**
+ * `chats_v2` projection for the agent-host scan (card 014 Phase 1).
+ *
+ * The live store carries `provider_data` (dossier-verified), but an older
+ * agent-host schema may predate the column. The optional projection is retried
+ * without it so a legacy store degrades to the pre-fix chat links instead of
+ * losing the whole table — the join is optional by contract (DR-11).
+ */
+function selectAgentHostChatRows(
+  db: DatabaseSync,
+  diagnostics: AdapterDiagnostic[],
+  stats: AdapterStats,
+): Record<string, unknown>[] {
+  try {
+    const rows = db
+      .prepare(
+        "SELECT chat_uri, owner_session_uri, parent_chat, chat_order, is_read, archived, provider_data FROM chats_v2",
+      )
+      .all();
+    stats.sqliteRows = (stats.sqliteRows ?? 0) + rows.length;
+    return rows;
+  } catch {
+    return sqliteRows(
+      db,
+      "SELECT chat_uri, owner_session_uri, parent_chat, chat_order, is_read, archived FROM chats_v2",
+      AGENT_HOST_RELATIVE_PATH,
+      diagnostics,
+      stats,
+    );
+  }
+}
+
+/**
+ * One session's default-chat `sdkSessionId` candidate.
+ *
+ * Live evidence shows exactly one default chat per session; should a store ever
+ * own several `provider_data`-bearing chats, the winner is deterministic:
+ * lowest `chat_order`, then lexicographically smallest `chat_uri` (see
+ * {@link rememberDefaultChatSdk}). Sub-agent chats (`parent_chat` set) never
+ * enter this map.
+ */
+interface DefaultChatSdkSelection {
+  sdkSessionId: string;
+  chatOrder?: number;
+  chatUri?: string;
+}
+
+/** Keep the deterministic default-chat winner per session (see interface docs). */
+function rememberDefaultChatSdk(
+  bySessionUri: Map<string, DefaultChatSdkSelection>,
+  ownerSessionUri: string,
+  candidate: DefaultChatSdkSelection,
+): void {
+  const existing = bySessionUri.get(ownerSessionUri);
+  if (existing === undefined || isPreferredDefaultChat(candidate, existing)) {
+    bySessionUri.set(ownerSessionUri, candidate);
+  }
+}
+
+function isPreferredDefaultChat(
+  candidate: DefaultChatSdkSelection,
+  current: DefaultChatSdkSelection,
+): boolean {
+  const candidateOrder = candidate.chatOrder ?? Number.POSITIVE_INFINITY;
+  const currentOrder = current.chatOrder ?? Number.POSITIVE_INFINITY;
+  if (candidateOrder !== currentOrder) return candidateOrder < currentOrder;
+  const candidateUri = candidate.chatUri ?? "\uffff";
+  const currentUri = current.chatUri ?? "\uffff";
+  return candidateUri < currentUri;
+}
+
+/**
+ * Extract ONLY `sdkSessionId` from `chats_v2.provider_data` (DR-2).
+ *
+ * Tolerant by contract (DR-11): NULL/missing, malformed JSON, non-object JSON,
+ * a non-string value, an empty string or a value that is not id-shaped all
+ * yield `undefined`, which keeps today's uuid-based join. No other provider
+ * payload field is read, and the value never enters diagnostics or logs.
+ */
+function sdkSessionIdFromProviderData(providerData: string | undefined): string | undefined {
+  if (providerData === undefined) return undefined;
+  const trimmed = providerData.trim();
+  if (trimmed.length === 0) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return undefined;
+  }
+  const record = asRecord(parsed);
+  if (record === undefined) return undefined;
+  const value = record.sdkSessionId;
+  if (typeof value !== "string") return undefined;
+  const sdkSessionId = value.trim();
+  if (sdkSessionId.length === 0) return undefined;
+  return STRUCTURAL_ID_PATTERN.test(sdkSessionId) ? sdkSessionId : undefined;
+}
+
 function scanAgentHostStore(
   db: DatabaseSync,
   diagnostics: AdapterDiagnostic[],
@@ -610,6 +708,7 @@ function scanAgentHostStore(
   );
 
   const copilotSessionUris = new Set<string>();
+  const agentHostSessionsByUri = new Map<string, RawStoreSession>();
   let filteredTotal = 0;
   for (const row of sessionRows) {
     const sessionUri = stringField(row, "session_uri");
@@ -622,7 +721,7 @@ function scanAgentHostStore(
       continue;
     }
     copilotSessionUris.add(sessionUri);
-    stores.sessions.push({
+    const session: RawStoreSession = {
       store: "agent-host",
       sessionId: sessionUri,
       provider,
@@ -630,7 +729,9 @@ function scanAgentHostStore(
       modifiedTime: numberField(row, "modified_time"),
       external: sqliteBooleanField(row, "external"),
       chatBacking: sqliteBooleanField(row, "is_chat_backing"),
-    });
+    };
+    stores.sessions.push(session);
+    agentHostSessionsByUri.set(sessionUri, session);
   }
 
   if (filteredTotal > 0) {
@@ -643,13 +744,11 @@ function scanAgentHostStore(
 
   if (copilotSessionUris.size === 0) return;
 
-  const chatRows = sqliteRows(
-    db,
-    "SELECT chat_uri, owner_session_uri, parent_chat, chat_order, is_read, archived FROM chats_v2",
-    AGENT_HOST_RELATIVE_PATH,
-    diagnostics,
-    stats,
-  );
+  const chatRows = selectAgentHostChatRows(db, diagnostics, stats);
+  // Session -> `provider_data.sdkSessionId` of its DEFAULT chat. Filled while
+  // walking the chat rows and attached to the session records afterwards, so
+  // `scanCopilotCliStore()` can consume the mapping in the same pass.
+  const defaultChatSdkBySessionUri = new Map<string, DefaultChatSdkSelection>();
   for (const row of chatRows) {
     const ownerSessionUri = stringField(row, "owner_session_uri");
     if (ownerSessionUri === undefined || !copilotSessionUris.has(ownerSessionUri)) continue;
@@ -666,6 +765,22 @@ function scanAgentHostStore(
     const archived = sqliteBooleanField(row, "archived");
     if (archived !== undefined) chatLink.archived = archived;
     stores.chatLinks.push(chatLink);
+
+    // The default chat is the session-owned row WITHOUT `parent_chat` (live
+    // evidence: one default + sub-agent chats that always carry it). Only its
+    // `provider_data.sdkSessionId` is read (DR-2); sub-agent chats never join.
+    if (parentChat !== undefined && parentChat.length > 0) continue;
+    const sdkSessionId = sdkSessionIdFromProviderData(stringField(row, "provider_data"));
+    if (sdkSessionId === undefined) continue;
+    rememberDefaultChatSdk(defaultChatSdkBySessionUri, ownerSessionUri, {
+      sdkSessionId,
+      chatOrder,
+      chatUri,
+    });
+  }
+  for (const [ownerSessionUri, selection] of defaultChatSdkBySessionUri) {
+    const session = agentHostSessionsByUri.get(ownerSessionUri);
+    if (session !== undefined) session.sdkSessionId = selection.sdkSessionId;
   }
 
   const project = readAgentHostProjectMappings(
@@ -750,6 +865,12 @@ function scanCopilotCliStore(
     stores.sessions.push(session);
   }
 
+  // Card 014 Phase 1 join surface: the agent-host store is scanned first in
+  // this pass, so its session records already carry the default chat's
+  // `sdkSessionId`. Usage recorded under that id is re-keyed to the owning
+  // agent-host session; the raw usage rows and chat links stay untouched.
+  const sessionIdBySdkSessionId = agentHostSessionIdsBySdkSessionId(stores.sessions);
+
   const usageRows = sqliteRows(
     db,
     "SELECT session_id, turn_index, agent_id, parent_tool_call_id, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, duration_ms, time_to_first_token_ms, initiator, created_at, event_id FROM assistant_usage_events",
@@ -780,7 +901,7 @@ function scanCopilotCliStore(
     // Every `assistant_usage_events` row is a real request: emitting it here
     // (not in core) keeps the store schema knowledge in the adapter and lets
     // the existing accumulator/merge path attribute tokens unchanged.
-    const requestRow = storeUsageRequestRow(usage);
+    const requestRow = storeUsageRequestRow(usage, sessionIdBySdkSessionId);
     if (requestRow !== undefined) requestRows.push(requestRow);
   }
 }
@@ -800,12 +921,45 @@ function storeSessionTail(value: string | undefined): string | undefined {
 }
 
 /**
+ * Map each known default-chat `sdkSessionId` to the owning agent-host
+ * session's store-qualified id (`cli-<session tail>`).
+ *
+ * Built from the agent-host rows already scanned in the same pass. If two
+ * sessions ever claim the same sdkSessionId, the lexicographically smallest
+ * qualified id wins, so the mapping stays scan-order independent.
+ */
+function agentHostSessionIdsBySdkSessionId(
+  sessions: readonly RawStoreSession[],
+): ReadonlyMap<string, string> {
+  const bySdkSessionId = new Map<string, string>();
+  for (const session of sessions) {
+    if (session.store !== "agent-host") continue;
+    const sdkSessionId = session.sdkSessionId;
+    if (sdkSessionId === undefined) continue;
+    const sessionTail = storeSessionTail(session.sessionId);
+    if (sessionTail === undefined) continue;
+    const qualifiedId = `cli-${sessionTail}`;
+    if (!STRUCTURAL_ID_PATTERN.test(qualifiedId)) continue;
+    const existing = bySdkSessionId.get(sdkSessionId);
+    if (existing === undefined || qualifiedId < existing) {
+      bySdkSessionId.set(sdkSessionId, qualifiedId);
+    }
+  }
+  return bySdkSessionId;
+}
+
+/**
  * Deterministic request id for one usage event.
  *
  * Derivation (documented for the API contract):
  * - `event_id` present and id-shaped → `usage-<uuid>-<event_id>`;
  * - otherwise a content-free SHA-256 prefix over
  *   `session uuid | turn_index | agent_id | created_at | model`.
+ *
+ * `rawSessionId` is ALWAYS the `assistant_usage_events.session_id` tail — the
+ * store's own id, never the re-keyed agent-host session id (card 014 Phase 1).
+ * The re-keying therefore changes only `RawRequestRow.sessionId`, so ids stay
+ * stable across the join and cannot duplicate or renumber on a re-scan.
  *
  * Both forms satisfy `/^[A-Za-z0-9._-]{1,128}$/`, so two scans of unchanged
  * storage yield byte-identical request ids and the id can pass the DR-3 gate
@@ -838,9 +992,19 @@ function usageEventRequestId(rawSessionId: string, usage: RawStoreUsageEvent): s
  * `time_to_first_token_ms` becomes the request wait. The turns table is never
  * read: content columns stay unread per the structure-only census.
  */
-function storeUsageRequestRow(usage: RawStoreUsageEvent): RawRequestRow | undefined {
-  const rawSessionId = storeSessionTail(usage.sessionId);
-  if (rawSessionId === undefined) return undefined;
+function storeUsageRequestRow(
+  usage: RawStoreUsageEvent,
+  sessionIdBySdkSessionId: ReadonlyMap<string, string>,
+): RawRequestRow | undefined {
+  const usageSessionTail = storeSessionTail(usage.sessionId);
+  if (usageSessionTail === undefined) return undefined;
+
+  // Card 014 Phase 1: a usage row recorded under the default chat's
+  // `provider_data.sdkSessionId` belongs to the owning agent-host session, so
+  // the emitted key is that session's `cli-<session tail>`. Coincident ids and
+  // missing/malformed `provider_data` miss the map and keep today's
+  // `cli-<store tail>` keying (DR-11 fallback).
+  const sessionId = sessionIdBySdkSessionId.get(usageSessionTail) ?? `cli-${usageSessionTail}`;
 
   const row: RawRequestRow = {
     workspaceHash: "copilot-cli",
@@ -850,8 +1014,8 @@ function storeUsageRequestRow(usage: RawStoreUsageEvent): RawRequestRow | undefi
     // Store-qualified session id. `cli-` (not `cli:`) because core's DR-3 id
     // gate accepts only `/^[A-Za-z0-9._-]{1,128}$/`; core adds the matching
     // synthetic session under the same id.
-    sessionId: `cli-${rawSessionId}`,
-    requestId: usageEventRequestId(rawSessionId, usage),
+    sessionId,
+    requestId: usageEventRequestId(usageSessionTail, usage),
   };
 
   const timestamp = parseIsoTimestamp(usage.createdAt);

@@ -461,6 +461,13 @@ export interface RawStoreSession {
   external?: boolean;
   /** `is_chat_backing` flag from `agent-host.sessions_v2`. */
   chatBacking?: boolean;
+  /**
+   * `provider_data.sdkSessionId` of the session's DEFAULT chat
+   * (`agent-host.chats_v2`). The Copilot CLI store records usage under this
+   * id while the agent-host session keeps its own uuid, so the adapter uses
+   * this mapping to re-key usage to the owning session (card 014 Phase 1).
+   */
+  sdkSessionId?: string;
 }
 
 /** A per-turn usage row from `copilot-cli.assistant_usage_events`. */
