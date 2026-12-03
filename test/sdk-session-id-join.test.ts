@@ -366,3 +366,106 @@ test("core: residual sdkSessionId rows merge, resolve and keep child links", () 
   assert.equal(codes.includes("parent-cycle"), false);
   assert.equal(codes.includes("unresolved-child-session"), false);
 });
+
+
+/* --------------------------------------------------- card 014 Phase 4 matrix */
+
+/**
+ * SC2 regression matrix: three coincident-id store shapes. For each, the
+ * normalized output with the sdkSessionId mapping present must deep-equal the
+ * same input with the mapping removed — exactly the pre-fix uuid-based path.
+ * Shapes: both stores, agent-host only (`agent://` form), copilot-cli only.
+ */
+test("Fixture B matrix: three coincident shapes stay byte-identical to the pre-fix path", () => {
+  const uuid = SESSION_B;
+
+  const shapes: Array<{ label: string; sessions: RawStoreSession[] }> = [
+    {
+      label: "agent-host + copilot-cli sessions row",
+      sessions: [
+        { store: "agent-host", sessionId: `copilotcli:/${uuid}`, sdkSessionId: uuid },
+        { store: "copilot-cli", sessionId: uuid, cwd: "C:/work/synthetic-matrix-b" },
+      ],
+    },
+    {
+      label: "agent-host only (agent:// URI form)",
+      sessions: [
+        { store: "agent-host", sessionId: `agent://copilot/${uuid}`, sdkSessionId: uuid },
+      ],
+    },
+    {
+      label: "copilot-cli only (no mapping source)",
+      sessions: [{ store: "copilot-cli", sessionId: uuid }],
+    },
+  ];
+
+  for (const shape of shapes) {
+    const stores: NonNullable<AdapterScanResult["stores"]> = {
+      sessions: shape.sessions,
+      usageEvents: [
+        {
+          store: "copilot-cli",
+          sessionId: uuid,
+          turnIndex: 0,
+          agentId: "synthetic-agent",
+          model: "synthetic-model",
+          inputTokens: 10,
+          outputTokens: 5,
+          createdAt: "2026-02-02T10:00:00.000Z",
+          eventId: "matrix-b-1",
+        },
+      ],
+      chatLinks: [],
+      agentHostProjectState: [],
+      storesScanned: [...new Set(shape.sessions.map((session) => session.store))],
+      filteredProviderCounts: {},
+    };
+    const preFixSessions = shape.sessions.map((session) => {
+      const copy: RawStoreSession = { ...session };
+      delete copy.sdkSessionId;
+      return copy;
+    });
+    const withMapping: AdapterScanResult = {
+      sessions: [],
+      requests: [
+        {
+          workspaceHash: "copilot-cli",
+          relativePath: ".copilot/session-store.db",
+          sizeBytes: 0,
+          source: "store",
+          sessionId: `cli-${uuid}`,
+          requestId: "usage-matrix-b-1",
+          result: { metadata: { promptTokens: 10, outputTokens: 5 } },
+        },
+      ],
+      diagnostics: [],
+      stats: { filesScanned: 0, jsonlLines: 0, skipped: 0 },
+      stores,
+      projectMappings: [],
+    };
+    const preFix: AdapterScanResult = {
+      ...withMapping,
+      stores: { ...stores, sessions: preFixSessions },
+    };
+
+    const current = normalizeScan(withMapping);
+    const reference = normalizeScan(preFix);
+    assert.deepEqual(current.sessions, reference.sessions, shape.label);
+    assert.deepEqual(current.requests, reference.requests, shape.label);
+    assert.equal(
+      current.sessions.filter((session) => session.id === `cli-${uuid}`).length,
+      1,
+      shape.label,
+    );
+    assert.equal(
+      current.requests.filter((request) => request.sessionId === `cli-${uuid}`).length,
+      1,
+      shape.label,
+    );
+    assert.equal(
+      current.diagnostics.some((diagnostic) => diagnostic.code === "orphan-usage"),
+      false,
+      shape.label,
+    );
+  }
+});
