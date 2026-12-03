@@ -1,0 +1,219 @@
+---
+import '../styles/global.css';
+
+const title = 'vscode-copilot-observability';
+const description =
+  'A local, read-only dashboard for the GitHub Copilot chat sessions stored on your own machine by VS Code.';
+const canonical = 'https://nicogenti.github.io/vscode-copilot-observability/';
+const repoUrl = 'https://github.com/NicoGenti/vscode-copilot-observability';
+const npmUrl = 'https://www.npmjs.com/package/vscode-copilot-observability';
+const policyUrl = `${repoUrl}/blob/main/docs/content-display-policy.md`;
+---
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>{title} — local Copilot chat dashboard</title>
+    <meta name="description" content={description} />
+    <link rel="canonical" href={canonical} />
+  </head>
+  <body class="bg-bg text-ink font-sans">
+    <a class="ui-skip" href="#main">Skip to content</a>
+
+    <header class="site-header">
+      <div class="ui-container ui-row justify-between py-3">
+        <a class="font-display font-semibold tracking-tight text-ink no-underline" href="#top">{title}</a>
+        <nav aria-label="Sections" class="ui-row gap-4 text-sm">
+          <a href="#scans">What it scans</a>
+          <a href="#privacy">Privacy</a>
+          <a href="#run">How to run</a>
+        </nav>
+      </div>
+    </header>
+
+    <main id="main" tabindex="-1">
+      <section id="top" class="section ui-container">
+        <div class="ui-card hero-panel ui-stack">
+          <p class="ui-eyebrow">Local, read-only observability</p>
+          <h1>vscode-copilot-observability</h1>
+          <p class="lede">
+            A local, read-only dashboard for the GitHub Copilot chat sessions stored on your own
+            machine by VS Code. It scans your VS Code user storage, computes statistics and
+            per-session trajectories, and renders them in a loopback-only web UI with an
+            Apple-style glass look. Findings can be exported to HTML, Markdown or JSON.
+          </p>
+          <div class="ui-row">
+            <a class="ui-btn ui-btn--accent" href="#run">Get started</a>
+            <a class="ui-btn" href={repoUrl}>View on GitHub</a>
+          </div>
+          <p class="ui-muted text-sm">
+            Node.js &gt;= 22.18 · npm only · Windows-first v1 · MIT licensed
+          </p>
+        </div>
+      </section>
+
+      <section id="scans" class="section ui-container ui-stack">
+        <p class="ui-eyebrow">What it scans</p>
+        <h2 class="section-title">Your own Copilot chat history, on your own machine</h2>
+        <p class="lede">
+          A single read-only pass over the VS Code user directory on this machine. Nothing is
+          copied off the disk and no database is kept.
+        </p>
+        <div class="ui-grid">
+          <article class="ui-card ui-stack">
+            <h3>Read-only VS Code storage</h3>
+            <p class="ui-muted">
+              The scanner only opens files under your VS Code user directory; it never creates,
+              writes, renames or deletes anything there. The v1 sources are:
+            </p>
+            <ul class="plain-list text-sm">
+              <li>
+                <span class="ui-badge">workspaceStorage</span>
+                <code>chatSessions</code>
+              </li>
+              <li>
+                <span class="ui-badge">globalStorage</span>
+                <code>copilot-chat</code>
+              </li>
+            </ul>
+          </article>
+          <article class="ui-card ui-stack">
+            <h3>Statistics dashboard</h3>
+            <p class="ui-muted">
+              A statistics view computed from the scanned sessions: what you asked, when, and how
+              the sessions break down — all in the local web UI.
+            </p>
+          </article>
+          <article class="ui-card ui-stack">
+            <h3>Per-session trajectories</h3>
+            <p class="ui-muted">
+              A trajectory view for a single session, so you can follow one conversation from
+              prompt to response.
+            </p>
+          </article>
+          <article class="ui-card ui-stack">
+            <h3>HTML, Markdown and JSON exports</h3>
+            <p class="ui-muted">
+              Any view can be exported as a self-contained HTML page, Markdown or JSON — produced
+              through the same redaction path as the UI.
+            </p>
+          </article>
+        </div>
+        <p class="ui-muted text-sm">
+          Scope: v1 scans the current machine's VS Code user directory only. Multi-profile and
+          multi-machine scanning are deferred.
+        </p>
+      </section>
+
+      <section id="privacy" class="section ui-container ui-stack">
+        <p class="ui-eyebrow">Privacy</p>
+        <h2 class="section-title">Five guarantees, enforced by design</h2>
+        <div class="ui-grid">
+          <article class="ui-card ui-stack">
+            <h3>Read-only</h3>
+            <p class="ui-muted">
+              The scanner only opens files under your VS Code user directory; it never creates,
+              writes, renames or deletes anything there.
+            </p>
+          </article>
+          <article class="ui-card ui-stack">
+            <h3>No telemetry, no egress</h3>
+            <p class="ui-muted">
+              The app makes no outbound network requests and the built UI references no CDN
+              assets, fonts or analytics.
+            </p>
+          </article>
+          <article class="ui-card ui-stack">
+            <h3>Loopback only</h3>
+            <p class="ui-muted">
+              The server refuses any non-loopback bind address. Nothing listens beyond your own
+              machine.
+            </p>
+          </article>
+          <article class="ui-card ui-stack">
+            <h3>Authenticated by default</h3>
+            <p class="ui-muted">
+              Each startup mints a fresh random token and prints a ready-to-use login URL carrying
+              it. Opening that URL unlocks the dashboard and strips the token from the address bar;
+              the browser keeps only an HTTP-only session cookie.
+            </p>
+          </article>
+          <article class="ui-card ui-stack">
+            <h3>Redacted identifiers, local content</h3>
+            <p class="ui-muted">
+              Usernames, titles and identifiers are replaced by deterministic placeholders before
+              any API response or export is produced. Your own prompt and response text stays on
+              this machine, behind the loopback and authentication gate; it is never logged and
+              never sent anywhere.
+            </p>
+          </article>
+        </div>
+        <p class="ui-muted">
+          The authoritative content policy is
+          <a href={policyUrl}>docs/content-display-policy.md</a>.
+        </p>
+      </section>
+
+      <section id="run" class="section ui-container ui-stack">
+        <p class="ui-eyebrow">How to run</p>
+        <h2 class="section-title">One command, no build step</h2>
+        <div class="ui-grid">
+          <article class="ui-card ui-stack">
+            <h3>Run the published package</h3>
+            <p class="ui-muted">
+              No clone, no build. Node.js &gt;= 22.18 is required (the engines floor) and npm is
+              the only supported package manager.
+            </p>
+            <pre class="code"><code>npx vscode-copilot-observability</code></pre>
+          </article>
+          <article class="ui-card ui-stack">
+            <h3>Or install it globally</h3>
+            <p class="ui-muted">
+              Install once, then start the dashboard from any directory with the command.
+            </p>
+            <pre class="code"><code>npm install -g vscode-copilot-observability
+vscode-copilot-observability</code></pre>
+            <p class="ui-muted">
+              Both flows serve the API and the UI from any working directory; there is nothing
+              else to install or build.
+            </p>
+          </article>
+          <article class="ui-card ui-stack">
+            <h3>First run</h3>
+            <p class="ui-muted">
+              At startup the server scans your VS Code storage read-only, binds to loopback only
+              (port 4173 by default) and prints four lines: the loopback address, a ready-to-use
+              login URL with the one-time token embedded, the token file path (the copy/paste
+              fallback), and a note on the token directory.
+            </p>
+            <p class="ui-muted">
+              Open the printed login URL and the dashboard unlocks automatically: the login form
+              exchanges the token for an HTTP-only session cookie and removes the token from the
+              address bar. Press Ctrl+C to stop; the token file is deleted on shutdown.
+            </p>
+          </article>
+          <article class="ui-card ui-stack">
+            <h3>Windows scan root (v1)</h3>
+            <p class="ui-muted">
+              The scan root defaults to <code>%APPDATA%\Code\User</code>, so <code>APPDATA</code>
+              must be set — the server fails at startup when it is unset. On other platforms, or
+              to scan a different directory, set <code>VSC_OBSERVABILITY_ROOT</code> to the
+              absolute scan root; automatic root detection is out of scope for v1.
+            </p>
+          </article>
+        </div>
+      </section>
+    </main>
+
+    <footer class="ui-container py-8 text-sm ui-muted">
+      <div class="ui-row justify-between">
+        <p>MIT licensed · v0.1.0</p>
+        <p>
+          <a href={repoUrl}>Repository</a> · <a href={npmUrl}>npm package</a>
+        </p>
+      </div>
+    </footer>
+  </body>
+</html>

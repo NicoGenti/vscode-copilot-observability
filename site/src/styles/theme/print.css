@@ -1,0 +1,8 @@
+/* web-kit · print.css — stampa documenti/etichette con i token (vedi references/print-labels.md) */
+@media print {
+  :root { --ui-bg: #fff; --ui-surface: #fff; --ui-ink: #000; --ui-ink-muted: #333; --ui-line: #0003; }
+  body { background: #fff; }
+  .ui-no-print, nav, header[role="banner"], .ui-skip { display: none !important; }
+  .ui-card { box-shadow: none; border-color: #0003; break-inside: avoid; }
+  a { color: inherit; text-decoration: none; }
+}

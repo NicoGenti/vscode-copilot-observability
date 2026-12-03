@@ -1,0 +1,39 @@
+/* web-kit · Tailwind v4 mapping del contratto --ui-* (indipendente dal tema).
+   Uso (Astro/Vite con @tailwindcss/vite):
+     @import "tailwindcss";
+     @import "../theme/tokens.css";   (tema)
+     @import "../brand.css";          (brand cliente)
+     @import "../theme/tailwind.css"; (questo file)
+   Le utility diventano: bg-surface, text-ink, text-accent-text, rounded-lg, shadow-2, duration-base, ease-out… */
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
+@theme inline {
+  --font-sans: var(--ui-font-body);
+  --font-display: var(--ui-font-display);
+  --font-mono: var(--ui-font-mono);
+
+  --text-xs: var(--ui-text-xs); --text-sm: var(--ui-text-sm); --text-base: var(--ui-text-base);
+  --text-lg: var(--ui-text-lg); --text-xl: var(--ui-text-xl); --text-2xl: var(--ui-text-2xl); --text-3xl: var(--ui-text-3xl);
+
+  --color-bg: var(--ui-bg); --color-surface: var(--ui-surface); --color-surface-2: var(--ui-surface-2); --color-well: var(--ui-well);
+  --color-ink: var(--ui-ink); --color-ink-muted: var(--ui-ink-muted); --color-ink-faint: var(--ui-ink-faint);
+  --color-line: var(--ui-line); --color-line-strong: var(--ui-line-strong);
+  --color-accent: var(--ui-accent); --color-accent-ink: var(--ui-accent-ink); --color-accent-text: var(--ui-accent-text);
+  --color-accent-soft: var(--ui-accent-soft); --color-focus: var(--ui-focus);
+  --color-success: var(--ui-success); --color-warning: var(--ui-warning); --color-danger: var(--ui-danger); --color-info: var(--ui-info);
+  --color-nav: var(--ui-nav-bg); --color-nav-ink: var(--ui-nav-ink); --color-nav-muted: var(--ui-nav-muted);
+  --color-tile-1: var(--ui-tile-1); --color-on-tile-1: var(--ui-on-tile-1);
+  --color-tile-2: var(--ui-tile-2); --color-on-tile-2: var(--ui-on-tile-2);
+  --color-tile-3: var(--ui-tile-3); --color-on-tile-3: var(--ui-on-tile-3);
+  --color-tile-4: var(--ui-tile-4); --color-on-tile-4: var(--ui-on-tile-4);
+
+  --radius-sm: var(--ui-radius-sm); --radius-md: var(--ui-radius-md); --radius-lg: var(--ui-radius-lg);
+  --radius-xl: var(--ui-radius-xl); --radius-pill: var(--ui-radius-pill);
+  --shadow-1: var(--ui-shadow-1); --shadow-2: var(--ui-shadow-2); --shadow-3: var(--ui-shadow-3);
+
+  --ease-out: var(--ui-ease-out); --ease-in-out: var(--ui-ease-in-out); --ease-spring: var(--ui-ease-spring);
+  --animate-enter-rise: ui-rise var(--ui-dur-slow) var(--ui-ease-expo) both;
+  --animate-enter-fade: ui-fade var(--ui-dur-base) var(--ui-ease-out) both;
+}
+/* Durate: Tailwind usa numeri; per le durate del tema usa le utility arbitrarie:
+   duration-(--ui-dur-fast) · duration-(--ui-dur-base) · duration-(--ui-dur-slow) */

@@ -1,0 +1,23 @@
+/* brand.css — web-kit web-theme brand layer (SKILL.md): overlays only the accent
+   and font tokens; the app layer composes. Fonts: system font stack, so the page
+   ships zero webfonts and zero url(). Accent: a calm blue "glass" echo of the
+   dashboard UI; AA contrast on the dark surfaces is met by --ui-accent-text and
+   --ui-accent-ink. */
+:root {
+  --ui-font-body: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --ui-font-display: var(--ui-font-body);
+
+  --ui-accent: #2f6fd0;
+  --ui-accent-ink: #ffffff;
+  --ui-accent-text: #1f4f99;
+  --ui-accent-soft: #dce9fb;
+  --ui-focus: #2f6fd0;
+}
+
+:root[data-theme="dark"] {
+  --ui-accent: #6ea8ff;
+  --ui-accent-ink: #07182f;
+  --ui-accent-text: #9fc6ff;
+  --ui-accent-soft: #1d2f47;
+  --ui-focus: #8fbcff;
+}

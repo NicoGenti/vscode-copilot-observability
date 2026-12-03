@@ -1,0 +1,62 @@
+/* web-kit web-theme layering (SKILL.md): theme → brand → app. Tailwind utilities
+   win over the base components. No webfont import: the brand layer sets a system
+   font stack, so the built CSS carries zero url() and zero external refs. */
+@import "tailwindcss";
+@import "./theme/tokens.css";
+@import "./brand.css";
+@import "./theme/tailwind.css";
+@import "./theme/base.css" layer(components);
+@import "./theme/motion.css" layer(components);
+@import "./theme/print.css";
+
+/* App layer: composition only, values come from the --ui-* contract. */
+@layer components {
+  .section {
+    padding-block: var(--ui-space-10);
+  }
+  .section-title {
+    font-size: clamp(26px, 3vw, 38px);
+    font-weight: var(--ui-weight-display);
+    letter-spacing: var(--ui-tracking-display);
+    line-height: var(--ui-leading-tight);
+    margin: var(--ui-space-2) 0 var(--ui-space-4);
+  }
+  .site-header {
+    position: sticky;
+    top: 0;
+    z-index: 10;
+    border-bottom: 1px solid var(--ui-line);
+    background: color-mix(in srgb, var(--ui-bg) 84%, transparent);
+    backdrop-filter: blur(12px);
+  }
+  .hero-panel {
+    padding: clamp(var(--ui-space-6), 5vw, var(--ui-space-10));
+    background: color-mix(in srgb, var(--ui-surface) 84%, transparent);
+    backdrop-filter: blur(14px);
+  }
+  .lede {
+    font-size: var(--ui-text-lg);
+    color: var(--ui-ink-muted);
+    max-width: 62ch;
+  }
+  .code {
+    font-family: var(--ui-font-mono);
+    font-size: var(--ui-text-sm);
+    background: var(--ui-surface-2);
+    border: 1px solid var(--ui-line);
+    border-radius: var(--ui-radius-md);
+    padding: var(--ui-space-3) var(--ui-space-4);
+    overflow-x: auto;
+  }
+  .plain-list {
+    display: grid;
+    gap: var(--ui-space-3);
+    padding: 0;
+    margin: 0;
+    list-style: none;
+  }
+  .plain-list > li {
+    display: grid;
+    gap: var(--ui-space-1);
+  }
+}

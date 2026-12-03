@@ -1,0 +1,59 @@
+/* web-kit · tema "Petalo" · motion.css
+   Regola DR-UI-4: 150–400 ms, solo transform/opacity, nessuna animazione blocca l'input,
+   tutto a 0 con prefers-reduced-motion. Classi usabili da:
+   - Angular ≥ 20.2: animate.enter="ui-enter-rise" / animate.leave="ui-leave-fade"
+   - Astro / HTML: class="ui-enter-rise" (al caricamento) o data-ui-reveal (vedi reveal.js) */
+
+@keyframes ui-fade   { from { opacity: 0; } }
+@keyframes ui-rise   { from { opacity: 0; transform: translateY(14px) scale(.985); } }
+@keyframes ui-pop    { from { opacity: 0; transform: scale(.92); } }
+@keyframes ui-slide-in-left { from { opacity: 0; transform: translateX(-24px); } }
+@keyframes ui-fade-out { to { opacity: 0; } }
+@keyframes ui-sink-out { to { opacity: 0; transform: translateY(8px) scale(.985); } }
+@keyframes ui-breathe { 0% { opacity: .7; transform: scale(.5); } 70%, 100% { opacity: 0; transform: scale(1.4); } }
+
+/* ---------- Entrate (enter) ---------- */
+.ui-enter-fade  { animation: ui-fade var(--ui-dur-base) var(--ui-ease-out) both; }
+.ui-enter-rise  { animation: ui-rise var(--ui-dur-slow) var(--ui-ease-expo) both; }
+.ui-enter-pop   { animation: ui-pop var(--ui-dur-base) var(--ui-ease-spring) both; }
+.ui-enter-slide { animation: ui-slide-in-left var(--ui-dur-slow) var(--ui-ease-out) both; }
+
+/* ---------- Uscite (leave) ---------- */
+.ui-leave-fade { animation: ui-fade-out var(--ui-dur-fast) var(--ui-ease-in-out) both; }
+.ui-leave-sink { animation: ui-sink-out var(--ui-dur-fast) var(--ui-ease-in-out) both; }
+
+/* ---------- Stagger dichiarativo: style="--ui-i: 3" sui figli ---------- */
+.ui-stagger > * { animation-delay: calc(var(--ui-i, 0) * 45ms); }
+
+/* ---------- Reveal allo scroll (attivato solo se JS c'è: html.ui-js) ---------- */
+.ui-js [data-ui-reveal] {
+  opacity: 0; transform: translateY(18px);
+  transition: opacity var(--ui-dur-slow) var(--ui-ease-out), transform var(--ui-dur-slow) var(--ui-ease-expo);
+  transition-delay: calc(var(--ui-i, 0) * 60ms);
+}
+.ui-js [data-ui-reveal].is-revealed { opacity: 1; transform: none; }
+
+/* ---------- Transizioni di stato (hover/press) ---------- */
+.ui-press { transition: transform var(--ui-dur-fast) var(--ui-ease-out); }
+.ui-press:active { transform: scale(.97); }
+
+/* ---------- Indicatore "live" ---------- */
+.ui-pulse { position: relative; }
+.ui-pulse::after {
+  content: ""; position: absolute; inset: 0; border-radius: inherit; background: currentColor;
+  animation: ui-breathe 2.8s var(--ui-ease-out) infinite; pointer-events: none;
+}
+
+/* ---------- View Transitions (router Angular withViewTransitions / Astro ClientRouter) ---------- */
+::view-transition-old(root) { animation: ui-fade-out var(--ui-dur-fast) var(--ui-ease-in-out) both; }
+::view-transition-new(root) { animation: ui-fade var(--ui-dur-base) var(--ui-ease-out) both; }
+
+/* ---------- Reduced motion: tutto a zero, nessun contenuto nascosto ---------- */
+@media (prefers-reduced-motion: reduce) {
+  :root { --ui-dur-fast: 0ms; --ui-dur-base: 0ms; --ui-dur-slow: 0ms; }
+  .ui-enter-fade, .ui-enter-rise, .ui-enter-pop, .ui-enter-slide,
+  .ui-leave-fade, .ui-leave-sink, .ui-pulse::after { animation: none !important; }
+  .ui-js [data-ui-reveal] { opacity: 1; transform: none; transition: none; }
+  ::view-transition-old(root), ::view-transition-new(root) { animation: none; }
+  *, *::before, *::after { scroll-behavior: auto !important; }
+}
