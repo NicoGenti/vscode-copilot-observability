@@ -2,7 +2,7 @@ import { useEffect, useId, useMemo, useState, type FormEvent } from "react";
 
 import type { ApiClient } from "../lib/api.ts";
 import type {
-  ContentPreview,
+  ContentPreviewWithSteps,
   DigestResponse,
   GuardrailBudget,
   GuardrailRow,
@@ -123,7 +123,7 @@ function TrajectoryItem({
 }: {
   row: TrajectoryRow;
   client: ApiClient;
-  content: ContentPreview | null;
+  content: ContentPreviewWithSteps | null;
   showContent: boolean;
 }) {
   const iso = timestampIso(row.timestamp);
@@ -839,7 +839,7 @@ export function SessionTrajectory({
   const detail = state.detail;
   const rows = useMemo(() => buildTrajectory(detail?.requests ?? []), [detail]);
   const contentByRequest = useMemo(() => {
-    const map = new Map<string, ContentPreview | null>();
+    const map = new Map<string, ContentPreviewWithSteps | null>();
     for (const request of detail?.requests ?? []) {
       map.set(request.id, request.content ?? null);
     }

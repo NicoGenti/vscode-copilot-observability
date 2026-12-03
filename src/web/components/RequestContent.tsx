@@ -2,10 +2,11 @@ import { useState } from "react";
 
 import type { ApiClient } from "../lib/api.ts";
 import type {
-  ContentPart,
-  ContentPreview,
+  ContentPagingPart,
+  ContentPreviewWithSteps,
   ContentResponseEntryPreview,
   ContentRoundPreview,
+  ContentStepPreview,
   ContentTextPreview,
   ContentToolCallPreview,
 } from "../lib/apiTypes.ts";
@@ -13,12 +14,15 @@ import {
   appendContentPage,
   charCountLabel,
   classifyResponseEntry,
+  contentIsEmpty,
   entriesCountLabel,
   hasPreviewText,
   prettyJsonText,
   technicalTextOrPlaceholder,
   truncationLabel,
+  usageRowsLabel,
 } from "../lib/content.ts";
+import { formatTimestamp } from "../lib/format.ts";
 
 /**
  * Request-detail chat content (card 009 Phase 5).
@@ -47,7 +51,7 @@ interface TextBlockProps extends ContentRequestProps {
   /** Mono styling for tool/technical payloads; body text stays prose. */
   mono?: boolean;
   /** Sub-route carrier when the block may page; `null` keeps it preview-only. */
-  page?: { part: ContentPart; index: number } | null;
+  page?: { part: ContentPagingPart; index: number } | null;
   /** Placeholder when the carrier holds no text (technical rows keep "(empty)"). */
   emptyLabel?: string;
 }
@@ -201,6 +205,151 @@ function ToolCallRow({ call }: { call: ContentToolCallPreview }) {
       {call.arguments !== null && call.arguments.truncated ? (
         <p className="mt-1 text-xs text-ink-muted">truncated — full text</p>
       ) : null}
+    </li>
+  );
+}
+
+/**
+ * Pages the whole flattened step text (body, reasoning, tool name and JSON
+ * arguments, blank-line separated) once ANY field was truncated. The sub-route
+ * `step` carrier is the only faithful whole-step source, so the cursor always
+ * starts at 0 — per-field preview lengths are not offsets into the flattened
+ * carrier.
+ */
+function StepFullText({
+  client,
+  sessionId,
+  requestId,
+  index,
+}: ContentRequestProps & { index: number }) {
+  const [text, setText] = useState<string | null>(null);
+  const [cursor, setCursor] = useState<number | null>(0);
+  const [status, setStatus] = useState<"idle" | "loading" | "error">("idle");
+
+  async function loadMore(): Promise<void> {
+    if (cursor === null || status === "loading") return;
+    setStatus("loading");
+    try {
+      const page = await client.requestContent(sessionId, requestId, {
+        part: "step",
+        index,
+        offset: cursor,
+      });
+      setText((current) => appendContentPage(current ?? "", page));
+      setCursor(page.hasMore ? page.nextOffset : null);
+      setStatus("idle");
+    } catch {
+      setStatus("error");
+    }
+  }
+
+  return (
+    <div className="space-y-1">
+      {cursor !== null ? (
+        <button
+          type="button"
+          className="glass-button"
+          data-size="sm"
+          disabled={status === "loading"}
+          onClick={() => void loadMore()}
+        >
+          {status === "loading" ? "Loading…" : "Load full step text"}
+        </button>
+      ) : null}
+      {text !== null ? <pre className={TEXT_BLOCK_CLASS}>{text}</pre> : null}
+      {status === "error" ? (
+        <p role="alert" className="text-xs text-danger">
+          Could not load the full step text.
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * One virtual-turn step (card 015, Raw-messages style).
+ *
+ * The summary keeps the structural fields — role badge, `events.jsonl` id,
+ * timestamp, and for a tool step the tool name and outcome — while the body is
+ * inert text inside a native `details` disclosure. Tool arguments are parsed
+ * JSON pretty-printed (never `eval`'d), and any truncated carrier pages the
+ * whole step through the same content sub-route.
+ */
+function StepRow({
+  step,
+  index,
+  client,
+  sessionId,
+  requestId,
+}: ContentRequestProps & { step: ContentStepPreview; index: number }) {
+  const isTool = step.role === "tool";
+  const outcome =
+    step.toolSuccess === true ? "ok" : step.toolSuccess === false ? "failed" : null;
+  const pretty =
+    step.toolArguments === null ? null : prettyJsonText(step.toolArguments.text);
+  const truncated =
+    step.text?.truncated === true ||
+    step.reasoningText?.truncated === true ||
+    step.toolArguments?.truncated === true;
+
+  return (
+    <li className="glass-raised space-y-2 p-2.5">
+      <details>
+        <summary className={SUMMARY_CLASS}>
+          <span className="badge" data-tone={isTool ? undefined : "accent"}>
+            {step.role}
+          </span>{" "}
+          <span className="break-all font-mono text-ink-muted">{step.id ?? "—"}</span>{" "}
+          <span className="text-ink-muted">{formatTimestamp(step.timestamp)}</span>
+          {step.toolName !== null ? (
+            <>
+              {" · "}
+              <span className="font-mono text-ink-soft">{step.toolName}</span>
+            </>
+          ) : null}
+          {outcome !== null ? <span className="text-ink-muted"> · {outcome}</span> : null}
+        </summary>
+        <div className="mt-2 space-y-2">
+          {step.text !== null ? (
+            <TextBlock
+              client={client}
+              sessionId={sessionId}
+              requestId={requestId}
+              preview={step.text}
+              label={isTool ? "Result" : "Text"}
+              mono={isTool}
+            />
+          ) : (
+            <p className="text-sm text-ink-muted">(no text)</p>
+          )}
+          {step.reasoningText !== null ? (
+            <TextBlock
+              client={client}
+              sessionId={sessionId}
+              requestId={requestId}
+              preview={step.reasoningText}
+              label="Reasoning"
+            />
+          ) : null}
+          {pretty !== null ? (
+            <div className="space-y-1">
+              <p className="text-xs text-ink-muted">Arguments</p>
+              <pre className={TEXT_BLOCK_CLASS}>{pretty.text}</pre>
+              {step.toolArguments !== null && step.toolArguments.truncated ? (
+                <p className="text-xs text-ink-muted">truncated — full text</p>
+              ) : null}
+            </div>
+          ) : null}
+          {truncated ? (
+            <StepFullText
+              client={client}
+              sessionId={sessionId}
+              requestId={requestId}
+              index={index}
+            />
+          ) : null}
+        </div>
+      </details>
     </li>
   );
 }
@@ -366,14 +515,16 @@ function ResponseEntry({
 }
 
 export interface RequestContentSectionProps extends ContentRequestProps {
-  content: ContentPreview | null;
+  content: ContentPreviewWithSteps | null;
   /** False hides the section entirely (toggle OFF; the fetch is skipped too). */
   show: boolean;
 }
 
 /**
- * The per-request content section: prompt, response entries (reasoning, tool and
- * technical carriers included) and tool-call rounds. Inert text only.
+ * The per-request content section: virtual-turn steps, prompt, response entries
+ * (reasoning, tool and technical carriers included) and tool-call rounds. Inert
+ * text only. A step-bearing turn renders the step list instead of the empty
+ * state even when every legacy carrier is empty (card 015 SC1).
  */
 export function RequestContentSection({
   client,
@@ -396,8 +547,9 @@ export function RequestContentSection({
   const emptyEntries = content.responseEntries.length === 0;
   const emptyRounds =
     content.toolCallRounds.length === 0 && content.toolCallRoundCount === 0;
+  const emptySteps = content.steps.length === 0 && content.stepCount === 0;
 
-  if (emptyPrompt && emptyEntries && emptyRounds) {
+  if (contentIsEmpty(content)) {
     return (
       <section aria-label="Request content" className="mt-3 border-t border-hairline pt-3">
         <p className="text-xs text-ink-muted">No content was retained for this request.</p>
@@ -412,6 +564,33 @@ export function RequestContentSection({
         <span className="text-xs text-ink-muted">your own data · shown locally</span>
       </div>
 
+      {emptySteps ? null : (
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <p className="text-xs font-semibold text-ink">Steps</p>
+            <span className="text-xs text-ink-muted">
+              {entriesCountLabel(content.stepCount, content.stepsTruncated, "steps")}
+            </span>
+          </div>
+          {usageRowsLabel(content.usageRows) !== null ? (
+            <p className="text-xs text-ink-muted">{usageRowsLabel(content.usageRows)}</p>
+          ) : null}
+          <ul className="space-y-2">
+            {content.steps.map((step, position) => (
+              <StepRow
+                key={(step.id ?? "step") + "-" + position}
+                step={step}
+                index={position}
+                client={client}
+                sessionId={sessionId}
+                requestId={requestId}
+              />
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {emptyPrompt && !emptySteps ? null : (
       <div className="space-y-1">
         <p className="text-xs font-semibold text-ink">Prompt</p>
         {content.promptText !== null ? (
@@ -448,7 +627,9 @@ export function RequestContentSection({
           </>
         )}
       </div>
+      )}
 
+      {emptyEntries && !emptySteps ? null : (
       <div className="space-y-2">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
           <p className="text-xs font-semibold text-ink">Response entries</p>
@@ -476,6 +657,7 @@ export function RequestContentSection({
           </ul>
         )}
       </div>
+      )}
 
       {emptyRounds ? null : (
         <div className="space-y-2">

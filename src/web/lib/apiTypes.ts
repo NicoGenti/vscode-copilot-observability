@@ -18,7 +18,9 @@
  *   content wire types (`ContentTextPreview`, `ContentPromptPartPreview`,
  *   `ContentResponseEntryPreview`, `ContentToolCallPreview`,
  *   `ContentRoundPreview`, `ContentPreview`, `ContentPart`,
- *   `RequestContentPage`).
+ *   `RequestContentPage`, and the card 015 step wire types
+ *   (`ContentStepPreview`, `ContentStepsPreview`, `ContentPreviewWithSteps`,
+ *   `ContentPagingPart`, `RequestContentPageWithStep`)).
  *
  * Any change to those core shapes must be mirrored here in the same change.
  * The module is deliberately I/O-free and imports nothing; the one runtime
@@ -143,8 +145,11 @@ export interface RedactedRequest {
   waitMs: number | null;
   usage: TokenUsage | null;
   vote: number | null;
-  /** Bounded chat-content preview; present only when the detail request opted in. */
-  content?: ContentPreview | null;
+  /**
+   * Bounded chat-content preview; present only when the detail request opted in.
+   * Card 015: the served object is the card-009 preview plus the step list.
+   */
+  content?: ContentPreviewWithSteps | null;
 }
 
 /* --------------------------------------------------------- chat content (009) */
@@ -222,6 +227,38 @@ export interface ContentPreview {
   toolCallRoundsTruncated: boolean;
 }
 
+/**
+ * One bounded preview of a virtual-turn step (card 015). Mirrors
+ * `ContentStepPreview` in `src/server/routes.ts`: `id`, `role` and
+ * `toolSuccess` are structural, every text carrier is a bounded preview and
+ * the exact source size stays visible through `totalChars`.
+ */
+export interface ContentStepPreview {
+  id: string | null;
+  role: "user" | "assistant" | "tool";
+  timestamp: number | null;
+  text: ContentTextPreview | null;
+  reasoningText: ContentTextPreview | null;
+  toolName: string | null;
+  toolArguments: ContentTextPreview | null;
+  toolSuccess: boolean | null;
+}
+
+/**
+ * Card 015 additive steps preview. `stepCount` is the EXACT count before the
+ * server cap and `usageRows` is the aggregate width the turn's metrics sum
+ * over (the honesty label for the SUM, never a per-step attribution).
+ */
+export interface ContentStepsPreview {
+  steps: ContentStepPreview[];
+  stepCount: number;
+  stepsTruncated: boolean;
+  usageRows: number | null;
+}
+
+/** `?content=1` content shape: the card-009 preview plus the card-015 steps. */
+export type ContentPreviewWithSteps = ContentPreview & ContentStepsPreview;
+
 /** The parts accepted by the paged content sub-route. */
 export type ContentPart = "prompt" | "response" | "invocation" | "round";
 
@@ -245,6 +282,18 @@ export interface RequestContentPage {
   hasMore: boolean;
   nextOffset: number | null;
 }
+
+/**
+ * The parts accepted by the paged content sub-route (card 015 adds `step`).
+ * Mirrors `ContentPagingPart` in `src/server/routes.ts`; the card-009
+ * `ContentPart` union above stays byte-identical.
+ */
+export type ContentPagingPart = ContentPart | "step";
+
+/** One page of any carrier including a virtual-turn step (card 015). */
+export type RequestContentPageWithStep = Omit<RequestContentPage, "part"> & {
+  part: ContentPagingPart;
+};
 
 /** Numeric token sums for a group of requests. */
 export interface TokenTotals {
