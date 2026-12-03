@@ -69,6 +69,12 @@ interface SessionAccumulator {
    * store session is disjoint from an editor chat session of the same uuid.
    */
   qualifiedId: string | null;
+  /**
+   * Default-chat `provider_data.sdkSessionId` aliases folded into this session
+   * (card 014 Phase 2). CLI rows may still arrive in this form while the
+   * emitted session keeps the agent-host uuid.
+   */
+  sdkSessionIds: Set<string>;
   title: Redactable | null;
   titleSource: StorageClass | null;
   originStore: StoreKey | null;
@@ -137,7 +143,10 @@ export function normalizeScan(
   // The walker never creates a RawSession (it feeds links/project mappings), so
   // the title is attached here while the store row becomes a RawSession.
   const cliTitles = userNamedSessionTitles(result.sessionState ?? []);
-  for (const { rawId, record } of mergedStoreSessions) {
+  // sdkSessionId alias -> owning session accumulator key. Lets residual request
+  // rows in sdkSessionId form resolve to the agent-host session (Phase 2).
+  const storeAliasToSessionKey = new Map<string, string>();
+  for (const { rawId, record, sdkSessionIds } of mergedStoreSessions) {
     const raw = storeSessionAsRawSession(record, rawId);
     const cliTitle = raw.originStore === "copilot-cli" ? cliTitles.get(rawId) : undefined;
     if (cliTitle !== undefined) raw.customTitle = cliTitle;
@@ -148,6 +157,19 @@ export function normalizeScan(
     const accumulator = sessions.get(key) ?? createSessionAccumulator(key, raw);
     mergeSessionAccumulator(accumulator, raw);
     accumulator.qualifiedId = qualifiedId;
+    for (const sdkSessionId of sdkSessionIds) {
+      accumulator.sdkSessionIds.add(sdkSessionId);
+      for (const alias of idAliases(sdkSessionId)) {
+        // The adapter qualifies store ids as `cli-<uuid>`; register both the
+        // bare sdk alias and its qualified form so residual rows in either
+        // shape resolve to the owning session.
+        for (const candidate of [alias, `cli-${alias}`]) {
+          if (!storeAliasToSessionKey.has(candidate)) {
+            storeAliasToSessionKey.set(candidate, key);
+          }
+        }
+      }
+    }
     sessions.set(key, accumulator);
   }
 
@@ -167,7 +189,12 @@ export function normalizeScan(
   const requests = new Map<string, RequestAccumulator>();
   let anonymousIndex = 0;
   for (const row of result.requests) {
-    const sessionKey = resolveSessionKey(row, sessions, fileToSessionKey);
+    const sessionKey = resolveSessionKey(
+      row,
+      sessions,
+      fileToSessionKey,
+      storeAliasToSessionKey,
+    );
     const rowUsage = extractUsage(row);
 
     // Robustness from the other side (census 2026-11-26): a usage-bearing row
@@ -276,27 +303,69 @@ function requestIdFor(accumulator: RequestAccumulator): string {
 interface MergedStoreSession {
   rawId: string;
   record: RawStoreSession;
+  /** Default-chat `sdkSessionId` aliases folded into this raw id. */
+  sdkSessionIds: string[];
 }
 
 /**
  * Merge store rows by raw CLI uuid (see the M4 rule in `normalizeScan`).
- * The first store to contribute a field wins; timestamps widen to the earliest
- * creation and the latest activity so the result is scan-order independent.
+ *
+ * Card 014 Phase 2: an agent-host session whose default chat carries
+ * `provider_data.sdkSessionId` also owns the CLI store rows recorded under
+ * that id, so those rows dedupe into the agent-host raw uuid instead of
+ * surfacing as a split `cli-<sdkSessionId>` session. Coincident ids
+ * (`sdkSessionId === session uuid`) and rows without the mapping are
+ * unchanged. The first store to contribute a field wins; timestamps widen to
+ * the earliest creation and the latest activity so the result is scan-order
+ * independent.
  */
 function mergeStoreSessions(sessions: readonly RawStoreSession[]): MergedStoreSession[] {
-  const byRawId = new Map<string, RawStoreSession>();
+  // sdkSessionId -> owning agent-host raw uuid. Only agent-host rows carry the
+  // mapping, and the smallest uuid wins if two sessions ever claim the same id.
+  const sdkOwnerBySdkId = new Map<string, string>();
   for (const session of sessions) {
-    const rawId = storeRawSessionId(session.sessionId);
-    if (rawId === undefined) continue;
+    if (session.store !== "agent-host") continue;
+    const sdkSessionId = session.sdkSessionId;
+    if (sdkSessionId === undefined || sdkSessionId.length === 0) continue;
+    const ownerRawId = storeRawSessionId(session.sessionId);
+    if (ownerRawId === undefined) continue;
+    const existing = sdkOwnerBySdkId.get(sdkSessionId);
+    if (existing === undefined || ownerRawId < existing) {
+      sdkOwnerBySdkId.set(sdkSessionId, ownerRawId);
+    }
+  }
+
+  const byRawId = new Map<string, RawStoreSession>();
+  const sdkIdsByRawId = new Map<string, Set<string>>();
+  for (const session of sessions) {
+    const ownRawId = storeRawSessionId(session.sessionId);
+    if (ownRawId === undefined) continue;
+    // Agent-host rows always keep their own uuid; only the dependent session
+    // stores are re-keyed onto the owner (a real session must never collapse
+    // into another real session on an id collision).
+    const rawId =
+      session.store === "agent-host"
+        ? ownRawId
+        : (sdkOwnerBySdkId.get(ownRawId) ?? ownRawId);
     const existing = byRawId.get(rawId);
     byRawId.set(
       rawId,
       existing === undefined ? { ...session } : mergeStoreSessionRecords(existing, session),
     );
+    const sdkSessionId = session.sdkSessionId;
+    if (sdkSessionId !== undefined && sdkSessionId.length > 0) {
+      const sdkIds = sdkIdsByRawId.get(rawId) ?? new Set<string>();
+      sdkIds.add(sdkSessionId);
+      sdkIdsByRawId.set(rawId, sdkIds);
+    }
   }
   return [...byRawId.entries()]
     .sort(([left], [right]) => left.localeCompare(right))
-    .map(([rawId, record]) => ({ rawId, record }));
+    .map(([rawId, record]) => ({
+      rawId,
+      record,
+      sdkSessionIds: [...(sdkIdsByRawId.get(rawId) ?? [])].sort(),
+    }));
 }
 
 function mergeStoreSessionRecords(base: RawStoreSession, incoming: RawStoreSession): RawStoreSession {
@@ -406,10 +475,13 @@ function resolveSessionKey(
   row: RawRequestRow,
   sessions: ReadonlyMap<string, SessionAccumulator>,
   fileToSessionKey: ReadonlyMap<string, string>,
+  storeAliasToSessionKey: ReadonlyMap<string, string>,
 ): string {
   if (typeof row.sessionId === "string" && row.sessionId.length > 0) {
     const byId = `id:${row.sessionId}`;
     if (sessions.has(byId)) return byId;
+    const byStoreAlias = resolveStoreAliasSessionKey(row.sessionId, storeAliasToSessionKey);
+    if (byStoreAlias !== undefined) return byStoreAlias;
   }
   // In-request metadata can name the owning session when the op-log root is
   // partial (census 2026-11-26: 3 real usage rows carry `metadata.sessionId`;
@@ -418,6 +490,11 @@ function resolveSessionKey(
   if (typeof metadataSessionId === "string" && metadataSessionId.length > 0) {
     const byMetadata = `id:${metadataSessionId}`;
     if (sessions.has(byMetadata)) return byMetadata;
+    const byMetadataAlias = resolveStoreAliasSessionKey(
+      metadataSessionId,
+      storeAliasToSessionKey,
+    );
+    if (byMetadataAlias !== undefined) return byMetadataAlias;
   }
   const byFile = fileToSessionKey.get(row.relativePath);
   if (byFile !== undefined) return byFile;
@@ -428,12 +505,29 @@ function resolveSessionKey(
   return `file:${row.relativePath}`;
 }
 
+/**
+ * Resolve a value in default-chat `sdkSessionId` form (bare, `cli-<sdk>` or a
+ * URI whose tail is the sdk id) to the owning session accumulator key. Shared
+ * by residual request rows and metadata session hints (card 014 Phase 2).
+ */
+function resolveStoreAliasSessionKey(
+  value: string,
+  aliasToSessionKey: ReadonlyMap<string, string>,
+): string | undefined {
+  for (const alias of idAliases(value)) {
+    const key = aliasToSessionKey.get(alias);
+    if (key !== undefined) return key;
+  }
+  return undefined;
+}
+
 function createSessionAccumulator(key: string, raw: RawSession): SessionAccumulator {
   return {
     key,
     workspaceHash: raw.workspaceHash,
     sessionId: nonEmpty(raw.sessionId),
     qualifiedId: null,
+    sdkSessionIds: new Set<string>(),
     title: null,
     titleSource: null,
     originStore: storeKeyOrNull(raw.originStore),
@@ -825,11 +919,15 @@ function resolveProjectPaths(
   const resolved = new Map<string, string>();
   for (const [key, accumulator] of sessions) {
     let projectPath: string | undefined;
-    if (accumulator.sessionId !== null) {
-      for (const alias of idAliases(accumulator.sessionId)) {
-        projectPath = bySessionId.get(alias);
-        if (projectPath !== undefined) break;
-      }
+    // The owning bare uuid first, then any folded default-chat sdkSessionId
+    // (card 014 Phase 2) so a CLI row's cwd still applies to the merged session.
+    const identityAliases = [
+      ...(accumulator.sessionId === null ? [] : idAliases(accumulator.sessionId)),
+      ...[...accumulator.sdkSessionIds].flatMap((sdkSessionId) => idAliases(sdkSessionId)),
+    ];
+    for (const alias of identityAliases) {
+      projectPath = bySessionId.get(alias);
+      if (projectPath !== undefined) break;
     }
     projectPath ??= byWorkspaceHash.get(accumulator.workspaceHash);
     if (projectPath !== undefined) resolved.set(key, projectPath);
@@ -1072,7 +1170,12 @@ function buildSessionAliasMap(
   const alias = new Map<string, string>();
   for (const [key, accumulator] of sessions) {
     const id = sessionIds.get(key) ?? `session-${hash8(key)}`;
-    for (const value of [id, accumulator.qualifiedId ?? "", accumulator.sessionId ?? ""]) {
+    for (const value of [
+      id,
+      accumulator.qualifiedId ?? "",
+      accumulator.sessionId ?? "",
+      ...accumulator.sdkSessionIds,
+    ]) {
       for (const candidate of idAliases(value)) {
         if (!alias.has(candidate)) alias.set(candidate, id);
       }

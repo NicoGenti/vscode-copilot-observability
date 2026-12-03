@@ -29,6 +29,8 @@ const SESSION_B = "c3c3c3c3-0000-4000-8000-000000000003";
 const SESSION_C1 = "d4d4d4d4-0000-4000-8000-000000000004";
 const SESSION_C2 = "e5e5e5e5-0000-4000-8000-000000000005";
 const SESSION_C3 = "f6f6f6f6-0000-4000-8000-000000000006";
+const SESSION_P = "17171717-0000-4000-8000-000000000007";
+const SESSION_Q = "28282828-0000-4000-8000-000000000008";
 
 const DR3_ID = /^[A-Za-z0-9._-]{1,128}$/u;
 
@@ -139,14 +141,42 @@ test("Fixture A: usage under the default chat sdkSessionId re-keys to the agent-
     "sub-agent parent links stay intact",
   );
 
-  // The normalized agent-host session carries the three requests (the Phase 2
-  // merge of the CLI sessions row is deliberately not asserted here).
+  // Phase 2: the CLI `sessions` row under the sdkSessionId folds into the
+  // agent-host session, so exactly one `cli-<session uuid>` session exists.
   const normalized = normalizeScan(result);
   const byId = new Map(normalized.sessions.map((session) => [session.id, session]));
-  assert.equal(byId.get(`cli-${SESSION_A}`)?.requestCount, 3);
-  assert.equal(byId.get(`cli-${SDK_A}`)?.requestCount, 0);
+  const merged = byId.get(`cli-${SESSION_A}`);
+  assert.ok(merged, "the agent-host session is the single owner");
+  assert.equal(merged.requestCount, 3);
+  assert.equal(merged.projectPath, "C:/work/synthetic-join-a");
+  assert.equal(
+    byId.has(`cli-${SDK_A}`),
+    false,
+    "no split cli-<sdkSessionId> session survives the dedupe",
+  );
+  assert.equal(
+    normalized.requests.filter((request) => request.sessionId === `cli-${SDK_A}`).length,
+    0,
+    "every re-keyed usage row follows the merged session",
+  );
   assert.equal(
     normalized.diagnostics.some((diagnostic) => diagnostic.code === "orphan-usage"),
+    false,
+    "no orphan-usage while the parent session exists",
+  );
+  // The collapse is a count-only structural notice, not an error.
+  assert.equal(
+    normalized.diagnostics.filter((diagnostic) => diagnostic.code === "store-session-deduped")
+      .length,
+    1,
+  );
+  // Child links stay on their raw surface and add no graph diagnostics.
+  assert.equal(
+    normalized.diagnostics.some(
+      (diagnostic) =>
+        diagnostic.code === "parent-cycle" ||
+        diagnostic.code === "unresolved-child-session",
+    ),
     false,
   );
 });
@@ -186,6 +216,18 @@ test("Fixture B: coincident sdkSessionId keeps pre-fix request rows byte-identic
       "request rows and ids must match the uuid-based pre-fix behavior",
     );
     for (const id of requestIdsFor(current, `cli-${SESSION_B}`)) assert.match(id, DR3_ID);
+
+    // Coincident ids collapse through the same path as before: one session,
+    // two requests, no duplicate.
+    const normalized = normalizeScan(current);
+    assert.equal(
+      normalized.sessions.filter((session) => session.id === `cli-${SESSION_B}`).length,
+      1,
+    );
+    assert.equal(
+      normalized.requests.filter((request) => request.sessionId === `cli-${SESSION_B}`).length,
+      2,
+    );
   } finally {
     await rm(fallbackBase, { recursive: true, force: true });
   }
@@ -229,4 +271,98 @@ test("Fixture C: missing/malformed/empty provider_data falls back to the uuid jo
     result.diagnostics.some((diagnostic) => diagnostic.code === "unexpected-schema-version"),
     false,
   );
+});
+
+/**
+ * Core-only case: residual rows still in sdkSessionId form (a prefixed or bare
+ * request id, a project mapping) resolve to the owning agent-host session, and
+ * the child-link surfaces keep resolving after the merge (card 014 Phase 2).
+ */
+test("core: residual sdkSessionId rows merge, resolve and keep child links", () => {
+  const result: AdapterScanResult = {
+    sessions: [],
+    requests: [
+      {
+        workspaceHash: "copilot-cli",
+        relativePath: ".copilot/session-store.db",
+        sizeBytes: 0,
+        source: "store",
+        sessionId: `cli-${SDK_A}`,
+        requestId: "residual-prefixed",
+        result: { metadata: { promptTokens: 10, outputTokens: 2 } },
+      },
+      {
+        workspaceHash: "copilot-cli",
+        relativePath: ".copilot/session-store.db",
+        sizeBytes: 0,
+        source: "store",
+        sessionId: SDK_A,
+        requestId: "residual-bare",
+        result: { metadata: { promptTokens: 5, outputTokens: 1 } },
+      },
+    ],
+    diagnostics: [],
+    stats: { filesScanned: 0, jsonlLines: 0, skipped: 0 },
+    stores: {
+      sessions: [
+        { store: "agent-host", sessionId: `copilotcli:/${SESSION_A}`, sdkSessionId: SDK_A },
+        { store: "agent-host", sessionId: `copilotcli:/${SESSION_P}` },
+        { store: "copilot-cli", sessionId: SDK_A, cwd: "C:/work/synthetic-residual" },
+        { store: "copilot-cli", sessionId: SESSION_Q },
+      ],
+      usageEvents: [
+        { store: "copilot-cli", sessionId: SDK_A, parentToolCallId: "call-unresolved" },
+        { store: "copilot-cli", sessionId: SESSION_Q, parentToolCallId: SESSION_A },
+      ],
+      chatLinks: [
+        {
+          store: "agent-host",
+          chatUri: "chat://residual/default",
+          ownerSessionUri: `copilotcli:/${SESSION_A}`,
+        },
+        {
+          store: "agent-host",
+          chatUri: "chat://residual/child",
+          ownerSessionUri: `copilotcli:/${SESSION_P}`,
+          parentChat: "chat://residual/default",
+        },
+      ],
+      agentHostProjectState: [],
+      storesScanned: ["agent-host", "copilot-cli"],
+      filteredProviderCounts: {},
+    },
+    projectMappings: [
+      {
+        source: "session-store",
+        sessionId: SDK_A,
+        projectPath: "C:/work/synthetic-residual",
+      },
+    ],
+  };
+
+  const normalized = normalizeScan(result);
+  const byId = new Map(normalized.sessions.map((session) => [session.id, session]));
+  const owner = byId.get(`cli-${SESSION_A}`);
+  assert.ok(owner);
+  assert.equal(byId.has(`cli-${SDK_A}`), false, "no split session");
+  assert.equal(owner.requestCount, 2, "both residual request forms attach");
+  assert.equal(owner.projectPath, "C:/work/synthetic-residual");
+  assert.deepEqual(
+    owner.childIds,
+    [`cli-${SESSION_P}`, `cli-${SESSION_Q}`].sort(),
+    "agent-host parent_chat and CLI parent_tool_call_id edges resolve",
+  );
+  assert.equal(byId.get(`cli-${SESSION_P}`)?.parentId, `cli-${SESSION_A}`);
+  assert.equal(byId.get(`cli-${SESSION_Q}`)?.parentId, `cli-${SESSION_A}`);
+  assert.equal(
+    normalized.requests.every((request) => request.sessionId === `cli-${SESSION_A}`),
+    true,
+  );
+  assert.equal(
+    normalized.diagnostics.some((diagnostic) => diagnostic.code === "orphan-usage"),
+    false,
+  );
+  const codes = normalized.diagnostics.map((diagnostic) => diagnostic.code);
+  assert.equal(codes.includes("parent-cycle"), false);
+  assert.equal(codes.includes("unresolved-child-session"), false);
 });
