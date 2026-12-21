@@ -453,6 +453,70 @@ test("storeLabel mirrors canonical labels and omits unknown keys", () => {
   assert.equal(storeLabel(undefined), null);
 });
 
+/* ------------------------------------------- context-usage panel host (018 P1) */
+
+test("SessionTrajectory hosts the context-usage panel before the charts (018)", async () => {
+  const source = await readFile(
+    join(WEB_ROOT, "components", "SessionContextPanel.tsx"),
+    "utf8",
+  );
+
+  const marker = 'aria-label="Context usage"';
+  const markerStart = source.indexOf(marker);
+  assert.notEqual(markerStart, -1, "context usage marker missing");
+  const panel = source.slice(markerStart);
+
+  for (const needle of [
+    "buildContextUsageSummary",
+    "buildContextAddedSeries",
+    "sessionCacheRatio",
+    "formatPercent",
+    'stackId="prompt"',
+    "No token usage was recorded for this session",
+  ]) {
+    assert.ok(panel.includes(needle), `missing panel contract ${needle}`);
+  }
+  assert.equal(panel.includes('density === "advanced"'), false);
+  assert.ok(panel.includes('role="img"'));
+  assert.ok(panel.includes("<svg"));
+  assert.ok(panel.includes("strokeDasharray"));
+
+  assert.equal(
+    /\.session\(|client\.|fetch\(|localStorage|sessionStorage|console\./.test(source),
+    false,
+    "panel is pure over the loaded payload",
+  );
+  assert.equal(
+    /#[0-9a-fA-F]{3,8}\b|rgb\(|rgba\(|hsl\(|hsla\(/.test(source),
+    false,
+    "raw color literal found in panel source",
+  );
+  for (const label of ["Files", "Messages", "Setup & rules"]) {
+    assert.equal(source.includes(label), false, `non-derivable label ${label} present`);
+  }
+
+  const trajectory = await readFile(
+    join(WEB_ROOT, "components", "SessionTrajectory.tsx"),
+    "utf8",
+  );
+  const hostStart = trajectory.indexOf("<SessionContextPanel");
+  const chartsStart = trajectory.indexOf("<SessionCharts requests={detail.requests} />");
+  assert.notEqual(hostStart, -1, "SessionContextPanel host line missing");
+  assert.notEqual(chartsStart, -1, "SessionCharts line missing");
+  assert.ok(hostStart < chartsStart, "panel must precede the charts");
+  assert.ok(
+    trajectory.includes(
+      "<SessionContextPanel session={session} requests={detail.requests} metrics={metrics} density={density} />",
+    ),
+    "host line must pass the loaded payload",
+  );
+  assert.equal(
+    trajectory.match(/\{advanced \? \(/g)?.length,
+    2,
+    "density pins unchanged in Phase 1",
+  );
+});
+
 /* --------------------------------------------------- card 014 Phase 3 join */
 
 const JOIN_SESSION_ID = "cli-a1a1a1a1-0000-4000-8000-000000000001";

@@ -6,7 +6,9 @@ import { fileURLToPath } from "node:url";
 
 import type { RedactedRequest, SessionTokenSeriesPoint, TokenUsage } from "../src/web/lib/apiTypes.ts";
 import {
+  buildContextAddedSeries,
   buildContextGrowthSeries,
+  buildContextUsageSummary,
   buildSessionTokenSeries,
   buildTokenDistributionSeries,
   hasContextPoints,
@@ -14,6 +16,7 @@ import {
   hasUsage,
   orderRequestsForTrajectory,
 } from "../src/web/lib/chart-data.ts";
+import { sessionCacheRatio } from "../src/web/lib/trajectory.ts";
 
 /**
  * Phase 6 chart projection: mirrors `src/core/charts.ts` semantics without
@@ -194,6 +197,258 @@ test("usage/predicate helpers distinguish absent counters from recorded ones", (
     request({ id: "a", usage: usage({ outputTokens: 1 }) }),
   ]);
   assert.equal(hasContextPoints(noContext), false);
+});
+
+/* ------------------------------------------- context usage summary (018 P1) */
+
+test("context usage summary is null when no request carries usage", () => {
+  assert.equal(buildContextUsageSummary([]), null);
+  assert.equal(
+    buildContextUsageSummary([request({ id: "a" }), request({ id: "b" })]),
+    null,
+  );
+
+  // An empty usage object still means storage reported a usage record.
+  const empty = buildContextUsageSummary([request({ id: "a", usage: usage() })]);
+  assert.notEqual(empty, null);
+  assert.equal(empty?.requestCountWithUsage, 1);
+  assert.equal(empty?.peakPromptTokens, null);
+  assert.equal(empty?.firstPromptTokens, null);
+  assert.equal(empty?.lastPromptTokens, null);
+  assert.equal(empty?.promptTokens, null);
+  assert.equal(empty?.cachedPromptTokens, null);
+  assert.equal(empty?.freshPromptTokens, null);
+  assert.equal(empty?.cacheHitRatio, null);
+  assert.equal(empty?.totalTokens, null);
+});
+
+test("context usage summary locates first, peak and last across one gap", () => {
+  const requests = [
+    request({
+      id: "d",
+      timestamp: 4,
+      modelId: "m1",
+      usage: usage({ promptTokens: 150 }),
+    }),
+    request({ id: "b", timestamp: 2 }),
+    request({
+      id: "a",
+      timestamp: 1,
+      modelId: "m1",
+      usage: usage({
+        promptTokens: 100,
+        outputTokens: 10,
+        totalTokens: 110,
+        cachedTokens: 20,
+        reasoningTokens: 4,
+      }),
+    }),
+    request({
+      id: "c",
+      timestamp: 3,
+      modelId: "m2",
+      usage: usage({
+        promptTokens: 400,
+        outputTokens: 50,
+        totalTokens: 450,
+        cachedTokens: 100,
+        reasoningTokens: 6,
+      }),
+    }),
+  ];
+
+  const summary = buildContextUsageSummary(requests);
+  assert.notEqual(summary, null);
+  assert.equal(summary?.requestCountWithUsage, 3);
+  assert.equal(summary?.peakPromptTokens, 400);
+  assert.equal(summary?.peakIndex, 3);
+  assert.equal(summary?.firstPromptTokens, 100);
+  assert.equal(summary?.firstIndex, 1);
+  assert.equal(summary?.lastPromptTokens, 150);
+  assert.equal(summary?.lastIndex, 4);
+  assert.equal(summary?.promptTokens, 650);
+  assert.equal(summary?.cachedPromptTokens, 120);
+  assert.equal(summary?.freshPromptTokens, 530);
+  assert.equal(summary?.outputTokens, 60);
+  assert.equal(summary?.reasoningTokens, 10);
+  assert.equal(summary?.totalTokens, 560);
+  assert.equal(summary?.cacheHitRatio, 120 / 650);
+
+  // Same guard and formula as the Overview ratio over the same totals.
+  assert.equal(
+    summary?.cacheHitRatio,
+    sessionCacheRatio({
+      promptTokens: 650,
+      outputTokens: 60,
+      totalTokens: 560,
+      cachedTokens: 120,
+      reasoningTokens: 10,
+    }),
+  );
+
+  // Deterministic: two calls produce deep-equal summaries.
+  assert.deepEqual(buildContextUsageSummary(requests), summary);
+});
+
+test("context usage summary floors fresh prompt at zero on cached > prompt", () => {
+  const summary = buildContextUsageSummary([
+    request({
+      id: "a",
+      timestamp: 1,
+      usage: usage({ promptTokens: 40, cachedTokens: 100 }),
+    }),
+  ]);
+
+  assert.equal(summary?.promptTokens, 40);
+  assert.equal(summary?.cachedPromptTokens, 100);
+  assert.equal(summary?.freshPromptTokens, 0, "fresh is floored, never negative");
+
+  const series = buildContextAddedSeries([
+    request({
+      id: "a",
+      timestamp: 1,
+      usage: usage({ promptTokens: 40, cachedTokens: 100 }),
+    }),
+  ]);
+  assert.equal(series[0]?.freshTokens, 0);
+});
+
+test("context usage summary keeps cachedPromptTokens null until it is reported", () => {
+  const unreported = buildContextUsageSummary([
+    request({ id: "a", timestamp: 1, usage: usage({ promptTokens: 100 }) }),
+    request({ id: "b", timestamp: 2, usage: usage({ promptTokens: 50 }) }),
+  ]);
+  assert.equal(unreported?.promptTokens, 150);
+  assert.equal(unreported?.cachedPromptTokens, null);
+  assert.equal(unreported?.freshPromptTokens, 150);
+  assert.equal(unreported?.cacheHitRatio, 0);
+
+  const reportedZero = buildContextUsageSummary([
+    request({ id: "a", timestamp: 1, usage: usage({ promptTokens: 100 }) }),
+    request({
+      id: "b",
+      timestamp: 2,
+      usage: usage({ promptTokens: 50, cachedTokens: 0 }),
+    }),
+  ]);
+  assert.equal(reportedZero?.cachedPromptTokens, 0, "a reported zero stays a real zero");
+});
+
+test("context usage summary yields a null ratio when prompt tokens total zero", () => {
+  const summary = buildContextUsageSummary([
+    request({
+      id: "a",
+      timestamp: 1,
+      usage: usage({ promptTokens: 0, cachedTokens: 0 }),
+    }),
+  ]);
+
+  assert.equal(summary?.promptTokens, 0);
+  assert.equal(summary?.cacheHitRatio, null);
+  assert.equal(
+    sessionCacheRatio({
+      promptTokens: 0,
+      outputTokens: 0,
+      totalTokens: 0,
+      cachedTokens: 0,
+      reasoningTokens: 0,
+    }),
+    null,
+  );
+});
+
+/* -------------------------------------------- context added series (018 P1) */
+
+test("context added series follows trajectory order and keeps null gaps", () => {
+  const requests = [
+    request({
+      id: "late",
+      timestamp: 30,
+      modelId: "m2",
+      usage: usage({ promptTokens: 400, cachedTokens: 100 }),
+    }),
+    request({ id: "gap", timestamp: 20, modelId: "m2" }),
+    request({
+      id: "early",
+      timestamp: 10,
+      modelId: "m1",
+      usage: usage({ promptTokens: 100, cachedTokens: 20 }),
+    }),
+    request({ id: "undated", modelId: "m3" }),
+  ];
+
+  const series = buildContextAddedSeries(requests);
+  assert.deepEqual(
+    series.map((point) => point.index),
+    [1, 2, 3, 4],
+  );
+  assert.deepEqual(
+    series.map((point) => point.modelId),
+    orderRequestsForTrajectory(requests).map((item) => item.modelId),
+  );
+  assert.deepEqual(series[0], {
+    index: 1,
+    modelId: "m1",
+    promptTokens: 100,
+    cachedTokens: 20,
+    freshTokens: 80,
+  });
+  assert.deepEqual(series[1], {
+    index: 2,
+    modelId: "m2",
+    promptTokens: null,
+    cachedTokens: null,
+    freshTokens: null,
+  });
+  assert.deepEqual(series[2], {
+    index: 3,
+    modelId: "m2",
+    promptTokens: 400,
+    cachedTokens: 100,
+    freshTokens: 300,
+  });
+  assert.deepEqual(series[3], {
+    index: 4,
+    modelId: "m3",
+    promptTokens: null,
+    cachedTokens: null,
+    freshTokens: null,
+  });
+
+  // When prompt and cached are both present, cached + fresh === prompt.
+  for (const point of series) {
+    if (point.promptTokens !== null && point.cachedTokens !== null) {
+      assert.equal((point.freshTokens ?? 0) + point.cachedTokens, point.promptTokens);
+    }
+  }
+
+  assert.deepEqual(buildContextAddedSeries(requests), series);
+});
+
+test("context added series treats non-finite counters as gaps, never zero", () => {
+  const series = buildContextAddedSeries([
+    request({
+      id: "a",
+      timestamp: 1,
+      usage: usage({ promptTokens: Number.NaN, cachedTokens: Number.POSITIVE_INFINITY }),
+    }),
+    request({
+      id: "b",
+      timestamp: 2,
+      usage: usage({ promptTokens: 50, cachedTokens: Number.NaN }),
+    }),
+  ]);
+
+  assert.deepEqual(series[0], {
+    index: 1,
+    modelId: "gpt-4o",
+    promptTokens: null,
+    cachedTokens: null,
+    freshTokens: null,
+  });
+  assert.equal(series[1]?.promptTokens, 50);
+  assert.equal(series[1]?.cachedTokens, null);
+  assert.equal(series[1]?.freshTokens, 50);
 });
 
 /* --------------------------------------------------------- component contract */

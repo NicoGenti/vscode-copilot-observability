@@ -50,6 +50,7 @@ import {
 import { ExportBar } from "./ExportBar.tsx";
 import { RequestContentSection } from "./RequestContent.tsx";
 import { SessionCharts } from "./SessionCharts.tsx";
+import { SessionContextPanel } from "./SessionContextPanel.tsx";
 import { Toast } from "./Toast.tsx";
 
 interface DetailState {
@@ -1187,6 +1188,7 @@ export function SessionTrajectory({
         </section>
       ) : null}
 
+      <SessionContextPanel session={session} requests={detail.requests} metrics={metrics} density={density} />
       <SessionCharts requests={detail.requests} />
 
       <RecommendationsPanel
