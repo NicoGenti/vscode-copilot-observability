@@ -38,6 +38,25 @@ export interface RawRequestSummary {
   usage?: RawSummaryUsage;
 }
 
+/** Token details nested under `result.usage.promptTokenDetails`. */
+export interface RawRequestUsageDetails {
+  /** Only `cached_tokens` is read by core; other keys stay unmodelled (DR-11). */
+  cached_tokens?: number;
+}
+
+/**
+ * `result.usage` block carried by Class B `.jsonl` request results.
+ *
+ * Additive and optional: a missing or drifted block yields `undefined` and no
+ * diagnostic (DR-11). `promptTokenDetails` is retained raw so an alternate
+ * shape degrades to "no cached tokens".
+ */
+export interface RawRequestUsage {
+  promptTokens?: number;
+  completionTokens?: number;
+  promptTokenDetails?: RawRequestUsageDetails;
+}
+
 /**
  * `result.timings` for a request.
  *
@@ -162,6 +181,12 @@ export interface RawTechnicalResponseEntry {
   kind: RawTechnicalResponseEntryKind;
   id?: string;
   value?: RawTextCarrier;
+  /**
+   * `mcpServersStarting` server ids (card 017 Phase 3). Entries are retained
+   * wholesale, so at runtime this may be any shape; core reads a string array
+   * only and skips anything else (DR-11).
+   */
+  didStartServerIds?: string[];
 }
 
 /** One `response[]` entry, one of the Phase 0-verified carriers. */
@@ -249,6 +274,8 @@ export interface RawRequestResult {
   /** Tolerant wait fallback; the real location is the request top level. */
   timeSpentWaiting?: number;
   metadata?: RawRequestMetadata;
+  /** Class B `.jsonl` result usage block (card 017 Phase 1). */
+  usage?: RawRequestUsage;
 }
 
 /** Model capability/pricing metadata at `inputState.selectedModel.metadata`. */
@@ -263,6 +290,8 @@ export interface RawModelMetadata {
 
 /** `inputState.selectedModel` for a request. */
 export interface RawSelectedModel {
+  /** Model identifier (card 017 Phase 1); core falls back to it when `modelId` is absent. */
+  identifier?: string;
   metadata?: RawModelMetadata;
 }
 
@@ -283,11 +312,23 @@ export interface RawMessage {
   text?: string;
 }
 
+/**
+ * `requests[].agent` — agent identity of a request (card 017 Phase 1).
+ *
+ * Only `id` is read structurally; `name` is a display string and is never
+ * surfaced by Phase 1 (nor ever into a structural field, DR-3).
+ */
+export interface RawRequestAgent {
+  id?: string;
+  name?: string;
+}
+
 /** One request object as stored inside a Class A snapshot's `requests[]`. */
 export interface RawSnapshotRequest {
   requestId?: string;
   timestamp?: number;
   modelId?: string;
+  agent?: RawRequestAgent;
   message?: RawMessage;
   response?: RawResponseEntry[];
   result?: RawRequestResult;
@@ -422,10 +463,22 @@ export interface RawRequestRow extends RawFileRef {
   elapsedMs?: number;
   /**
    * `requests[].promptTokenDetails` — captured raw because the census only
-   * proved the field name, not its inner shape. Core does not read it yet
-   * (Phase 2 token semantics stay on `result.metadata`/row counters).
+   * proved the field name, not its inner shape. Core reads only a numeric
+   * `cached_tokens` from it (card 017 Phase 1); any other shape degrades to
+   * `null` (DR-11).
    */
   promptTokenDetails?: Record<string, unknown>;
+  /**
+   * `requests[].agent.id` (card 017 Phase 1). Absence is not a diagnostic: the
+   * field is absent on Class A and on requests whose agent is only in
+   * `result.metadata.agentId`.
+   */
+  agentId?: string;
+  /**
+   * `inputState.selectedModel.identifier` (card 017 Phase 1). Absence is not a
+   * diagnostic; core uses it only as the `modelId` fallback.
+   */
+  selectedModelIdentifier?: string;
 }
 
 /**

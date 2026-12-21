@@ -2151,9 +2151,17 @@ function buildRequestRow(
   if (timestamp !== undefined) row.timestamp = timestamp;
   else diagnostics.push(missingField(file, "missing-request-field", "timestamp"));
 
+  // Card 017 M1: the model still renders from `inputState.selectedModel.identifier`
+  // when `requests[].modelId` is absent, so only diagnose when BOTH are missing.
+  const selectedModelRecord = asRecord(asRecord(request.inputState)?.selectedModel);
+  const selectedModelIdentifier =
+    selectedModelRecord === undefined ? undefined : stringField(selectedModelRecord, "identifier");
+
   const modelId = stringField(request, "modelId");
   if (modelId !== undefined) row.modelId = modelId;
-  else diagnostics.push(missingField(file, "missing-request-field", "modelId"));
+  else if (selectedModelIdentifier === undefined) {
+    diagnostics.push(missingField(file, "missing-request-field", "modelId"));
+  }
 
   const message = asRecord(request.message);
   if (message !== undefined) row.message = message as unknown as RawMessage;
@@ -2205,6 +2213,15 @@ function buildRequestRow(
 
   const inputState = asRecord(request.inputState);
   if (inputState !== undefined) row.inputState = inputState as unknown as RawInputState;
+
+  // Card 017 Phase 1: agent identity and model-identifier fallback. Absence is
+  // not a diagnostic (DR-11): Class A rows and older patches never carry them.
+  const agent = asRecord(request.agent);
+  if (agent !== undefined) {
+    const agentId = stringField(agent, "id");
+    if (agentId !== undefined) row.agentId = agentId;
+  }
+  if (selectedModelIdentifier !== undefined) row.selectedModelIdentifier = selectedModelIdentifier;
 
   return row;
 }
@@ -2308,10 +2325,13 @@ export type {
   RawModelMetadata,
   RawReasoningMetadata,
   RawReasoningResponseEntry,
+  RawRequestAgent,
   RawRequestMetadata,
   RawRequestResult,
   RawRequestSummary,
   RawRequestTimings,
+  RawRequestUsage,
+  RawRequestUsageDetails,
   RawResponseEntry,
   RawRoundThinking,
   RawSelectedModel,
