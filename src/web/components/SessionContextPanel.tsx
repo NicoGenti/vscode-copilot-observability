@@ -1,4 +1,4 @@
-import { useMemo, type CSSProperties, type ReactNode } from "react";
+import { useId, useMemo, useState, type CSSProperties, type ReactNode } from "react";
 import {
   Bar,
   BarChart,
@@ -20,6 +20,7 @@ import {
   buildContextRing,
   buildContextSplits,
   buildContextUsageSummary,
+  buildSubagentSummary,
   formatContextRingPercent,
   hasAnomalousCacheRatio,
   hasUsage,
@@ -60,6 +61,10 @@ export interface SessionContextPanelProps {
   requests: readonly RedactedRequest[];
   metrics: SessionMetrics | null;
   density: DetailDensity;
+  /** Resolved child sessions from the detail payload (card 019 Phase 2). */
+  children: readonly RedactedSession[];
+  /** Unresolved child reference count from the detail payload. */
+  unresolvedChildCount: number;
 }
 
 export function SessionContextPanel(props: SessionContextPanelProps) {
@@ -70,6 +75,8 @@ export function SessionContextPanel(props: SessionContextPanelProps) {
         requests={props.requests}
         metrics={props.metrics}
         density={props.density}
+        children={props.children}
+        unresolvedChildCount={props.unresolvedChildCount}
       />
     </section>
   );
@@ -80,6 +87,8 @@ function ContextUsageBody({
   requests,
   metrics,
   density,
+  children,
+  unresolvedChildCount,
 }: SessionContextPanelProps) {
   const usage = useMemo(() => hasUsage(requests), [requests]);
   const summary = useMemo(() => buildContextUsageSummary(requests), [requests]);
@@ -249,6 +258,8 @@ function ContextUsageBody({
           metrics={metrics}
           summary={summary}
           ratioLabel={ratioLabel}
+          children={children}
+          unresolvedChildCount={unresolvedChildCount}
         />
       ) : null}
     </div>
@@ -261,12 +272,16 @@ function ContextBreakdown({
   metrics,
   summary,
   ratioLabel,
+  children,
+  unresolvedChildCount,
 }: {
   session: RedactedSession;
   requests: readonly RedactedRequest[];
   metrics: SessionMetrics | null;
   summary: ContextUsageSummary | null;
   ratioLabel: string;
+  children: readonly RedactedSession[];
+  unresolvedChildCount: number;
 }) {
   return (
     <section
@@ -282,6 +297,8 @@ function ContextBreakdown({
         metrics={metrics}
         summary={summary}
         ratioLabel={ratioLabel}
+        children={children}
+        unresolvedChildCount={unresolvedChildCount}
       />
     </section>
   );
@@ -293,12 +310,16 @@ function ContextBreakdownContent({
   metrics,
   summary,
   ratioLabel,
+  children,
+  unresolvedChildCount,
 }: {
   session: RedactedSession;
   requests: readonly RedactedRequest[];
   metrics: SessionMetrics | null;
   summary: ContextUsageSummary | null;
   ratioLabel: string;
+  children: readonly RedactedSession[];
+  unresolvedChildCount: number;
 }) {
   const splits = useMemo(() => buildContextSplits(requests), [requests]);
   const agentIds = session.agentIds ?? [];
@@ -348,6 +369,12 @@ function ContextBreakdownContent({
 
   return (
     <>
+      <SessionSubagents
+        summary={summary}
+        children={children}
+        unresolvedChildCount={unresolvedChildCount}
+      />
+
       {summary !== null ? (
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
           <BreakdownCard label="Prompt" value={summary.promptTokens} hint="all input" />
@@ -463,6 +490,117 @@ function ContextBreakdownContent({
         </div>
       ) : null}
     </>
+  );
+}
+
+/**
+ * "Session" group row + expandable child-session list (card 019 Phase 2).
+ *
+ * Rows come from the already-loaded `detail.children` payload through
+ * `buildSubagentSummary` (ranked by `tokenTotal` desc, ties by id, capped at
+ * 12 with an honest hidden count). Titles are the payload's redacted display
+ * strings and render verbatim; no other free-form string is shown (DR-2).
+ */
+function SessionSubagents({
+  summary,
+  children,
+  unresolvedChildCount,
+}: {
+  summary: ContextUsageSummary | null;
+  children: readonly RedactedSession[];
+  unresolvedChildCount: number;
+}) {
+  const prefix = useId();
+  const [expanded, setExpanded] = useState(false);
+  const subagents = useMemo(
+    () => buildSubagentSummary(children, unresolvedChildCount),
+    [children, unresolvedChildCount],
+  );
+  const panelId = `${prefix}-subagents-panel`;
+  const titleId = `${prefix}-session-group-title`;
+
+  return (
+    <section className="metric-card space-y-2" aria-labelledby={titleId}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h5 id={titleId} className="text-xs font-semibold uppercase tracking-wide text-ink-muted">
+          Session
+        </h5>
+        <span className="text-xs text-ink-muted">
+          {subagents.linkedCount} linked ({subagents.unresolvedCount} unresolved)
+        </span>
+      </div>
+      <p className="text-xs text-ink-muted">
+        first {formatTokens(summary?.firstPromptTokens ?? null)} · peak{" "}
+        {formatTokens(summary?.peakPromptTokens ?? null)} · last{" "}
+        {formatTokens(summary?.lastPromptTokens ?? null)} ·{" "}
+        {summary?.requestCountWithUsage ?? 0} requests with usage
+      </p>
+      <button
+        type="button"
+        className="glass-button"
+        data-size="sm"
+        aria-expanded={expanded}
+        aria-controls={panelId}
+        onClick={() => setExpanded((open) => !open)}
+      >
+        <span aria-hidden="true">{expanded ? "▾" : "▸"}</span>
+        Subagents
+      </button>
+      {expanded ? (
+        <div
+          id={panelId}
+          role="region"
+          aria-label="Session subagents"
+          className="space-y-2 border-t border-hairline pt-2"
+        >
+          {subagents.rows.length === 0 ? (
+            subagents.totalCount === 0 ? (
+              <p className="text-sm text-ink-muted">
+                No linked subagent sessions were recorded.
+              </p>
+            ) : (
+              <p className="text-sm text-ink-muted">
+                {subagents.unresolvedCount} linked subagent references could not be resolved to sessions.
+              </p>
+            )
+          ) : (
+            <>
+              <ul className="space-y-1">
+                {subagents.rows.map((row) => (
+                  <li
+                    key={row.id}
+                    className="glass-raised flex flex-wrap items-center justify-between gap-2 p-2"
+                  >
+                    <span
+                      className="min-w-0 truncate text-xs font-medium text-ink-soft"
+                      title={row.title}
+                    >
+                      {row.title}
+                    </span>
+                    <span className="text-xs text-ink-muted">
+                      {formatCount(row.requestCount)} requests ·{" "}
+                      {formatTokens(row.tokenTotal)} tokens
+                    </span>
+                  </li>
+                ))}
+              </ul>
+              {subagents.hiddenCount > 0 ? (
+                <p className="text-xs text-ink-muted">
+                  Showing largest {formatCount(subagents.rows.length)} of{" "}
+                  {formatCount(subagents.totalCount)} · Show{" "}
+                  {formatCount(subagents.hiddenCount)} more
+                </p>
+              ) : null}
+              {subagents.unresolvedCount > 0 ? (
+                <p className="text-xs text-ink-muted">
+                  {subagents.unresolvedCount} linked subagent references could not be resolved to sessions.
+                </p>
+              ) : null}
+            </>
+          )}
+        </div>
+      ) : null}
+    </section>
   );
 }
 

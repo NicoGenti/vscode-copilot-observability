@@ -22,6 +22,7 @@
 
 import type {
   RedactedRequest,
+  RedactedSession,
   SessionMetrics,
   SessionTokenSeriesPoint,
   TokenUsage,
@@ -479,6 +480,83 @@ export function formatContextRingPercent(percent: number): string {
   const scaled = percent * 100;
   const rounded = Math.floor(scaled + 0.5 - 1e-9);
   return `${rounded}%`;
+}
+
+/* ------------------------------------------- session subagents (card 019 P2) */
+
+/** Max subagent rows rendered by the panel (largest-N cap, card 019 Phase 2). */
+export const SUBAGENT_ROW_CAP = 12;
+
+/** One ranked child-session row in the Session group disclosure. */
+export interface SubagentSummaryRow {
+  id: string;
+  /** Redacted display title, rendered verbatim (never re-redacted client-side). */
+  title: string;
+  tokenTotal: number | null;
+  requestCount: number;
+}
+
+/** Ranked subagent rows + honest linked/unresolved counts for the Session row. */
+export interface SubagentSummary {
+  /** Resolved child sessions in the payload (`children.length`). */
+  linkedCount: number;
+  /** Unresolved child references (`unresolvedChildCount`). */
+  unresolvedCount: number;
+  /** `linkedCount + unresolvedCount` (M in "largest N of M"). */
+  totalCount: number;
+  /** Linked children beyond the 12-row cap (`linkedCount - rows.length`). */
+  hiddenCount: number;
+  /** Largest 12 children by `tokenTotal` desc, ties by id code-unit asc. */
+  rows: SubagentSummaryRow[];
+}
+
+/**
+ * Project the payload's resolved children into a deterministic ranked summary.
+ *
+ * Ordering: `tokenTotal` descending (null totals sort last, never zero-filled);
+ * ties fall back to the child id code-unit order. The list is capped at
+ * {@link SUBAGENT_ROW_CAP} with `hiddenCount` carrying the omitted tail count.
+ */
+export function buildSubagentSummary(
+  children: readonly RedactedSession[],
+  unresolvedChildCount: number,
+): SubagentSummary {
+  const rows: SubagentSummaryRow[] = children
+    .map((child) => ({
+      id: child.id,
+      title: child.title,
+      tokenTotal: finiteOrNull(child.tokenTotal),
+      requestCount:
+        typeof child.requestCount === "number" && Number.isFinite(child.requestCount)
+          ? child.requestCount
+          : 0,
+    }))
+    .sort((left, right) => {
+      if (left.tokenTotal === null && right.tokenTotal === null) {
+        return compareText(left.id, right.id);
+      }
+      if (left.tokenTotal === null) return 1;
+      if (right.tokenTotal === null) return -1;
+      if (left.tokenTotal !== right.tokenTotal) return right.tokenTotal - left.tokenTotal;
+      return compareText(left.id, right.id);
+    });
+
+  const linkedCount = children.length;
+  const unresolvedCount =
+    typeof unresolvedChildCount === "number" &&
+    Number.isFinite(unresolvedChildCount) &&
+    unresolvedChildCount > 0
+      ? Math.trunc(unresolvedChildCount)
+      : 0;
+  const capped = rows.slice(0, SUBAGENT_ROW_CAP);
+
+  return {
+    linkedCount,
+    unresolvedCount,
+    totalCount: linkedCount + unresolvedCount,
+    hiddenCount: rows.length - capped.length,
+    rows: capped,
+  };
 }
 
 /**

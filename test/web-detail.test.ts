@@ -595,7 +595,7 @@ test("SessionTrajectory hosts the context-usage panel before the charts (018)", 
   assert.ok(hostStart < chartsStart, "panel must precede the charts");
   assert.ok(
     trajectory.includes(
-      "<SessionContextPanel session={session} requests={detail.requests} metrics={metrics} density={density} />",
+      "<SessionContextPanel session={session} requests={detail.requests} metrics={metrics} density={density} children={detail.children} unresolvedChildCount={detail.unresolvedChildCount} />",
     ),
     "host line must pass the loaded payload",
   );
@@ -631,6 +631,88 @@ test("Context usage ring renders % of input context with honest fallback (019 P1
     source.includes('label="Context limit"'),
     false,
     "the Context limit card label lands in Phase 5",
+  );
+});
+
+/* ------------------------------------------- session subagents (019 P2) */
+
+test("Session group row expands ranked subagent rows from payload children (019 P2)", async () => {
+  const source = await readFile(
+    join(WEB_ROOT, "components", "SessionContextPanel.tsx"),
+    "utf8",
+  );
+  const trajectory = await readFile(
+    join(WEB_ROOT, "components", "SessionTrajectory.tsx"),
+    "utf8",
+  );
+
+  const marker = "function SessionSubagents";
+  const start = source.indexOf(marker);
+  assert.notEqual(start, -1, "SessionSubagents sub-component missing");
+  const region = source.slice(start);
+  for (const needle of [
+    "buildSubagentSummary",
+    "aria-label=\"Session subagents\"",
+    "aria-expanded={expanded}",
+    "aria-controls={panelId}",
+    "subagents.linkedCount",
+    "subagents.unresolvedCount",
+    " linked (",
+    " unresolved)",
+    "No linked subagent sessions were recorded.",
+    "linked subagent references could not be resolved to sessions.",
+    "first ",
+    'peak{" "}',
+    'last{" "}',
+    "requests with usage",
+    "row.title",
+    "row.requestCount",
+    "row.tokenTotal",
+    "Show",
+    " more",
+  ]) {
+    assert.ok(region.includes(needle), `missing subagent contract ${needle}`);
+  }
+
+  // MEDIUM-2 branch pins: the empty sentence means 0 linked AND 0 unresolved;
+  // unresolved-only gets its own note; rows + unresolved appends the note.
+  const branchStart = region.indexOf('aria-label="Session subagents"');
+  assert.notEqual(branchStart, -1, "Session subagents region missing");
+  const branches = region.slice(branchStart);
+  const unresolvedNote = "linked subagent references could not be resolved to sessions.";
+  const totalZeroIndex = branches.indexOf("subagents.totalCount === 0 ? (");
+  const emptySentenceIndex = branches.indexOf("No linked subagent sessions were recorded.");
+  const firstElseIndex = branches.indexOf(") : (", emptySentenceIndex);
+  const firstNoteIndex = branches.indexOf(unresolvedNote);
+  const secondNoteIndex = branches.indexOf(unresolvedNote, firstNoteIndex + 1);
+  const listIndex = branches.indexOf('<ul className="space-y-1">');
+  const rowsUnresolvedGate = branches.lastIndexOf(
+    "subagents.unresolvedCount > 0 ? (",
+    secondNoteIndex,
+  );
+  assert.ok(totalZeroIndex !== -1 && totalZeroIndex < emptySentenceIndex);
+  assert.ok(emptySentenceIndex < firstElseIndex);
+  assert.ok(firstElseIndex < firstNoteIndex, "unresolved-only branch sits in the else of totalCount === 0");
+  assert.ok(firstNoteIndex < listIndex);
+  assert.ok(listIndex < secondNoteIndex, "row branch appends the unresolved note after the rows");
+  assert.equal(
+    branches.indexOf(unresolvedNote, secondNoteIndex + 1),
+    -1,
+    "exactly two unresolved-note branches (0-linked and rows-present)",
+  );
+  assert.ok(rowsUnresolvedGate > listIndex && rowsUnresolvedGate < secondNoteIndex);
+  assert.ok(
+    source.includes("buildSubagentSummary(children, unresolvedChildCount)"),
+    "panel derives rows from the already-loaded payload children",
+  );
+  // The Session row is an Advanced-only group row (no new label= pin in P2).
+  assert.equal(source.includes('label="Session"'), false);
+
+  assert.ok(
+    trajectory.includes(
+      "children={detail.children} unresolvedChildCount={detail.unresolvedChildCount}",
+    ),
+    "host line passes children/unresolvedChildCount from the detail payload",
   );
 });
 

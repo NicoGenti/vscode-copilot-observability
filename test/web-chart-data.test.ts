@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 
 import type {
   RedactedRequest,
+  RedactedSession,
   SessionMetrics,
   SessionTokenSeriesPoint,
   TokenUsage,
@@ -17,6 +18,7 @@ import {
   buildContextSplits,
   buildContextUsageSummary,
   buildSessionTokenSeries,
+  buildSubagentSummary,
   buildTokenDistributionSeries,
   contextLimitForPeak,
   formatContextRingPercent,
@@ -26,6 +28,7 @@ import {
   hasUsage,
   NO_CONTEXT_LIMIT_REASON,
   orderRequestsForTrajectory,
+  SUBAGENT_ROW_CAP,
 } from "../src/web/lib/chart-data.ts";
 import { sessionCacheRatio } from "../src/web/lib/trajectory.ts";
 
@@ -956,6 +959,112 @@ test("context ring percent text rounds half down to whole percent", () => {
   assert.equal(formatContextRingPercent(1.005), "100%");
   assert.equal(formatContextRingPercent(1.171875), "117%");
   assert.equal(formatContextRingPercent(Number.NaN), "—");
+});
+
+/* ------------------------------------------- session subagents (card 019 P2) */
+
+function childSession(
+  id: string,
+  tokenTotal: number | null,
+  requestCount = 1,
+  title = `Child ${id}`,
+): RedactedSession {
+  return {
+    id,
+    workspaceHash: "00000000000000000000000000000000",
+    projectPath: null,
+    title,
+    createdAt: null,
+    lastActivityAt: null,
+    initialLocation: null,
+    requesterUsername: null,
+    responderUsername: null,
+    requestCount,
+    modelIds: [],
+    hasTokenUsage: tokenTotal !== null,
+    tokenTotal,
+    originStore: null,
+    parentId: null,
+    childIds: [],
+    diagnostics: [],
+  };
+}
+
+test("subagent summary ranks children by tokenTotal desc then id code-unit", () => {
+  const summary = buildSubagentSummary(
+    [
+      childSession("child-b", 100, 2, "Beta"),
+      childSession("child-a", 500, 4, "Alpha"),
+      childSession("child-d", 500, 3, "Delta"),
+      childSession("child-c", 300, 1, "Gamma"),
+    ],
+    0,
+  );
+  assert.equal(summary.linkedCount, 4);
+  assert.equal(summary.unresolvedCount, 0);
+  assert.equal(summary.totalCount, 4);
+  assert.equal(summary.hiddenCount, 0);
+  assert.deepEqual(
+    summary.rows.map((row) => row.id),
+    ["child-a", "child-d", "child-c", "child-b"],
+    "ties by tokenTotal break by id ascending (code-unit)",
+  );
+  assert.deepEqual(summary.rows[0], {
+    id: "child-a",
+    title: "Alpha",
+    tokenTotal: 500,
+    requestCount: 4,
+  });
+});
+
+test("subagent summary sorts null tokenTotal last and keeps titles verbatim", () => {
+  const summary = buildSubagentSummary(
+    [
+      childSession("null-b", null, 0, "<synthetic child title>"),
+      childSession("positive", 10, 1, "Kept as-is"),
+      childSession("null-a", null, 0, "Another"),
+    ],
+    0,
+  );
+  assert.deepEqual(
+    summary.rows.map((row) => row.id),
+    ["positive", "null-a", "null-b"],
+  );
+  assert.equal(summary.rows[0]?.title, "Kept as-is");
+  assert.equal(summary.rows[2]?.tokenTotal, null);
+});
+
+test("subagent summary caps rows at 12 with honest hidden and total counts", () => {
+  assert.equal(SUBAGENT_ROW_CAP, 12);
+  const children = Array.from({ length: 15 }, (_, index) =>
+    childSession(`child-${String(index).padStart(2, "0")}`, (index + 1) * 100, index + 1),
+  );
+  const summary = buildSubagentSummary(children, 2);
+  assert.equal(summary.linkedCount, 15);
+  assert.equal(summary.unresolvedCount, 2);
+  assert.equal(summary.totalCount, 17, "M = children.length + unresolvedChildCount");
+  assert.equal(summary.rows.length, 12);
+  assert.equal(summary.hiddenCount, 3);
+  assert.equal(summary.rows[0]?.id, "child-14");
+  assert.equal(summary.rows[11]?.id, "child-03");
+  assert.deepEqual(buildSubagentSummary(children, 2), summary, "deterministic");
+});
+
+test("subagent summary renders the empty state counts without inventing rows", () => {
+  assert.deepEqual(buildSubagentSummary([], 0), {
+    linkedCount: 0,
+    unresolvedCount: 0,
+    totalCount: 0,
+    hiddenCount: 0,
+    rows: [],
+  });
+  assert.deepEqual(buildSubagentSummary([], 3), {
+    linkedCount: 0,
+    unresolvedCount: 3,
+    totalCount: 3,
+    hiddenCount: 0,
+    rows: [],
+  });
 });
 
 /* --------------------------------------------------------- component contract */

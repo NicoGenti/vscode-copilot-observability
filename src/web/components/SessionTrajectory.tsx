@@ -1069,7 +1069,7 @@ export function SessionTrajectory({
         </section>
       ) : null}
 
-      <SessionContextPanel session={session} requests={detail.requests} metrics={metrics} density={density} />
+      <SessionContextPanel session={session} requests={detail.requests} metrics={metrics} density={density} children={detail.children} unresolvedChildCount={detail.unresolvedChildCount} />
       <SessionCharts requests={detail.requests} />
 
       <RecommendationsPanel
