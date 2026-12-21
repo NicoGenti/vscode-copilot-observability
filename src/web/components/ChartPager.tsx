@@ -226,7 +226,7 @@ export function ChartPager({
                   width={34}
                 />
                 <Tooltip
-                  cursor={{ fill: "rgba(255, 255, 255, 0.04)" }}
+                  cursor={{ fill: "var(--glass-chart-grid)" }}
                   contentStyle={TOOLTIP_STYLE}
                   labelStyle={{ color: "var(--glass-text-primary)" }}
                   itemStyle={{ color: "var(--glass-accent-text)" }}

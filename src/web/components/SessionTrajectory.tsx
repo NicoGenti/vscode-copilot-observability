@@ -976,39 +976,39 @@ export function SessionTrajectory({
           aria-label="Session summary"
           className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4"
         >
-          <div className="glass-raised p-3">
+          <div className="metric-card">
             <p className="text-xs uppercase tracking-wide text-ink-muted">Requests</p>
             <p className="mt-1 text-xl font-semibold text-ink">{formatCount(session.requestCount)}</p>
           </div>
-          <div className="glass-raised p-3">
+          <div className="metric-card">
             <p className="text-xs uppercase tracking-wide text-ink-muted">Active days</p>
             <p className="mt-1 text-xl font-semibold text-ink">{formatCount(metrics?.activeDays ?? 0)}</p>
           </div>
-          <div className="glass-raised p-3">
+          <div className="metric-card">
             <p className="text-xs uppercase tracking-wide text-ink-muted">Median</p>
             <p className="mt-1 text-xl font-semibold text-ink">
               {formatDuration(metrics?.timing.totalElapsed.medianMs)}
             </p>
           </div>
-          <div className="glass-raised p-3">
+          <div className="metric-card">
             <p className="text-xs uppercase tracking-wide text-ink-muted">Votes</p>
             <p className="mt-1 text-xl font-semibold text-ink">
               {votes.up}↑ {votes.down}↓
             </p>
           </div>
-          <div className="glass-raised p-3">
+          <div className="metric-card">
             <p className="text-xs uppercase tracking-wide text-ink-muted">First request</p>
             <p className="mt-1 text-xl font-semibold text-ink">{formatTimestamp(firstAt)}</p>
           </div>
-          <div className="glass-raised p-3">
+          <div className="metric-card">
             <p className="text-xs uppercase tracking-wide text-ink-muted">Last request</p>
             <p className="mt-1 text-xl font-semibold text-ink">{formatTimestamp(lastAt)}</p>
           </div>
-          <div className="glass-raised p-3">
+          <div className="metric-card">
             <p className="text-xs uppercase tracking-wide text-ink-muted">p90 elapsed</p>
             <p className="mt-1 text-xl font-semibold text-ink">{formatDuration(p90Elapsed)}</p>
           </div>
-          <div className="glass-raised p-3">
+          <div className="metric-card">
             <p className="text-xs uppercase tracking-wide text-ink-muted">p90 wait</p>
             <p className="mt-1 text-xl font-semibold text-ink">{formatDuration(p90Wait)}</p>
           </div>

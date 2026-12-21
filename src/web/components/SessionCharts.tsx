@@ -163,7 +163,7 @@ export function SessionCharts({ requests }: SessionChartsProps) {
                 <p className="sr-only">{contextSummary}</p>
               </figure>
 
-              <figure className="space-y-2">
+              <figure className="context-strip">
                 <figcaption id={`${prefix}-tokens-title`} className="text-xs font-semibold uppercase tracking-wide text-ink-muted">
                   Token distribution
                 </figcaption>

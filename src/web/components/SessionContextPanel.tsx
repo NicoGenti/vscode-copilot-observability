@@ -111,7 +111,7 @@ function ContextUsageBody({
           <h3 className="text-sm font-semibold text-ink">Context usage</h3>
 
           <div className="flex flex-wrap items-center gap-4">
-            <div className="relative h-24 w-24 shrink-0">
+            <div className="context-ring relative h-24 w-24 shrink-0">
               <svg
                 viewBox="0 0 88 88"
                 className="h-24 w-24"
@@ -119,20 +119,18 @@ function ContextUsageBody({
                 aria-label={ringSummary}
               >
                 <circle
+                  className="context-ring-track"
                   cx="44"
                   cy="44"
                   r={RING_RADIUS}
-                  fill="none"
-                  stroke="var(--glass-chart-grid)"
                   strokeWidth="8"
                 />
                 {ringRatio !== null ? (
                   <circle
+                    className="context-ring-fill"
                     cx="44"
                     cy="44"
                     r={RING_RADIUS}
-                    fill="none"
-                    stroke="var(--glass-chart-bar)"
                     strokeWidth="8"
                     strokeLinecap="round"
                     strokeDasharray={`${ringDash.toFixed(2)} ${RING_CIRCUMFERENCE.toFixed(2)}`}
@@ -162,7 +160,7 @@ function ContextUsageBody({
             </div>
           </div>
 
-          <figure className="space-y-2">
+          <figure className="context-strip">
             <figcaption className="text-xs font-semibold uppercase tracking-wide text-ink-muted">
               Prompt per request (added over time)
             </figcaption>
@@ -470,7 +468,7 @@ function BreakdownCard({
   barTone?: "cached" | "fresh";
 }) {
   return (
-    <div className="glass-raised p-3">
+    <div className="metric-card">
       <p className="text-xs uppercase tracking-wide text-ink-muted">{label}</p>
       <p className="mt-1 text-xl font-semibold text-ink">{text ?? formatTokens(value)}</p>
       {hint !== undefined ? <p className="mt-1 text-xs text-ink-muted">{hint}</p> : null}
