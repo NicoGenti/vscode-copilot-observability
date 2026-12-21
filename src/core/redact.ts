@@ -67,6 +67,7 @@
 
 import { createHmac, randomBytes } from "node:crypto";
 
+import { structuralIdPattern } from "./ids.ts";
 import { computeMetrics } from "./metrics.ts";
 import { CORE_FORMAT_VERSION } from "./types.ts";
 import type {
@@ -169,18 +170,34 @@ const STRUCTURAL_STRING_KEYS = new Set([
   // Origin-store keys are structural vocabulary (`editor-chat`, `copilot-cli`,
   // …), never user content, so they pass the gate verbatim (card 004 Phase 1).
   "originStore",
+  // Session-type provenance is a closed enum (`stored` | `derived`), validated
+  // at the redactSession site like the other structural vocabularies.
+  "sessionTypeSource",
 ]);
 
 /**
  * Id-bearing structural keys that the DR-3 gate validates before emitting
- * verbatim: session/request ids and the session-graph ids. Model ids and
- * workspace hashes stay structural vocabulary (real model ids such as
- * `copilot/claude-sonnet-4` legitimately contain `/`), so they are not
- * constrained by the child-id shape.
+ * verbatim: session/request ids, the session-graph ids and the card 017 agent
+ * ids. Model ids and workspace hashes stay structural vocabulary (real model
+ * ids such as `copilot/claude-sonnet-4` legitimately contain `/`), so they are
+ * not constrained by the child-id shape.
  */
-const STRUCTURAL_ID_KEYS = new Set(["id", "sessionId", "requestId", "parentId", "childIds"]);
-
-const STRUCTURAL_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
+const STRUCTURAL_ID_KEYS = new Set([
+  "id",
+  "sessionId",
+  "requestId",
+  "parentId",
+  "childIds",
+  "agentId",
+  "agentIds",
+  "toolId",
+  "toolIds",
+  "mcpServerIds",
+  "serverId",
+  "sessionType",
+  "serviceSessionId",
+  "serviceSessionIds",
+]);
 
 /**
  * Scanner diagnostics are structural vocabulary (`missing or invalid field:
@@ -235,8 +252,33 @@ export function redactSession(session: Session): RedactedSession {
     hasTokenUsage: session.hasTokenUsage,
     tokenTotal: session.tokenTotal,
     originStore: session.originStore,
+    // Card 017 Phase 4: DR-3 id-gated session type literal + provenance passthrough.
+    sessionType:
+      session.sessionType === undefined || session.sessionType === null
+        ? null
+        : safeStructuralId(session.sessionType),
+    // Runtime enum check: a non-enum provenance cannot ride verbatim.
+    sessionTypeSource:
+      session.sessionTypeSource === "stored" || session.sessionTypeSource === "derived"
+        ? session.sessionTypeSource
+        : null,
     parentId: session.parentId === null ? null : safeStructuralId(session.parentId),
     childIds: session.childIds.map(safeStructuralId),
+    agentIds: (session.agentIds ?? []).map(safeStructuralId),
+    toolCallRoundCount: session.toolCallRoundCount ?? 0,
+    toolCallCount: session.toolCallCount ?? 0,
+    toolInvocationCount: session.toolInvocationCount ?? 0,
+    toolIds: (session.toolIds ?? []).map(safeStructuralId),
+    toolIdCount: session.toolIdCount ?? session.toolIds?.length ?? 0,
+    toolIdsTruncated: session.toolIdsTruncated ?? false,
+    mcpServerIds: (session.mcpServerIds ?? []).map(safeStructuralId),
+    mcpServerCount: session.mcpServerCount ?? session.mcpServerIds?.length ?? 0,
+    mcpServerIdsTruncated: session.mcpServerIdsTruncated ?? false,
+    mcpRequestCount: session.mcpRequestCount ?? 0,
+    serviceSessionIds: (session.serviceSessionIds ?? []).map(safeStructuralId),
+    serviceSessionIdCount:
+      session.serviceSessionIdCount ?? session.serviceSessionIds?.length ?? 0,
+    serviceSessionIdsTruncated: session.serviceSessionIdsTruncated ?? false,
     // Per-session diagnostics share the scan-bucket masking (summarizeScanDiagnostics).
     // Owner decision 2026-12-02: masked labels on the trajectory/detail panels are
     // the accepted trade-off vs the card-002 showProjectPaths posture (P8 memo).
@@ -270,6 +312,26 @@ export function redactRequest(request: Request): RedactedRequest {
             reasoningTokens: request.usage.reasoningTokens,
           },
     vote: request.vote,
+    // Card 017 Phase 1: structural agent id, explicit DR-3 passthrough (already
+    // id-rule safe from normalization; safeStructuralId is defence in depth).
+    agentId:
+      request.agentId === undefined || request.agentId === null
+        ? null
+        : safeStructuralId(request.agentId),
+    // Card 017 Phase 2: structural tool surface, explicit DR-3 passthrough.
+    toolCallRoundCount: request.toolCallRoundCount ?? 0,
+    toolCallCount: request.toolCallCount ?? 0,
+    toolInvocationCount: request.toolInvocationCount ?? 0,
+    toolIds: (request.toolIds ?? []).map(safeStructuralId),
+    toolIdCount: request.toolIdCount ?? request.toolIds?.length ?? 0,
+    toolIdsTruncated: request.toolIdsTruncated ?? false,
+    mcpServerIds: (request.mcpServerIds ?? []).map(safeStructuralId),
+    mcpServerCount: request.mcpServerCount ?? request.mcpServerIds?.length ?? 0,
+    mcpServerIdsTruncated: request.mcpServerIdsTruncated ?? false,
+    serviceSessionId:
+      request.serviceSessionId === undefined || request.serviceSessionId === null
+        ? null
+        : safeStructuralId(request.serviceSessionId),
     // Numeric per-model SUM vector (card 015 P1-2): structural identifiers and
     // counters only, so it needs no per-string redaction and cannot broaden the
     // gate. Absent when the request has a single model.
@@ -492,7 +554,7 @@ function sanitizeChild(
 
 /** Id-shape gate: a non-conforming id is replaced by a keyed id-hash. */
 function safeStructuralId(value: string): string {
-  return STRUCTURAL_ID_PATTERN.test(value) ? value : `id-${hash8(value)}`;
+  return structuralIdPattern.test(value) ? value : `id-${hash8(value)}`;
 }
 
 function redactByKey(key: string, value: string): string {

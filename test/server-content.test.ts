@@ -516,7 +516,7 @@ test("?content=1 returns bounded previews with exact totals and honest flags", a
 });
 
 test("the aggregate ?content=1 preview caps prompt parts and round tool calls", async () => {
-  const { body, text } = await fetchDetail("?content=1");
+  const { body } = await fetchDetail("?content=1");
   const bulk = findRequest(body, BULK_REQUEST);
   const content = bulk.content;
   assert.ok(content !== null && content !== undefined, "bulk request must carry a preview");
@@ -534,12 +534,15 @@ test("the aggregate ?content=1 preview caps prompt parts and round tool calls", 
   assert.equal(round.toolCallsTruncated, true);
 
   // Count + marker are on the wire; the hidden tail never rides the payload.
-  assert.ok(text.includes(`"promptPartCount":${BULK_PART_COUNT}`));
-  assert.ok(text.includes(`"promptPartsTruncated":true`));
-  assert.ok(text.includes(`"toolCallCount":${BULK_TOOL_CALL_COUNT}`));
-  assert.ok(text.includes(`"toolCallsTruncated":true`));
-  assert.equal(text.includes("tool_49"), true, "the last previewed call is present");
-  assert.equal(text.includes("tool_119"), false, "the capped tail is absent");
+  // Card 017 N2: scope the honesty-count assertions to the preview subtree too,
+  // so structural fields (e.g. `toolCallCount`) cannot satisfy them accidentally.
+  const previewText = JSON.stringify(content);
+  assert.ok(previewText.includes(`"promptPartCount":${BULK_PART_COUNT}`));
+  assert.ok(previewText.includes(`"promptPartsTruncated":true`));
+  assert.ok(previewText.includes(`"toolCallCount":${BULK_TOOL_CALL_COUNT}`));
+  assert.ok(previewText.includes(`"toolCallsTruncated":true`));
+  assert.equal(previewText.includes("tool_49"), true, "the last previewed call is present");
+  assert.equal(previewText.includes("tool_119"), false, "the capped preview tail is absent");
 });
 
 test("paged content sub-route advances the cursor and ends with hasMore false", async () => {

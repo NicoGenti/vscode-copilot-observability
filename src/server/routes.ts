@@ -888,6 +888,24 @@ function withoutContent(request: RedactedRequest): ContentlessRequest {
     waitMs: request.waitMs,
     usage: request.usage,
     vote: request.vote,
+    // Card 017 Phase 1: additive structural field carried on the gate-off row
+    // too; `content` stays omitted above.
+    agentId: request.agentId ?? null,
+    // Card 017 Phase 2: structural tool surface rides the gate-off row too.
+    toolCallRoundCount: request.toolCallRoundCount ?? 0,
+    toolCallCount: request.toolCallCount ?? 0,
+    toolInvocationCount: request.toolInvocationCount ?? 0,
+    toolIds: request.toolIds ?? [],
+    toolIdCount: request.toolIdCount ?? request.toolIds?.length ?? 0,
+    toolIdsTruncated: request.toolIdsTruncated ?? false,
+    // Card 017 Phase 3: MCP engagement rides the gate-off row too.
+    mcpServerIds: request.mcpServerIds ?? [],
+    mcpServerCount: request.mcpServerCount ?? request.mcpServerIds?.length ?? 0,
+    mcpServerIdsTruncated: request.mcpServerIdsTruncated ?? false,
+    serviceSessionId: request.serviceSessionId ?? null,
+    // Card 017 L1: card 015's per-model usage vector is structural and rides
+    // the gate-off detail row like `usage`; absent when the request has one model.
+    ...(request.usageByModel === undefined ? {} : { usageByModel: request.usageByModel }),
   };
 }
 
@@ -1186,7 +1204,9 @@ function handleSessionDetail(
   const metrics =
     normalizedSession === undefined
       ? null
-      : computeSessionMetrics(normalizedSession, context.normalized.requests);
+      : computeSessionMetrics(normalizedSession, context.normalized.requests, {
+          withUsageBreakdown: true,
+        });
 
   // Child/parent summaries come from the same `buildViewData` payload as the
   // list, so they pass the single redaction gate (DR-3) — no ad-hoc builders.

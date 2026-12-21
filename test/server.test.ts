@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
+import { createServer as createHttpServer } from "node:http";
 import { connect as netConnect } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
@@ -15,6 +16,7 @@ import {
   sessionProjectKey,
   STORE_KEYS,
   STORE_LABELS,
+  type NormalizedScan,
 } from "../src/core/index.ts";
 import {
   assertLoopbackHost,
@@ -22,7 +24,12 @@ import {
   startServer,
   type RunningServer,
 } from "../src/server/index.ts";
-import { projectGroupKey } from "../src/server/routes.ts";
+import {
+  createRequestHandler,
+  projectGroupKey,
+  SESSION_COOKIE_NAME,
+  signSessionToken,
+} from "../src/server/routes.ts";
 
 /**
  * Server API verification (card 002 Phase 4 plus the v1 surface).
@@ -136,7 +143,8 @@ const RAW_FIXTURE_STRINGS = [
   "<synthetic prompt",
   "<synthetic response",
   "<synthetic future",
-  "synthetic-agent",
+  // Card 017 Phase 1: `synthetic-agent` (`result.metadata.agentId`) is now a
+  // structural agent id in the payload and is no longer a forbidden string.
   "<generated location>",
   "<generated requester>",
   "<generated responder>",
@@ -150,8 +158,8 @@ const IDENTITY_FIXTURE_STRINGS = [
   "<synthetic location>",
   "<synthetic requester>",
   "<synthetic responder>",
-  "<synthetic future>",
-  "synthetic-agent",
+  "<synthetic future",
+  // Card 017 Phase 1: `synthetic-agent` is a structural agent id now.
   "<generated location>",
   "<generated requester>",
   "<generated responder>",
@@ -1283,7 +1291,10 @@ test("returns a redacted session trajectory with metrics, or 404", async () => {
   // no prompt/response/round/reasoning text (the strict pin restored from the
   // Phase 3 interim widening). The full carrier assertions live in
   // test/server-content.test.ts.
-  const detailBody = JSON.parse(detail.text) as { requests: Array<Record<string, unknown>> };
+  const detailBody = JSON.parse(detail.text) as {
+    session: { agentIds?: string[] };
+    requests: Array<Record<string, unknown>>;
+  };
   for (const request of detailBody.requests) {
     assert.equal(
       Object.prototype.hasOwnProperty.call(request, "content"),
@@ -1291,11 +1302,140 @@ test("returns a redacted session trajectory with metrics, or 404", async () => {
       "default detail must not expose a content field",
     );
   }
+  // Card 017 Phase 1: structural agent identity rides the gate-off payload too.
+  assert.deepEqual(detailBody.session.agentIds, ["synthetic-agent"]);
+  assert.equal(detailBody.requests[0]?.agentId, "synthetic-agent");
   assertNoRawFixtureStrings(detail.text);
 
   const missing = await request("/api/sessions/does-not-exist", { cookie: sessionCookie });
   assert.equal(missing.response.status, 404);
   assert.deepEqual(JSON.parse(missing.text), { error: "not_found" });
+});
+
+test("detail without ?content passes usageByModel through (card 017 L1)", async () => {
+  const sessionId = "0170a1a1-1111-4111-8111-111111111111";
+  const normalized: NormalizedScan = {
+    sessions: [
+      {
+        id: sessionId,
+        workspaceHash: "0170",
+        projectPath: null,
+        title: null,
+        createdAt: 1730000000000,
+        lastActivityAt: 1730000000000,
+        initialLocation: null,
+        requesterUsername: null,
+        responderUsername: null,
+        requestCount: 1,
+        modelIds: ["model-a", "model-b"],
+        hasTokenUsage: true,
+        tokenTotal: 30,
+        originStore: "editor-chat",
+        parentId: null,
+        childIds: [],
+        agentIds: [],
+        diagnostics: [],
+      },
+    ],
+    requests: [
+      {
+        id: "017-usage-vector",
+        sessionId,
+        timestamp: 1730000000000,
+        modelId: "model-a",
+        agentId: null,
+        timing: { firstProgressMs: null, totalElapsedMs: null },
+        waitMs: null,
+        usage: {
+          promptTokens: 10,
+          outputTokens: 20,
+          totalTokens: 30,
+          cachedTokens: null,
+          reasoningTokens: null,
+        },
+        usageByModel: [
+          {
+            modelId: "model-a",
+            usage: {
+              promptTokens: 4,
+              outputTokens: 6,
+              totalTokens: 10,
+              cachedTokens: null,
+              reasoningTokens: null,
+            },
+          },
+          {
+            modelId: "model-b",
+            usage: {
+              promptTokens: 6,
+              outputTokens: 14,
+              totalTokens: 20,
+              cachedTokens: null,
+              reasoningTokens: null,
+            },
+          },
+        ],
+        vote: null,
+        content: null,
+      },
+    ],
+    diagnostics: [],
+    stats: { filesScanned: 1, jsonlLines: 0, skipped: 0 },
+  };
+
+  const token = "card-017-usage-vector-token";
+  const handler = createRequestHandler({
+    token,
+    sessionSignature: signSessionToken(token),
+    uiDir: join(tmpdir(), "vscode-copilot-017-ui-does-not-exist"),
+    normalized,
+  });
+  const server = createHttpServer(handler);
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => resolve());
+  });
+  try {
+    const address = server.address();
+    assert.ok(typeof address === "object" && address !== null);
+    const response = await fetch(
+      new URL(`/api/sessions/${sessionId}`, `http://127.0.0.1:${address.port}`),
+      { headers: { cookie: `${SESSION_COOKIE_NAME}=${signSessionToken(token)}` } },
+    );
+    assert.equal(response.status, 200);
+    const body = (await response.json()) as { requests: Array<Record<string, unknown>> };
+    const request = body.requests[0];
+    assert.ok(request);
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(request, "content"),
+      false,
+      "gate-off detail row must not carry content",
+    );
+    assert.deepEqual(request.usageByModel, [
+      {
+        modelId: "model-a",
+        usage: {
+          promptTokens: 4,
+          outputTokens: 6,
+          totalTokens: 10,
+          cachedTokens: null,
+          reasoningTokens: null,
+        },
+      },
+      {
+        modelId: "model-b",
+        usage: {
+          promptTokens: 6,
+          outputTokens: 14,
+          totalTokens: 20,
+          cachedTokens: null,
+          reasoningTokens: null,
+        },
+      },
+    ]);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 });
 
 test("returns numeric aggregate metrics", async () => {

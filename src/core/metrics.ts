@@ -7,6 +7,7 @@
  * become NaN/Infinity.
  */
 
+import { structuralIdFor } from "./ids.ts";
 import { sessionProjectKey } from "./project.ts";
 import type {
   AggregateMetrics,
@@ -17,6 +18,7 @@ import type {
   Request,
   Session,
   SessionMetrics,
+  SessionMetricsOptions,
   SessionTokenSeriesPoint,
   SessionTokenTotal,
   TimingDistribution,
@@ -236,6 +238,7 @@ function requestInWindow(
 export function computeSessionMetrics(
   session: Pick<Session, "id" | "tokenTotal">,
   requests: readonly MetricsRequest[],
+  options: SessionMetricsOptions = {},
 ): SessionMetrics {
   const own = requests.filter((request) => request.sessionId === session.id);
   const daily = computeDaily(own);
@@ -261,7 +264,65 @@ export function computeSessionMetrics(
     activeDays: daily.length,
     firstRequestAt: timestamps.length > 0 ? Math.min(...timestamps) : null,
     lastRequestAt: timestamps.length > 0 ? Math.max(...timestamps) : null,
+    // L4 lazy: only the detail route opts in, so digest/guardrails/etc. pay nothing.
+    ...(options.withUsageBreakdown === true
+      ? {
+          toolUsage: computeToolUsage(own),
+          mcpServerUsage: computeMcpServerUsage(own),
+        }
+      : {}),
   };
+}
+
+/**
+ * Per-MCP-server request counts for the detail metrics (card 017 Phase 3).
+ *
+ * Same multiplicity rule as `computeToolUsage`: `requestCount` counts the
+ * requests whose unique `mcpServerIds` include the server id. Sorted by
+ * `serverId`.
+ */
+function computeMcpServerUsage(
+  requests: readonly MetricsRequest[],
+): Array<{ serverId: string; requestCount: number }> {
+  const counts = new Map<string, number>();
+  for (const request of requests) {
+    for (const serverId of request.mcpServerIds ?? []) {
+      // Defence in depth: a hand-built row cannot smuggle an un-gated id here.
+      const safeId = structuralIdFor("id", serverId);
+      counts.set(safeId, (counts.get(safeId) ?? 0) + 1);
+    }
+  }
+  return [...counts.entries()]
+    .sort(([left], [right]) => compareCodeUnit(left, right))
+    .map(([serverId, requestCount]) => ({ serverId, requestCount }));
+}
+
+/**
+ * Per-tool request counts for the detail metrics (card 017 Phase 2).
+ *
+ * `Request.toolIds` is a sorted unique list per request, so `requestCount`
+ * counts the requests that referenced the tool; per-call multiplicity is not
+ * retained by this structural union. Sorted ascending by `toolId`.
+ */
+function computeToolUsage(
+  requests: readonly MetricsRequest[],
+): Array<{ toolId: string; requestCount: number }> {
+  const counts = new Map<string, number>();
+  for (const request of requests) {
+    for (const toolId of request.toolIds ?? []) {
+      // Defence in depth: a hand-built row cannot smuggle an un-gated id here.
+      const safeId = structuralIdFor("id", toolId);
+      counts.set(safeId, (counts.get(safeId) ?? 0) + 1);
+    }
+  }
+  return [...counts.entries()]
+    .sort(([left], [right]) => compareCodeUnit(left, right))
+    .map(([toolId, requestCount]) => ({ toolId, requestCount }));
+}
+
+/** Code-unit order, matches the structural id lists (locale-independent). */
+function compareCodeUnit(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
 }
 
 /**

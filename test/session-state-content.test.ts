@@ -920,6 +920,7 @@ test("(vi) the sessions list stays flat with parentId/childIds (B tree deferred 
   });
   assert.equal(view.sessions.length, 3);
   const expectedKeys = [
+    "agentIds",
     "childIds",
     "createdAt",
     "diagnostics",
@@ -927,6 +928,10 @@ test("(vi) the sessions list stays flat with parentId/childIds (B tree deferred 
     "id",
     "initialLocation",
     "lastActivityAt",
+    "mcpRequestCount",
+    "mcpServerCount",
+    "mcpServerIds",
+    "mcpServerIdsTruncated",
     "modelIds",
     "originStore",
     "parentId",
@@ -934,8 +939,19 @@ test("(vi) the sessions list stays flat with parentId/childIds (B tree deferred 
     "requestCount",
     "requesterUsername",
     "responderUsername",
+    "serviceSessionIdCount",
+    "serviceSessionIds",
+    "serviceSessionIdsTruncated",
+    "sessionType",
+    "sessionTypeSource",
     "title",
     "tokenTotal",
+    "toolCallCount",
+    "toolCallRoundCount",
+    "toolIdCount",
+    "toolIds",
+    "toolIdsTruncated",
+    "toolInvocationCount",
     "workspaceHash",
   ];
   for (const row of view.sessions) {

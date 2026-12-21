@@ -213,6 +213,9 @@ export interface TokenUsage {
   reasoningTokens: number | null;
 }
 
+/** Provenance of a session-type classification (card 017 Phase 4). */
+export type SessionTypeSource = "stored" | "derived" | null;
+
 /** A normalized session. `title`/locations/usernames remain redactable. */
 export interface Session {
   id: string;
@@ -240,8 +243,58 @@ export interface Session {
    * whenever a store filter is active.
    */
   originStore: string | null;
+  /**
+   * Classified workbench session type (card 017 Phase 4): one of the 10
+   * observed literals, an id-safe stored literal, or `null`; with provenance
+   * `"stored" | "derived" | null`. The 2026-12-21 structure-only probe found
+   * no persisted carrier in chat snapshots/op-logs, so live values are derived
+   * (`local` for `editor-chat`, `agent-host-copilotcli` for the agent-host
+   * `copilotcli` provider) or `null`.
+   */
+  sessionType?: string | null;
+  sessionTypeSource?: SessionTypeSource;
   parentId: string | null;
   childIds: string[];
+  /**
+   * Distinct, sorted structural agent ids seen on this session's requests
+   * (card 017 Phase 1, DR-3 id rule). Optional for hand-built records;
+   * normalization always populates it (`[]` when no request has an agent).
+   */
+  agentIds?: string[];
+  /** Summed per-request tool-call counters across this session's requests (card 017 Phase 2). */
+  toolCallRoundCount?: number;
+  toolCallCount?: number;
+  toolInvocationCount?: number;
+  /**
+   * Union of per-request DR-3 id-safe `toolIds`, distinct and sorted, capped at
+   * `TOOL_ID_CAP`; `toolIdCount` is the TOTAL distinct count and
+   * `toolIdsTruncated` flags that the list was capped (house honesty markers).
+   */
+  toolIds?: string[];
+  toolIdCount?: number;
+  toolIdsTruncated?: boolean;
+  /**
+   * MCP engagement (card 017 Phase 3): union of id-safe `mcpServerIds` (capped
+   * at `MCP_ID_CAP`), total distinct `mcpServerCount`,
+   * `mcpServerIdsTruncated`, and `mcpRequestCount` (requests with a non-empty
+   * `mcpServerIds`).
+   *
+   * Contrast: `toolCallCount` = sum over requests; `mcpServerCount` = distinct-union size.
+   */
+  mcpServerIds?: string[];
+  mcpServerCount?: number;
+  mcpServerIdsTruncated?: boolean;
+  mcpRequestCount?: number;
+  /**
+   * Service linkage keys (card 017 Phase 5): union of non-null per-request
+   * `serviceSessionId`, distinct and sorted, capped at `SERVICE_ID_CAP`;
+   * `serviceSessionIdCount` is the total distinct count and
+   * `serviceSessionIdsTruncated` flags the cap. Structural link key only —
+   * never turned into a parent/child edge.
+   */
+  serviceSessionIds?: string[];
+  serviceSessionIdCount?: number;
+  serviceSessionIdsTruncated?: boolean;
   diagnostics: CoreDiagnostic[];
 }
 
@@ -255,6 +308,38 @@ export interface Request {
   waitMs: number | null;
   usage: TokenUsage | null;
   vote: number | null;
+  /**
+   * Agent identity for this request (card 017 Phase 1): `requests[].agent.id`,
+   * else `result.metadata.agentId`, gated through the DR-3 structural id rule
+   * (`STRUCTURAL_ID_PATTERN` verbatim, else `agent-<hash8>`); `null` when absent.
+   */
+  agentId?: string | null;
+  /**
+   * Structural tool-call surface (card 017 Phase 2): counts + id-safe unique
+   * tool ids only. `toolCalls[].id`, `arguments` and invocation messages are
+   * never read (DR-2); `null`/`0`/`[]` when the request carries no tools.
+   */
+  toolCallRoundCount?: number;
+  toolCallCount?: number;
+  toolInvocationCount?: number;
+  /** First `TOOL_ID_CAP` sorted distinct tool ids; `toolIdCount` is the total. */
+  toolIds?: string[];
+  toolIdCount?: number;
+  toolIdsTruncated?: boolean;
+  /**
+   * MCP server surface (card 017 Phase 3): capped sorted unique id-safe server
+   * ids from `mcpServersStarting.didStartServerIds`; `mcpServerCount` is the
+   * total distinct count (never capped) and `mcpServerIdsTruncated` flags the cap.
+   */
+  mcpServerIds?: string[];
+  mcpServerCount?: number;
+  mcpServerIdsTruncated?: boolean;
+  /**
+   * Service linkage key (card 017 Phase 5): `result.metadata.sessionId`, gated
+   * through the DR-3 id rule (`service-<hash8>` when non-conforming); `null`
+   * when absent or equal to the owning session id. Structural only.
+   */
+  serviceSessionId?: string | null;
   /**
    * Per-model token SUM when this request aggregates usage rows from more than
    * one model (card 015 P1-2). Absent means "use `modelId` + `usage`".
@@ -322,8 +407,30 @@ export interface RedactedSession {
   tokenTotal: number | null;
   /** Origin store key, or `null` when the session could not be tagged (DR-11). */
   originStore: string | null;
+  /** Classified session type + provenance (card 017 Phase 4, DR-3 passthrough). */
+  sessionType?: string | null;
+  sessionTypeSource?: SessionTypeSource;
   parentId: string | null;
   childIds: string[];
+  /** Distinct sorted structural agent ids (card 017 Phase 1, DR-3 passthrough). */
+  agentIds?: string[];
+  /** Summed request tool-call counters (card 017 Phase 2, structural passthrough). */
+  toolCallRoundCount?: number;
+  toolCallCount?: number;
+  toolInvocationCount?: number;
+  /** Capped union of request tool ids + honesty markers (DR-3 passthrough). */
+  toolIds?: string[];
+  toolIdCount?: number;
+  toolIdsTruncated?: boolean;
+  /** Capped MCP server union + honesty markers + `mcpRequestCount` (DR-3 passthrough). */
+  mcpServerIds?: string[];
+  mcpServerCount?: number;
+  mcpServerIdsTruncated?: boolean;
+  mcpRequestCount?: number;
+  /** Capped service-linkage union + honesty markers (card 017 Phase 5, DR-3). */
+  serviceSessionIds?: string[];
+  serviceSessionIdCount?: number;
+  serviceSessionIdsTruncated?: boolean;
   diagnostics: CoreDiagnostic[];
 }
 
@@ -340,6 +447,21 @@ export interface RedactedRequest {
   waitMs: number | null;
   usage: TokenUsage | null;
   vote: number | null;
+  /** Structural agent id (card 017 Phase 1, DR-3 passthrough); `null` when absent. */
+  agentId?: string | null;
+  /** Structural tool-call counts and id-safe tool ids (card 017 Phase 2, DR-3). */
+  toolCallRoundCount?: number;
+  toolCallCount?: number;
+  toolInvocationCount?: number;
+  toolIds?: string[];
+  toolIdCount?: number;
+  toolIdsTruncated?: boolean;
+  /** MCP server surface (card 017 Phase 3, DR-3 passthrough): capped ids + honest counts. */
+  mcpServerIds?: string[];
+  mcpServerCount?: number;
+  mcpServerIdsTruncated?: boolean;
+  /** Service linkage key (card 017 Phase 5, DR-3 passthrough); `null` when absent/owner. */
+  serviceSessionId?: string | null;
   /**
    * Per-model token SUM for a request that aggregated several models (card 015
    * P1-2). Numeric passthrough through the same DR-3 gate; absent means the
@@ -472,6 +594,25 @@ export interface SessionMetrics {
   activeDays: number;
   firstRequestAt: number | null;
   lastRequestAt: number | null;
+  /**
+   * Opt-in per-tool request counts for the detail metrics (card 017 Phase 2),
+   * sorted by `toolId`. `requestCount` counts the requests whose unique `toolIds`
+   * include the tool (per-call multiplicity is not retained by the union). Only
+   * present when `computeSessionMetrics` is called with `{ withUsageBreakdown: true }`.
+   */
+  toolUsage?: Array<{ toolId: string; requestCount: number }>;
+  /**
+   * Opt-in per-MCP-server request counts (card 017 Phase 3), sorted by
+   * `serverId`; `requestCount` counts requests whose unique `mcpServerIds`
+   * include the server. Emitted by the same detail-route opt-in as `toolUsage`.
+   */
+  mcpServerUsage?: Array<{ serverId: string; requestCount: number }>;
+}
+
+/** Options for `computeSessionMetrics` (card 017 Phase 2 L4). */
+export interface SessionMetricsOptions {
+  /** Compute `toolUsage` and `mcpServerUsage` (only the session-detail route opts in). */
+  withUsageBreakdown?: boolean;
 }
 
 /** Per-session token roll-up for list columns and chart series. */

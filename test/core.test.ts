@@ -1311,12 +1311,20 @@ test("runs end-to-end on the committed fixtures without leaking fixture strings"
         "<synthetic requester",
         "<synthetic responder",
         "<synthetic future",
-        "synthetic-agent",
       ]) {
         assert.equal(output.includes(forbidden), false, `export leaked ${forbidden}`);
       }
+      // Card 017 Phase 1: `result.metadata.agentId` is a structural agent id
+      // now (exposed through the DR-3 id rule), so `synthetic-agent` is no
+      // longer a forbidden free-form string in the JSON view.
       // Titles are short user labels and now pass verbatim (2026-11-27).
     }
+    // N1: pin the intended JSON behavior instead of only permitting it.
+    assert.equal(
+      outputs[0]?.includes("synthetic-agent-b"),
+      true,
+      "the JSON export carries the Class B request agentId",
+    );
     // Card 009 Phase 3: request content is retained for the display surface, so
     // JSON carries prompt/response text by default. The Markdown/HTML report
     // exporters still render metric sections only (content sections are Phase 6).
@@ -1997,10 +2005,12 @@ test("census-shaped Class B rows yield numeric Tokens and Wait end to end", asyn
       "<synthetic census location",
       "<synthetic census requester",
       "<synthetic census responder",
-      "synthetic-agent-census",
     ]) {
       assert.equal(serialized.includes(forbidden), false, `view leaked ${forbidden}`);
     }
+    // Card 017 Phase 1: `synthetic-agent-census` is the request's structural
+    // `agentId` (from `result.metadata.agentId`), so it is expected in the view.
+    assert.equal(serialized.includes("synthetic-agent-census"), true);
   } finally {
     await rm(tempRoot, { recursive: true, force: true });
   }

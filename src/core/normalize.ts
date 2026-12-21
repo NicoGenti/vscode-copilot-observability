@@ -34,6 +34,7 @@ import type {
   StoreKey,
 } from "../adapter/types.ts";
 
+import { hash8, structuralIdFor, structuralIdPattern } from "./ids.ts";
 import { asRedactable, asRequestContent } from "./types.ts";
 import type {
   CoreDiagnostic,
@@ -55,11 +56,25 @@ import type {
 const UNKNOWN_MODEL = "unknown-model";
 
 /**
- * DR-3 amended: structural ids are emitted verbatim only while id-shaped. A
- * non-conforming storage id is replaced by a deterministic id-hash inside
- * normalization, so it can never reach `redactSession`, an export or the API.
+ * Structural carrier cap for `toolIds` lists (card 017 Phase 2 M1): the first
+ * 64 sorted ids ride, while `toolIdCount` (total distinct) and
+ * `toolIdsTruncated` keep the exact size visible — the house honesty-marker
+ * pattern of the content preview (`promptPartCount`/`promptPartsTruncated`).
+ * Counts (`toolCallCount` etc.) are never dropped by this cap.
  */
-const STRUCTURAL_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
+const TOOL_ID_CAP = 64;
+
+/**
+ * Structural carrier cap for `mcpServerIds` lists (card 017 Phase 3): same
+ * house honesty-marker pattern as `TOOL_ID_CAP`; counts are never capped.
+ */
+const MCP_ID_CAP = 64;
+
+/**
+ * Structural carrier cap for `serviceSessionIds` lists (card 017 Phase 5):
+ * same house honesty-marker pattern as the tool/MCP families.
+ */
+const SERVICE_ID_CAP = 64;
 
 /** Store-qualified prefix for a session row read from a SQLite store. */
 const STORE_SESSION_PREFIX = "cli-";
@@ -83,6 +98,14 @@ interface SessionAccumulator {
   title: Redactable | null;
   titleSource: StorageClass | null;
   originStore: StoreKey | null;
+  /**
+   * Session-type inputs (card 017 Phase 4). No persisted carrier was verified
+   * by the 2026-12-21 structure-only probe, so `storedSessionType` is only
+   * populated by a synthetic core pin; `provider`/`hostType` come from store rows.
+   */
+  storedSessionType: string | null;
+  provider: string | null;
+  hostType: string | null;
   creationDate: number | null;
   lastMessageDate: number | null;
   initialLocation: Redactable | null;
@@ -97,6 +120,14 @@ interface RequestAccumulator {
   groupKey: string;
   timestamp: number | null;
   modelId: string | null;
+  /** DR-3 id-safe agent id, or `null` when neither source carried one. */
+  agentId: string | null;
+  /** Tool-call surface fields; `null` members mean "no row supplied this yet". */
+  toolSignals: ToolSignalFields;
+  /** MCP surface slot; null means "no row supplied ids yet". */
+  mcpSignals: McpSignalFields;
+  /** Raw `result.metadata.sessionId`, gated at materialization (Phase 5). */
+  serviceSessionIdRaw: string | null;
   timing: RequestTiming;
   waitMs: number | null;
   usage: TokenUsage | null;
@@ -162,6 +193,11 @@ export function normalizeScan(
     const accumulator = sessions.get(key) ?? createSessionAccumulator(key, raw);
     mergeSessionAccumulator(accumulator, raw);
     accumulator.qualifiedId = qualifiedId;
+    // Card 017 Phase 4 derived inputs: the provider/hostType columns already
+    // read by the adapter's store scans (first non-empty wins). `hostType` is
+    // collected for a future verified mapping; unmapped by design today.
+    if (accumulator.provider === null) accumulator.provider = nonEmpty(record.provider);
+    if (accumulator.hostType === null) accumulator.hostType = nonEmpty(record.hostType);
     for (const sdkSessionId of sdkSessionIds) {
       accumulator.sdkSessionIds.add(sdkSessionId);
       for (const alias of idAliases(sdkSessionId)) {
@@ -260,6 +296,10 @@ export function normalizeScan(
 
   const materializedRequests: Request[] = [];
   const requestsBySessionKey = new Map<string, Request[]>();
+  // Session tool/MCP unions are computed from the pre-cap accumulator sets so
+  // the session totals stay exact even when a request list is capped.
+  const sessionToolIdsByKey = new Map<string, Set<string>>();
+  const sessionMcpIdsByKey = new Map<string, Set<string>>();
   for (const accumulator of requests.values()) {
     if (virtualTurns?.suppressedSessionKeys.has(accumulator.sessionKey) === true) continue;
     const sessionId =
@@ -269,6 +309,18 @@ export function normalizeScan(
     const bucket = requestsBySessionKey.get(accumulator.sessionKey);
     if (bucket === undefined) requestsBySessionKey.set(accumulator.sessionKey, [request]);
     else bucket.push(request);
+    const fullToolIds = accumulator.toolSignals.toolIds ?? [];
+    if (fullToolIds.length > 0) {
+      const union = sessionToolIdsByKey.get(accumulator.sessionKey) ?? new Set<string>();
+      for (const toolId of fullToolIds) union.add(toolId);
+      sessionToolIdsByKey.set(accumulator.sessionKey, union);
+    }
+    const fullMcpIds = accumulator.mcpSignals.mcpServerIds ?? [];
+    if (fullMcpIds.length > 0) {
+      const union = sessionMcpIdsByKey.get(accumulator.sessionKey) ?? new Set<string>();
+      for (const serverId of fullMcpIds) union.add(serverId);
+      sessionMcpIdsByKey.set(accumulator.sessionKey, union);
+    }
   }
   if (virtualTurns !== undefined) {
     for (const [sessionKey, virtualRequests] of virtualTurns.requestsBySessionKey) {
@@ -292,6 +344,8 @@ export function normalizeScan(
         diagnostics,
         projectPaths.get(key) ?? null,
         links,
+        sessionToolIdsByKey.get(key) ?? new Set<string>(),
+        sessionMcpIdsByKey.get(key) ?? new Set<string>(),
       ),
     );
   }
@@ -320,12 +374,12 @@ function sessionKeyFor(raw: RawSession): string {
 function sessionIdFor(accumulator: SessionAccumulator, key: string): string {
   const candidate =
     accumulator.qualifiedId ?? accumulator.sessionId ?? `session-${hash8(key)}`;
-  return STRUCTURAL_ID_PATTERN.test(candidate) ? candidate : `session-${hash8(key)}`;
+  return structuralIdPattern.test(candidate) ? candidate : `session-${hash8(key)}`;
 }
 
 /** Final request id, gated to the structural-id shape. */
 function requestIdFor(accumulator: RequestAccumulator): string {
-  if (accumulator.requestId !== null && STRUCTURAL_ID_PATTERN.test(accumulator.requestId)) {
+  if (accumulator.requestId !== null && structuralIdPattern.test(accumulator.requestId)) {
     return accumulator.requestId;
   }
   return `request-${hash8(accumulator.groupKey)}`;
@@ -563,6 +617,9 @@ function createSessionAccumulator(key: string, raw: RawSession): SessionAccumula
     title: null,
     titleSource: null,
     originStore: storeKeyOrNull(raw.originStore),
+    storedSessionType: rawSessionTypeHint(raw),
+    provider: null,
+    hostType: null,
     creationDate: finiteOrNull(raw.creationDate),
     lastMessageDate: finiteOrNull(raw.lastMessageDate),
     initialLocation: null,
@@ -577,6 +634,9 @@ function mergeSessionAccumulator(accumulator: SessionAccumulator, raw: RawSessio
   // Origin tagging is read-time metadata: the first tagged record wins and an
   // untagged record never clears a tagged one.
   if (accumulator.originStore === null) accumulator.originStore = storeKeyOrNull(raw.originStore);
+  if (accumulator.storedSessionType === null) {
+    accumulator.storedSessionType = rawSessionTypeHint(raw);
+  }
 
   const title = nonEmpty(raw.customTitle);
   if (title !== null) {
@@ -620,7 +680,11 @@ function createRequestAccumulator(
     requestId: nonEmpty(row.requestId),
     groupKey,
     timestamp: finiteOrNull(row.timestamp),
-    modelId: nonEmpty(row.modelId),
+    modelId: modelIdFromRow(row),
+    agentId: agentIdFromRow(row),
+    toolSignals: extractToolSignals(row),
+    mcpSignals: extractMcpSignals(row),
+    serviceSessionIdRaw: nonEmpty(row.result?.metadata?.sessionId),
     timing: {
       firstProgressMs: finiteOrNull(row.result?.timings?.firstProgress),
       totalElapsedMs: totalElapsed(row),
@@ -643,7 +707,13 @@ function mergeRequestAccumulator(
   usage: TokenUsage | null,
 ): void {
   if (accumulator.timestamp === null) accumulator.timestamp = finiteOrNull(row.timestamp);
-  if (accumulator.modelId === null) accumulator.modelId = nonEmpty(row.modelId);
+  if (accumulator.modelId === null) accumulator.modelId = modelIdFromRow(row);
+  if (accumulator.agentId === null) accumulator.agentId = agentIdFromRow(row);
+  accumulator.toolSignals = mergeToolSignals(accumulator.toolSignals, extractToolSignals(row));
+  accumulator.mcpSignals = mergeMcpSignals(accumulator.mcpSignals, extractMcpSignals(row));
+  if (accumulator.serviceSessionIdRaw === null) {
+    accumulator.serviceSessionIdRaw = nonEmpty(row.result?.metadata?.sessionId);
+  }
 
   if (accumulator.timing.firstProgressMs === null) {
     accumulator.timing.firstProgressMs = finiteOrNull(row.result?.timings?.firstProgress);
@@ -726,11 +796,31 @@ function totalElapsed(row: RawRequestRow): number | null {
 }
 
 function materializeRequest(accumulator: RequestAccumulator, sessionId: string): Request {
+  const toolIds = capToolIds(accumulator.toolSignals.toolIds ?? []);
+  const mcpIds = capMcpIds(accumulator.mcpSignals.mcpServerIds ?? []);
+  const rawServiceId = accumulator.serviceSessionIdRaw;
+  // Card 017 Phase 5: the service key is id-rule safe and null when it equals
+  // the owning session id; it never becomes a parent/child edge.
+  const serviceSessionId =
+    rawServiceId === null || rawServiceId === sessionId
+      ? null
+      : structuralIdFor("service", rawServiceId);
   return {
     id: requestIdFor(accumulator),
     sessionId,
     timestamp: accumulator.timestamp,
     modelId: accumulator.modelId ?? UNKNOWN_MODEL,
+    agentId: accumulator.agentId,
+    toolCallRoundCount: accumulator.toolSignals.toolCallRoundCount ?? 0,
+    toolCallCount: accumulator.toolSignals.toolCallCount ?? 0,
+    toolInvocationCount: accumulator.toolSignals.toolInvocationCount ?? 0,
+    toolIds: toolIds.toolIds,
+    toolIdCount: toolIds.toolIdCount,
+    toolIdsTruncated: toolIds.toolIdsTruncated,
+    mcpServerIds: mcpIds.mcpServerIds,
+    mcpServerCount: mcpIds.mcpServerIdCount,
+    mcpServerIdsTruncated: mcpIds.mcpServerIdsTruncated,
+    serviceSessionId,
     timing: {
       firstProgressMs: accumulator.timing.firstProgressMs,
       totalElapsedMs: accumulator.timing.totalElapsedMs,
@@ -1097,6 +1187,18 @@ function virtualTurnRequest(
     waitMs: wait,
     usage,
     vote: null,
+    // Store-derived virtual turns carry no workbench agent identity or chat tools.
+    agentId: null,
+    toolCallRoundCount: 0,
+    toolCallCount: 0,
+    toolInvocationCount: 0,
+    toolIds: [],
+    toolIdCount: 0,
+    toolIdsTruncated: false,
+    mcpServerIds: [],
+    mcpServerCount: 0,
+    mcpServerIdsTruncated: false,
+    serviceSessionId: null,
     ...(usageByModel === undefined ? {} : { usageByModel }),
     content,
   };
@@ -1457,6 +1559,8 @@ function materializeSession(
   diagnostics: readonly CoreDiagnostic[],
   projectPath: string | null,
   links: SessionLinks,
+  toolIdUniverse: ReadonlySet<string>,
+  mcpIdUniverse: ReadonlySet<string>,
 ): Session {
   const requestTimestamps = sessionRequests
     .map((request) => request.timestamp)
@@ -1466,6 +1570,14 @@ function materializeSession(
   const childIds = [
     ...new Set([...(resolvedChildren ?? []), ...(unresolvedChildren ?? [])]),
   ].sort();
+  const cappedToolIds = capToolIds([...toolIdUniverse]);
+  const cappedMcpIds = capMcpIds([...mcpIdUniverse]);
+  const cappedServiceIds = capServiceIds(
+    sessionRequests
+      .map((request) => request.serviceSessionId)
+      .filter((serviceSessionId): serviceSessionId is string => typeof serviceSessionId === "string"),
+  );
+  const sessionType = classifySessionType(accumulator);
 
   return {
     id,
@@ -1495,12 +1607,371 @@ function materializeSession(
     ]
       .filter((modelId) => modelId !== UNKNOWN_MODEL)
       .sort(),
+    agentIds: [
+      ...new Set(
+        sessionRequests
+          .map((request) => request.agentId)
+          .filter((agentId): agentId is string => typeof agentId === "string"),
+      ),
+    ].sort(),
+    toolCallRoundCount: sessionRequests.reduce(
+      (total, request) => total + (request.toolCallRoundCount ?? 0),
+      0,
+    ),
+    toolCallCount: sessionRequests.reduce(
+      (total, request) => total + (request.toolCallCount ?? 0),
+      0,
+    ),
+    toolInvocationCount: sessionRequests.reduce(
+      (total, request) => total + (request.toolInvocationCount ?? 0),
+      0,
+    ),
+    toolIds: cappedToolIds.toolIds,
+    toolIdCount: cappedToolIds.toolIdCount,
+    toolIdsTruncated: cappedToolIds.toolIdsTruncated,
+    mcpServerIds: cappedMcpIds.mcpServerIds,
+    mcpServerCount: cappedMcpIds.mcpServerIdCount,
+    mcpServerIdsTruncated: cappedMcpIds.mcpServerIdsTruncated,
+    mcpRequestCount: sessionRequests.filter(
+      (request) => (request.mcpServerCount ?? request.mcpServerIds?.length ?? 0) > 0,
+    ).length,
+    serviceSessionIds: cappedServiceIds.serviceSessionIds,
+    serviceSessionIdCount: cappedServiceIds.serviceSessionIdCount,
+    serviceSessionIdsTruncated: cappedServiceIds.serviceSessionIdsTruncated,
     hasTokenUsage: sessionRequests.some((request) => request.usage !== null),
     tokenTotal: computeTokenTotal(sessionRequests),
     originStore: accumulator.originStore,
+    sessionType: sessionType.sessionType,
+    sessionTypeSource: sessionType.sessionTypeSource,
     parentId: links.parentOf.get(id) ?? null,
     childIds,
     diagnostics: diagnostics.filter((diagnostic) => accumulator.files.has(diagnostic.file)),
+  };
+}
+
+/**
+ * Model identity source (card 017 Phase 1): `requests[].modelId`, else
+ * `inputState.selectedModel.identifier`. The adapter surfaces the identifier as
+ * `row.selectedModelIdentifier`; the raw `inputState` read is a tolerant
+ * secondary for hand-built rows that predate that field (DR-11).
+ *
+ * The two sources share ONE slot by design: rows merge first-non-null by replay
+ * order, so an identifier on an earlier row may shadow an explicit `modelId` on
+ * a later row of the same requestId (kind-2 rows precede reconstructed/kind-1
+ * rows). Do NOT split the slot into separate fields to "fix" this (L2).
+ */
+function modelIdFromRow(row: RawRequestRow): string | null {
+  return (
+    nonEmpty(row.modelId) ??
+    nonEmpty(row.selectedModelIdentifier) ??
+    nonEmpty(row.inputState?.selectedModel?.identifier)
+  );
+}
+
+/**
+ * Agent identity source (card 017 Phase 1): `requests[].agent.id` (adapter
+ * `row.agentId`), else `result.metadata.agentId`, through the DR-3 id rule.
+ */
+function agentIdFromRow(row: RawRequestRow): string | null {
+  return agentIdFor(nonEmpty(row.agentId) ?? nonEmpty(row.result?.metadata?.agentId));
+}
+
+/**
+ * DR-3 id rule for agent ids: emitted verbatim only while id-shaped, else a
+ * deterministic `agent-<hash8>` placeholder (mirrors `child-<hash8>`).
+ */
+function agentIdFor(value: string | null): string | null {
+  if (value === null) return null;
+  return structuralIdFor("agent", value);
+}
+
+/**
+ * The 10 observed workbench session-type literals (card 017). Only stored
+ * literals are matched against this set; derived values are produced by
+ * {@link classifySessionType} from verified mappings.
+ */
+const OBSERVED_SESSION_TYPES: ReadonlySet<string> = new Set([
+  "local",
+  "copilotcli",
+  "copilot-cloud-agent",
+  "cloud-automation-run",
+  "cloud-sandbox",
+  "openai-codex",
+  "copilot-growth",
+  "agent-host-copilotcli",
+  "agent-host-claude",
+  "agent-host-codex",
+]);
+
+/**
+ * Verified agent-host provider → session-type mapping (card 017 Phase 4).
+ *
+ * `scanAgentHostStore()` filters rows to `provider.toLowerCase() === "copilotcli"`
+ * (all other providers are dropped before a RawStoreSession exists), so
+ * `copilotcli` is the only provider value that can reach this classifier today;
+ * any other value stays unknown (`null`, never invented). The `hostType`
+ * columns read from the copilot-chat/cli stores carry values not verified as
+ * session-type literals, so they are not mapped.
+ */
+const AGENT_HOST_PROVIDER_SESSION_TYPES: ReadonlyMap<string, string> = new Map([
+  ["copilotcli", "agent-host-copilotcli"],
+]);
+
+/**
+ * Defensive read of an optional stored session-type hint. The 2026-12-21
+ * structure-only probe found NO persisted carrier in chat snapshots, `.jsonl`
+ * kind-0 roots, `emptyWindowChatSessions`, or chatSessions sub-directory
+ * segments; the adapter therefore never assigns this, and live values are
+ * derived-only. Stored provenance is unreachable on live data (the adapter
+ * writes no carrier); only synthetic tests produce it. Kept typed-tolerant so
+ * a future verified carrier or a synthetic core pin flows through the same
+ * id-safe classification.
+ */
+function rawSessionTypeHint(raw: RawSession): string | null {
+  const candidate = (raw as RawSession & { sessionType?: unknown }).sessionType;
+  return typeof candidate === "string" && candidate.length > 0 ? candidate : null;
+}
+
+/**
+ * DR-3 id rule for stored session-type literals: the 10 observed literals stay
+ * verbatim; an unknown literal stays verbatim only while id-shaped, else a
+ * deterministic `type-<hash8>` placeholder. Never throws.
+ */
+function normaliseSessionTypeLiteral(value: string): string {
+  if (OBSERVED_SESSION_TYPES.has(value)) return value;
+  return structuralIdFor("type", value);
+}
+
+/**
+ * Classify a session's workbench type + provenance (card 017 Phase 4):
+ * - stored: only from a verified persisted carrier (none today; probe NONE);
+ * - derived: `local` for `editor-chat` sessions — inferred from the store's
+ *   role as the workbench's local type (observed role, NOT a verified mapping:
+ *   the probe found no persisted carrier, so this is labeled `derived`);
+ *   `agent-host-copilotcli` for agent-host store rows whose provider maps;
+ * - `null`: everything else (unknown literal/mapping never invented).
+ */
+function classifySessionType(accumulator: SessionAccumulator): {
+  sessionType: string | null;
+  sessionTypeSource: "stored" | "derived" | null;
+} {
+  if (accumulator.storedSessionType !== null) {
+    return {
+      sessionType: normaliseSessionTypeLiteral(accumulator.storedSessionType),
+      sessionTypeSource: "stored",
+    };
+  }
+  if (accumulator.originStore === "editor-chat") {
+    return { sessionType: "local", sessionTypeSource: "derived" };
+  }
+  if (accumulator.originStore === "agent-host" && accumulator.provider !== null) {
+    const mapped = AGENT_HOST_PROVIDER_SESSION_TYPES.get(accumulator.provider.toLowerCase());
+    if (mapped !== undefined) {
+      return { sessionType: mapped, sessionTypeSource: "derived" };
+    }
+  }
+  return { sessionType: null, sessionTypeSource: null };
+}
+
+/** Structural tool-call surface slots for one request accumulator. */
+interface ToolSignalFields {
+  toolCallRoundCount: number | null;
+  toolCallCount: number | null;
+  toolInvocationCount: number | null;
+  toolIds: string[] | null;
+}
+
+/**
+ * First-non-null per slot (same merge discipline as the Phase 1 slots): the
+ * FIRST row's view wins wholesale — no union, no sum. Two rows of one request
+ * carrying different tool sets keep the earlier (kind-2) set only.
+ */
+function mergeToolSignals(existing: ToolSignalFields, incoming: ToolSignalFields): ToolSignalFields {
+  return {
+    toolCallRoundCount: existing.toolCallRoundCount ?? incoming.toolCallRoundCount,
+    toolCallCount: existing.toolCallCount ?? incoming.toolCallCount,
+    toolInvocationCount: existing.toolInvocationCount ?? incoming.toolInvocationCount,
+    toolIds: existing.toolIds ?? incoming.toolIds,
+  };
+}
+
+/**
+ * DR-3 id rule for tool identifiers: verbatim only while id-shaped, else a
+ * deterministic `tool-<hash8>` placeholder.
+ */
+function toolIdFor(value: string): string {
+  return structuralIdFor("tool", value);
+}
+
+/** Shared structural id-list cap: first `cap` sorted unique ids + honest total. */
+function capIdList(
+  ids: readonly string[],
+  cap: number,
+): { ids: string[]; idCount: number; truncated: boolean } {
+  const sorted = [...new Set(ids)].sort();
+  return {
+    ids: sorted.slice(0, cap),
+    idCount: sorted.length,
+    truncated: sorted.length > cap,
+  };
+}
+
+/** Apply the `TOOL_ID_CAP` cap and its honesty markers to a tool-id list. */
+function capToolIds(ids: readonly string[]): {
+  toolIds: string[];
+  toolIdCount: number;
+  toolIdsTruncated: boolean;
+} {
+  const capped = capIdList(ids, TOOL_ID_CAP);
+  return {
+    toolIds: capped.ids,
+    toolIdCount: capped.idCount,
+    toolIdsTruncated: capped.truncated,
+  };
+}
+
+/** Apply the `SERVICE_ID_CAP` cap and its honesty markers to a service-id list. */
+function capServiceIds(ids: readonly string[]): {
+  serviceSessionIds: string[];
+  serviceSessionIdCount: number;
+  serviceSessionIdsTruncated: boolean;
+} {
+  const capped = capIdList(ids, SERVICE_ID_CAP);
+  return {
+    serviceSessionIds: capped.ids,
+    serviceSessionIdCount: capped.idCount,
+    serviceSessionIdsTruncated: capped.truncated,
+  };
+}
+
+/** Apply the `MCP_ID_CAP` cap and its honesty markers to an MCP server-id list. */
+function capMcpIds(ids: readonly string[]): {
+  mcpServerIds: string[];
+  mcpServerIdCount: number;
+  mcpServerIdsTruncated: boolean;
+} {
+  const capped = capIdList(ids, MCP_ID_CAP);
+  return {
+    mcpServerIds: capped.ids,
+    mcpServerIdCount: capped.idCount,
+    mcpServerIdsTruncated: capped.truncated,
+  };
+}
+
+/** MCP server-id slots for one request accumulator. */
+interface McpSignalFields {
+  mcpServerIds: string[] | null;
+}
+
+/**
+ * First-non-null per slot (same house rule as `mergeToolSignals`): the FIRST
+ * row's view wins wholesale — no union, no sum.
+ */
+function mergeMcpSignals(
+  existing: McpSignalFields,
+  incoming: McpSignalFields,
+): McpSignalFields {
+  return { mcpServerIds: existing.mcpServerIds ?? incoming.mcpServerIds };
+}
+
+/**
+ * DR-3 id rule for MCP server ids: verbatim only while id-shaped, else a
+ * deterministic `mcp-<hash8>` placeholder.
+ */
+function mcpServerIdFor(value: string): string {
+  return structuralIdFor("mcp", value);
+}
+
+/**
+ * Pure MCP engagement surface for one raw request row (card 017 Phase 3).
+ *
+ * Reads ONLY `mcpServersStarting` response entries' `didStartServerIds` string
+ * items: a missing, non-array or non-string value is skipped without a
+ * diagnostic (DR-11). Every other entry key (e.g. `serverName`, URLs,
+ * `toolCallId`) is never read (DR-2), and `null` means "no ids on this row" so
+ * rows merge first-non-null.
+ */
+function extractMcpSignals(row: RawRequestRow): McpSignalFields {
+  const entries = Array.isArray(row.response) ? row.response : null;
+  if (entries === null) return { mcpServerIds: null };
+  const collected: string[] = [];
+  for (const entry of entries) {
+    if (typeof entry !== "object" || entry === null) continue;
+    const candidate = entry as { kind?: unknown; didStartServerIds?: unknown };
+    if (candidate.kind !== "mcpServersStarting") continue;
+    if (!Array.isArray(candidate.didStartServerIds)) continue;
+    for (const rawId of candidate.didStartServerIds) {
+      if (typeof rawId !== "string" || rawId.length === 0) continue;
+      collected.push(mcpServerIdFor(rawId));
+    }
+  }
+  return {
+    mcpServerIds: collected.length > 0 ? [...new Set(collected)].sort() : null,
+  };
+}
+
+/**
+ * Pure structural tool-call surface for one raw request row (card 017 Phase 2).
+ *
+ * Counts + id-rule-safe identifiers only (DR-2): a tool is identified by
+ * `toolCalls[].name` and `toolInvocationSerialized.toolId`. The per-call `id`
+ * handle is NOT collected, and `arguments`, `invocationMessage`,
+ * `pastTenseMessage` and round `response` never enter these fields. `null`
+ * slots mean the row carried no such source, so rows merge first-non-null.
+ *
+ * Counts are raw carrier lengths: a drifted/non-object entry still counts
+ * toward the enclosing length (`toolCallRounds.length`, `toolCalls.length`, and
+ * every `toolInvocationSerialized` entry). Ids are collected only from object
+ * entries carrying a usable name/toolId, so a malformed call yields a count
+ * with no id. `toolCallCount` and `toolInvocationCount` are ALTERNATIVE
+ * records of the same events (rounds vs serialized invocations) and must NEVER
+ * be summed together.
+ */
+function extractToolSignals(row: RawRequestRow): ToolSignalFields {
+  const roundsSource = row.result?.metadata?.toolCallRounds;
+  const rounds = Array.isArray(roundsSource) ? roundsSource : null;
+  let toolCallRoundCount: number | null = null;
+  let toolCallCount: number | null = null;
+  const collectedIds: string[] = [];
+
+  if (rounds !== null) {
+    toolCallRoundCount = rounds.length;
+    toolCallCount = 0;
+    for (const round of rounds) {
+      if (typeof round !== "object" || round === null) continue;
+      const calls = Array.isArray(round.toolCalls) ? round.toolCalls : [];
+      toolCallCount += calls.length;
+      for (const call of calls) {
+        if (typeof call !== "object" || call === null) continue;
+        const name = nonEmpty(call.name);
+        if (name !== null) collectedIds.push(toolIdFor(name));
+      }
+    }
+  }
+
+  const responseSource = row.response;
+  const entries = Array.isArray(responseSource) ? responseSource : null;
+  let toolInvocationCount: number | null = null;
+  if (entries !== null) {
+    let invocationCount = 0;
+    for (const entry of entries) {
+      if (typeof entry !== "object" || entry === null) continue;
+      const candidate = entry as { kind?: unknown; toolId?: unknown };
+      if (candidate.kind !== "toolInvocationSerialized") continue;
+      invocationCount += 1;
+      const toolId = typeof candidate.toolId === "string" ? nonEmpty(candidate.toolId) : null;
+      if (toolId !== null) collectedIds.push(toolIdFor(toolId));
+    }
+    toolInvocationCount = invocationCount;
+  }
+
+  const hasSource = rounds !== null || entries !== null;
+  return {
+    toolCallRoundCount,
+    toolCallCount,
+    toolInvocationCount,
+    toolIds:
+      hasSource && collectedIds.length > 0 ? [...new Set(collectedIds)].sort() : null,
   };
 }
 
@@ -1514,9 +1985,10 @@ function compareRequests(left: Request, right: Request): number {
 
 /**
  * Token usage exists only in Class B request metadata and, per the 2026-11-26
- * census, also directly on the request row (`promptTokens`/`completionTokens`).
- * The direct fields win over `summaries[]`, which are summed only for the
- * counters they carry.
+ * census, also directly on the request row (`promptTokens`/`completionTokens`)
+ * and in the `.jsonl` `result.usage` block (`promptTokens`/`completionTokens`).
+ * Precedence is unchanged and extended in place: metadata > row counters >
+ * `result.usage` > `summaries[]` (summed only for the counters they carry).
  */
 function extractUsage(row: RawRequestRow): TokenUsage | null {
   const metadata = row.result?.metadata;
@@ -1529,16 +2001,33 @@ function extractUsage(row: RawRequestRow): TokenUsage | null {
   const outputFromMetadata = finiteOrNull(metadata?.outputTokens);
   const promptFromRow = finiteOrNull(row.promptTokens);
   const outputFromRow = finiteOrNull(row.outputTokens) ?? finiteOrNull(row.completionTokens);
+  const resultUsage = row.result?.usage;
+  const promptFromResultUsage = finiteOrNull(resultUsage?.promptTokens);
+  const outputFromResultUsage = finiteOrNull(resultUsage?.completionTokens);
 
   const prompt =
-    promptFromMetadata ?? promptFromRow ?? sumPresent(usageBlocks.map((u) => finiteOrNull(u.prompt_tokens)));
+    promptFromMetadata ??
+    promptFromRow ??
+    promptFromResultUsage ??
+    sumPresent(usageBlocks.map((u) => finiteOrNull(u.prompt_tokens)));
   const output =
     outputFromMetadata ??
     outputFromRow ??
+    outputFromResultUsage ??
     sumPresent(usageBlocks.map((u) => finiteOrNull(u.completion_tokens)));
-  const cached = sumPresent(
-    usageBlocks.map((u) => finiteOrNull(u.prompt_tokens_details?.cached_tokens)),
-  );
+  // Cached tokens follow the same ladder: the row-level `promptTokenDetails`
+  // (row-counter rank) wins over `result.usage.promptTokenDetails`, which wins
+  // over the `summaries[]` sum. `cached_tokens` is the assumed spelling, but the
+  // row-level VS Code shape may use camelCase `cachedTokens` (unverified, Phase 5
+  // probe); both spellings are read, snake first. `result.usage.totalTokens` is
+  // deliberately left unread (no verified source); any other shape degrades to
+  // `null` (DR-11).
+  const cachedFromRow = cachedTokensFrom(row.promptTokenDetails);
+  const cachedFromResultUsage = cachedTokensFrom(resultUsage?.promptTokenDetails);
+  const cached =
+    cachedFromRow ??
+    cachedFromResultUsage ??
+    sumPresent(usageBlocks.map((u) => finiteOrNull(u.prompt_tokens_details?.cached_tokens)));
   const reasoning = sumPresent(
     usageBlocks.map((u) => finiteOrNull(u.completion_tokens_details?.reasoning_tokens)),
   );
@@ -1557,6 +2046,17 @@ function extractUsage(row: RawRequestRow): TokenUsage | null {
     cachedTokens: cached,
     reasoningTokens: reasoning,
   };
+}
+
+/**
+ * Numeric cached-token count from a `promptTokenDetails` record: `cached_tokens`
+ * first, then camelCase `cachedTokens` (M2 tolerance; assumed spelling pending
+ * the Phase 5 probe).
+ */
+function cachedTokensFrom(
+  details: { cached_tokens?: unknown; cachedTokens?: unknown } | undefined,
+): number | null {
+  return finiteOrNull(details?.cached_tokens) ?? finiteOrNull(details?.cachedTokens);
 }
 
 function mergeUsage(existing: TokenUsage | null, incoming: TokenUsage | null): TokenUsage | null {
@@ -1700,7 +2200,7 @@ function computeSessionLinks(
     // DR-3 amended: an unresolved reference is kept only when id-shaped; a
     // non-conforming storage string becomes a deterministic id-hash, so no
     // arbitrary string can pass the redaction gate verbatim.
-    const safeChildId = STRUCTURAL_ID_PATTERN.test(childId) ? childId : `child-${hash8(childId)}`;
+    const safeChildId = structuralIdFor("child", childId);
     const children = links.unresolvedOf.get(parentId) ?? new Set<string>();
     if (children.has(safeChildId)) return;
     children.add(safeChildId);
@@ -2010,6 +2510,4 @@ function maxIso(left: string | undefined, right: string | undefined): string | u
   return left >= right ? left : right;
 }
 
-function hash8(value: string): string {
-  return createHash("sha256").update(value, "utf8").digest("hex").slice(0, 8);
-}
+
