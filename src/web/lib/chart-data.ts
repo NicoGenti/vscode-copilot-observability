@@ -20,7 +20,12 @@
  * `GET /api/sessions/:id` payload, so the charts never issue their own fetch.
  */
 
-import type { RedactedRequest, SessionTokenSeriesPoint, TokenUsage } from "./apiTypes.ts";
+import type {
+  RedactedRequest,
+  SessionMetrics,
+  SessionTokenSeriesPoint,
+  TokenUsage,
+} from "./apiTypes.ts";
 
 /** Plain shape Recharts accepts; values are numbers, labels or explicit gaps. */
 export type ChartPoint = { [key: string]: number | string | null };
@@ -80,13 +85,51 @@ export interface ContextUsageSummary {
   promptTokens: number | null;
   /** `null` only when no usage-bearing request reported a cached counter. */
   cachedPromptTokens: number | null;
-  /** `max(0, promptTokens - cachedPromptTokens)`, floored at zero, or `null`. */
+  /**
+   * Sum of per-request `max(0, promptTokens - (cachedTokens ?? 0))`, floored
+   * per request so the three cards reconcile (`cached + fresh = prompt` on
+   * non-anomalous rows), or `null` when no request recorded a prompt.
+   */
   freshPromptTokens: number | null;
-  /** Same guard as the Overview `cacheHitRatio`: `null` at zero/absent prompt. */
+  /** Builder diagnostic only — the UI ratio comes from sessionCacheRatio(metrics.usage). */
   cacheHitRatio: number | null;
   outputTokens: number | null;
   reasoningTokens: number | null;
   totalTokens: number | null;
+}
+
+/**
+ * One row of the per-model / per-agent context split (card 018 Phase 2).
+ *
+ * `requestCount` counts every request in the group; `requestsWithUsage` counts
+ * the usage-bearing ones. Every token counter sums only reported values and
+ * stays `null` when no request in the group reported it.
+ */
+export interface ContextSplitRow {
+  /** Raw model id (`"unknown"` for an empty id) or agent id (`null` = no agent). */
+  key: string | null;
+  requestCount: number;
+  requestsWithUsage: number;
+  promptTokens: number | null;
+  cachedTokens: number | null;
+  outputTokens: number | null;
+  totalTokens: number | null;
+}
+
+/** A model split row always carries a string key (`"unknown"` fallback). */
+export interface ContextModelSplitRow extends ContextSplitRow {
+  key: string;
+}
+
+/** An agent split row carries `null` for the single `(no agent)` group. */
+export interface ContextAgentSplitRow extends ContextSplitRow {
+  key: string | null;
+}
+
+/** Per-model and per-agent context splits over the request rows. */
+export interface ContextSplits {
+  models: ContextModelSplitRow[];
+  agents: ContextAgentSplitRow[];
 }
 
 /**
@@ -170,8 +213,9 @@ export function buildContextAddedSeries(
  * Returns `null` when no request carries usage at all. Peak/first/last locate
  * the recorded prompt counters in trajectory order (a gap is skipped, its index
  * preserved); `cachedPromptTokens` stays `null` until a request reports it, and
- * `freshPromptTokens` is floored at zero so an anomalous `cached > prompt` row
- * shows zero fresh tokens instead of a negative.
+ * `freshPromptTokens` sums the per-request `max(0, prompt - cached)` values so
+ * an anomalous `cached > prompt` row contributes zero fresh tokens (never a
+ * negative) without hiding another row's fresh prompt.
  */
 export function buildContextUsageSummary(
   requests: readonly RedactedRequest[],
@@ -188,6 +232,7 @@ export function buildContextUsageSummary(
 
   const promptValues: (number | null)[] = [];
   const cachedValues: (number | null)[] = [];
+  const freshValues: (number | null)[] = [];
   const outputValues: (number | null)[] = [];
   const reasoningValues: (number | null)[] = [];
   const totalValues: (number | null)[] = [];
@@ -198,6 +243,7 @@ export function buildContextUsageSummary(
     requestCountWithUsage += 1;
     const index = position + 1;
     const promptTokens = finiteOrNull(usage.promptTokens);
+    const cachedTokens = finiteOrNull(usage.cachedTokens);
     if (promptTokens !== null) {
       if (peakPromptTokens === null || promptTokens > peakPromptTokens) {
         peakPromptTokens = promptTokens;
@@ -211,7 +257,10 @@ export function buildContextUsageSummary(
       lastIndex = index;
     }
     promptValues.push(promptTokens);
-    cachedValues.push(finiteOrNull(usage.cachedTokens));
+    cachedValues.push(cachedTokens);
+    freshValues.push(
+      promptTokens === null ? null : Math.max(0, promptTokens - (cachedTokens ?? 0)),
+    );
     outputValues.push(finiteOrNull(usage.outputTokens));
     reasoningValues.push(finiteOrNull(usage.reasoningTokens));
     totalValues.push(contextRequestTotal(usage));
@@ -219,8 +268,7 @@ export function buildContextUsageSummary(
 
   const promptTokens = sumReported(promptValues);
   const cachedPromptTokens = sumReported(cachedValues);
-  const freshPromptTokens =
-    promptTokens === null ? null : Math.max(0, promptTokens - (cachedPromptTokens ?? 0));
+  const freshPromptTokens = sumReported(freshValues);
 
   return {
     requestCountWithUsage,
@@ -238,6 +286,77 @@ export function buildContextUsageSummary(
     reasoningTokens: sumReported(reasoningValues),
     totalTokens: sumReported(totalValues),
   };
+}
+
+/**
+ * Group requests into per-model and per-agent context splits.
+ *
+ * Grouping mirrors `modelTokenBreakdown`: raw `modelId` keys with an empty id
+ * mapped to `"unknown"`, rows sorted by code-unit key order, and rows whose
+ * prompt/cached counters are all `null` dropped. Agents use the structural
+ * `agentId`; requests without one form a single `null`-key `(no agent)` row,
+ * emitted only when a usage-bearing request lacks it. A counter no request in
+ * the group reported stays `null`.
+ */
+export function buildContextSplits(requests: readonly RedactedRequest[]): ContextSplits {
+  const models = buildSplitRows(requests, (request): string =>
+    request.modelId.length === 0 ? "unknown" : request.modelId,
+  );
+  const agents = buildSplitRows(requests, (request): string | null => request.agentId ?? null);
+  return { models, agents };
+}
+
+function buildSplitRows<K extends string | null>(
+  requests: readonly RedactedRequest[],
+  keyFor: (request: RedactedRequest) => K,
+): Array<Omit<ContextSplitRow, "key"> & { key: K }> {
+  const groups = new Map<K, RedactedRequest[]>();
+  for (const request of requests) {
+    const key = keyFor(request);
+    const existing = groups.get(key);
+    if (existing === undefined) {
+      groups.set(key, [request]);
+    } else {
+      existing.push(request);
+    }
+  }
+
+  const rows: Array<Omit<ContextSplitRow, "key"> & { key: K }> = [];
+  for (const [key, group] of groups) {
+    const usages = group
+      .map((request) => request.usage)
+      .filter((usage): usage is TokenUsage => usage !== null);
+    if (key === null && usages.length === 0) continue;
+    const promptTokens = sumReported(usages.map((usage) => finiteOrNull(usage.promptTokens)));
+    const cachedTokens = sumReported(usages.map((usage) => finiteOrNull(usage.cachedTokens)));
+    const outputTokens = sumReported(usages.map((usage) => finiteOrNull(usage.outputTokens)));
+    const totalTokens = sumReported(usages.map((usage) => contextRequestTotal(usage)));
+    if (
+      promptTokens === null &&
+      cachedTokens === null &&
+      outputTokens === null &&
+      totalTokens === null
+    ) {
+      continue;
+    }
+    rows.push({
+      key,
+      requestCount: group.length,
+      requestsWithUsage: usages.length,
+      promptTokens,
+      cachedTokens,
+      outputTokens,
+      totalTokens,
+    });
+  }
+
+  rows.sort((left, right) => {
+    if (left.key === null && right.key === null) return 0;
+    if (left.key === null) return 1;
+    if (right.key === null) return -1;
+    return compareText(left.key, right.key);
+  });
+  return rows;
 }
 
 /**
@@ -359,7 +478,33 @@ export function buildSessionTokenSeries(
   }));
 }
 
-function finiteOrNull(value: number | null | undefined): number | null {
+/**
+ * True when any stored cached counter exceeds its prompt counter (the
+ * `cached > prompt` anomaly). Tolerates absent request usage and a
+ * `null`/absent metrics object (DR-11) and never throws.
+ */
+export function hasAnomalousCacheRatio(
+  requests: readonly RedactedRequest[],
+  metrics: SessionMetrics | null | undefined,
+): boolean {
+  for (const request of requests) {
+    const usage = request.usage;
+    if (usage === null) continue;
+    const prompt = finiteOrNull(usage.promptTokens);
+    const cached = finiteOrNull(usage.cachedTokens);
+    if (prompt !== null && cached !== null && cached > prompt) return true;
+  }
+  const totals = metrics?.usage ?? null;
+  if (totals !== null) {
+    const prompt = finiteOrNull(totals.promptTokens);
+    const cached = finiteOrNull(totals.cachedTokens);
+    if (prompt !== null && cached !== null && cached > prompt) return true;
+  }
+  return false;
+}
+
+/** Finite number or `null` for absent/non-finite counters (DR-11). */
+export function finiteOrNull(value: number | null | undefined): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 

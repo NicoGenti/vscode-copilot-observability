@@ -476,7 +476,24 @@ test("SessionTrajectory hosts the context-usage panel before the charts (018)", 
   ]) {
     assert.ok(panel.includes(needle), `missing panel contract ${needle}`);
   }
-  assert.equal(panel.includes('density === "advanced"'), false);
+  // M3 (018 P2) + LOW-1: the density gate belongs to the breakdown region
+  // only; the ring and strip before it render unconditionally at both
+  // densities and their markers must occur before the last gate occurrence.
+  const gateMarker = '{density === "advanced" ? (';
+  const gateStart = panel.lastIndexOf(gateMarker);
+  assert.notEqual(gateStart, -1, "breakdown density gate missing");
+  const ringStripRegion = panel.slice(0, gateStart);
+  assert.equal(
+    ringStripRegion.includes('density === "advanced"'),
+    false,
+    "ring and strip render at both densities (no gate before the breakdown)",
+  );
+  const ringMarker = panel.indexOf("strokeDasharray");
+  const stripMarker = panel.indexOf('stackId="prompt"');
+  assert.notEqual(ringMarker, -1, "ring marker missing");
+  assert.notEqual(stripMarker, -1, "strip marker missing");
+  assert.ok(ringMarker < gateStart, "ring must precede the breakdown gate");
+  assert.ok(stripMarker < gateStart, "strip must precede the breakdown gate");
   assert.ok(panel.includes('role="img"'));
   assert.ok(panel.includes("<svg"));
   assert.ok(panel.includes("strokeDasharray"));
@@ -515,6 +532,136 @@ test("SessionTrajectory hosts the context-usage panel before the charts (018)", 
     2,
     "density pins unchanged in Phase 1",
   );
+});
+
+/* ------------------------------------------- context breakdown (018 P2) */
+
+test("Context breakdown shows only derivable dimensions at Advanced (018)", async () => {
+  const source = await readFile(
+    join(WEB_ROOT, "components", "SessionContextPanel.tsx"),
+    "utf8",
+  );
+
+  const usageMarker = 'aria-label="Context usage"';
+  const usageStart = source.indexOf(usageMarker);
+  assert.notEqual(usageStart, -1, "context usage marker missing");
+  const panelSource = source.slice(usageStart);
+
+  const marker = 'aria-label="Context breakdown"';
+  const markerStart = source.indexOf(marker);
+  assert.notEqual(markerStart, -1, "context breakdown marker missing");
+  const gateStart = source.lastIndexOf('{density === "advanced" ? (', markerStart);
+  assert.notEqual(gateStart, -1, "breakdown density gate missing before the marker");
+  const region = source.slice(gateStart);
+
+  assert.ok(region.includes('density === "advanced"'));
+  assert.ok(region.includes(marker));
+  for (const label of [
+    "Prompt",
+    "Cached prompt",
+    "Fresh prompt",
+    "Output",
+    "Reasoning (output)",
+    "Total",
+    "Cache hit ratio",
+    "Tool calls",
+    "MCP engagement",
+  ]) {
+    assert.ok(region.includes(`label="${label}"`), `missing breakdown card label ${label}`);
+  }
+  for (const needle of [
+    "Per-model prompt",
+    "Per-agent prompt",
+    "output-side counter, not part of the prompt",
+    "No token usage was recorded by model.",
+    "No token usage was recorded by agent.",
+    "toolIdsTruncated",
+    "mcpServerIdsTruncated",
+    "toolUsage",
+    "mcpServerUsage",
+    "ratioDisplayText(ratio, ratioAnomalous)",
+    "buildContextSplits",
+    "shortModel(row.key)",
+    "formatTokens(row.promptTokens)",
+    "formatTokens(row.outputTokens)",
+    "formatTokens(row.totalTokens)",
+    "requests with usage",
+  ]) {
+    assert.ok(region.includes(needle), `missing breakdown contract ${needle}`);
+  }
+  assert.equal(
+    source.match(/sessionCacheRatio\(metrics\?\.usage \?\? null\)/g)?.length,
+    1,
+    "the session ratio is computed once and passed down (NIT-1)",
+  );
+  assert.ok(panelSource.includes("{ratioLabel}"), "ring centre renders ratioLabel");
+  assert.equal(
+    source.includes("cacheHitRatio"),
+    false,
+    "the panel must not render the builder cacheHitRatio diagnostic",
+  );
+
+  // Only derivable dimensions: no invented categories or context-window math.
+  for (const token of ["Files", "Messages", "Setup & rules", "contextWindow", "windowSize"]) {
+    assert.equal(source.includes(token), false, `non-derivable token ${token} present`);
+  }
+  assert.equal(
+    /#[0-9a-fA-F]{3,8}\b|rgb\(|rgba\(|hsl\(|hsla\(/.test(source),
+    false,
+    "raw color literal found in breakdown source",
+  );
+  assert.equal(
+    /\.session\(|client\.|fetch\(|localStorage|sessionStorage|console\./.test(source),
+    false,
+    "breakdown never fetches, stores or logs",
+  );
+
+  const trajectory = await readFile(
+    join(WEB_ROOT, "components", "SessionTrajectory.tsx"),
+    "utf8",
+  );
+  assert.equal(
+    trajectory.match(/\{advanced \? \(/g)?.length,
+    2,
+    "SessionTrajectory stays untouched in Phase 2",
+  );
+});
+
+test("Context breakdown renders independently of the token-usage gate (018 P2)", async () => {
+  const source = await readFile(
+    join(WEB_ROOT, "components", "SessionContextPanel.tsx"),
+    "utf8",
+  );
+  const marker = 'aria-label="Context breakdown"';
+  const markerStart = source.indexOf(marker);
+  assert.notEqual(markerStart, -1, "context breakdown marker missing");
+  const gateStart = source.lastIndexOf('{density === "advanced" ? (', markerStart);
+  assert.notEqual(gateStart, -1, "breakdown density gate missing");
+  const region = source.slice(gateStart);
+
+  // Discriminating against the pre-fix shape: an early return on !usage (or a
+  // null summary) before the gate would swallow the Advanced breakdown.
+  assert.equal(
+    /if\s*\(\s*!usage\b[\s\S]{0,200}?\breturn\b/.test(source),
+    false,
+    "no !usage early return may skip the Advanced breakdown",
+  );
+  assert.equal(
+    /if\s*\([^)]*summary\s*===\s*null[^)]*\)\s*\{?[\s\S]{0,200}?\breturn\b/.test(source),
+    false,
+    "no null-summary early return may skip the Advanced breakdown",
+  );
+
+  // The breakdown subtree accepts a nullable summary (usage-derived cards
+  // degrade to the em dash) while tool/MCP cards stay usage-independent.
+  assert.ok(region.includes("summary: ContextUsageSummary | null"));
+  assert.ok(region.includes("summary?.promptTokens ?? null"));
+  assert.ok(region.includes("summary?.cachedPromptTokens ?? null"));
+  assert.ok(region.includes("summary?.freshPromptTokens ?? null"));
+  assert.ok(region.includes("Tool calls"));
+  assert.ok(region.includes("MCP engagement"));
+  assert.ok(region.includes("toolUsage"));
+  assert.ok(region.includes("mcpServerUsage"));
 });
 
 /* --------------------------------------------------- card 014 Phase 3 join */

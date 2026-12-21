@@ -4,13 +4,20 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import type { RedactedRequest, SessionTokenSeriesPoint, TokenUsage } from "../src/web/lib/apiTypes.ts";
+import type {
+  RedactedRequest,
+  SessionMetrics,
+  SessionTokenSeriesPoint,
+  TokenUsage,
+} from "../src/web/lib/apiTypes.ts";
 import {
   buildContextAddedSeries,
   buildContextGrowthSeries,
+  buildContextSplits,
   buildContextUsageSummary,
   buildSessionTokenSeries,
   buildTokenDistributionSeries,
+  hasAnomalousCacheRatio,
   hasContextPoints,
   hasDistributionPoints,
   hasUsage,
@@ -449,6 +456,304 @@ test("context added series treats non-finite counters as gaps, never zero", () =
   assert.equal(series[1]?.promptTokens, 50);
   assert.equal(series[1]?.cachedTokens, null);
   assert.equal(series[1]?.freshTokens, 50);
+});
+
+/* ------------------------------------------- context usage reconciliation (018 P2) */
+
+test("context summary cards reconcile cached + fresh = prompt with a cached-null request", () => {
+  const requests = [
+    request({
+      id: "a",
+      timestamp: 1,
+      usage: usage({ promptTokens: 100, cachedTokens: 20 }),
+    }),
+    request({ id: "b", timestamp: 2, usage: usage({ promptTokens: 50 }) }),
+    request({
+      id: "c",
+      timestamp: 3,
+      usage: usage({ promptTokens: 30, cachedTokens: 10 }),
+    }),
+  ];
+  const summary = buildContextUsageSummary(requests);
+
+  assert.equal(summary?.promptTokens, 180);
+  assert.equal(summary?.cachedPromptTokens, 30);
+  assert.equal(summary?.freshPromptTokens, 150);
+  assert.equal(
+    (summary?.cachedPromptTokens ?? 0) + (summary?.freshPromptTokens ?? 0),
+    summary?.promptTokens,
+    "Cached + Fresh reconciles to Prompt even with a cached-null row",
+  );
+});
+
+test("context summary fresh prompt sums per-request floors", () => {
+  const summary = buildContextUsageSummary([
+    request({
+      id: "a",
+      timestamp: 1,
+      usage: usage({ promptTokens: 40, cachedTokens: 100 }),
+    }),
+    request({
+      id: "b",
+      timestamp: 2,
+      usage: usage({ promptTokens: 10, cachedTokens: 0 }),
+    }),
+  ]);
+
+  assert.equal(summary?.promptTokens, 50);
+  assert.equal(summary?.cachedPromptTokens, 100);
+  assert.equal(
+    summary?.freshPromptTokens,
+    10,
+    "per-request floor is 0 + 10, not the aggregate max(0, 50 - 100)",
+  );
+});
+
+/* ------------------------------------------------ context splits (018 P2) */
+
+test("context splits group models and agents deterministically", () => {
+  const requests = [
+    request({
+      id: "a",
+      timestamp: 1,
+      modelId: "m-b",
+      agentId: "agent-b",
+      usage: usage({ promptTokens: 100, cachedTokens: 40 }),
+    }),
+    request({
+      id: "b",
+      timestamp: 2,
+      modelId: "m-a",
+      agentId: "agent-a",
+      usage: usage({ promptTokens: 50 }),
+    }),
+    request({
+      id: "c",
+      timestamp: 3,
+      modelId: "",
+      agentId: null,
+      usage: usage({ promptTokens: 30, cachedTokens: 10 }),
+    }),
+    request({ id: "d", timestamp: 4, modelId: "m-b", agentId: null }),
+    request({
+      id: "e",
+      timestamp: 5,
+      modelId: "m-only-output",
+      agentId: "agent-b",
+      usage: usage({ outputTokens: 5, totalTokens: 12 }),
+    }),
+    request({
+      id: "f",
+      timestamp: 6,
+      modelId: "m-all-null",
+      agentId: "agent-null",
+      usage: usage(),
+    }),
+  ];
+
+  const splits = buildContextSplits(requests);
+  assert.deepEqual(buildContextSplits(requests), splits, "two calls are deep-equal");
+  assert.deepEqual(
+    buildContextSplits([...requests].reverse()),
+    splits,
+    "grouping/sort is independent of input order and summary builders",
+  );
+
+  assert.deepEqual(splits.models, [
+    {
+      key: "m-a",
+      requestCount: 1,
+      requestsWithUsage: 1,
+      promptTokens: 50,
+      cachedTokens: null,
+      outputTokens: null,
+      totalTokens: null,
+    },
+    {
+      key: "m-b",
+      requestCount: 2,
+      requestsWithUsage: 1,
+      promptTokens: 100,
+      cachedTokens: 40,
+      outputTokens: null,
+      totalTokens: null,
+    },
+    {
+      key: "m-only-output",
+      requestCount: 1,
+      requestsWithUsage: 1,
+      promptTokens: null,
+      cachedTokens: null,
+      outputTokens: 5,
+      totalTokens: 12,
+    },
+    {
+      key: "unknown",
+      requestCount: 1,
+      requestsWithUsage: 1,
+      promptTokens: 30,
+      cachedTokens: 10,
+      outputTokens: null,
+      totalTokens: null,
+    },
+  ]);
+  assert.equal(
+    splits.models.some((row) => row.key === "m-all-null"),
+    false,
+    "rows whose every counter is null are dropped",
+  );
+  assert.equal(
+    splits.models[0]?.cachedTokens,
+    null,
+    "cached-null rows are preserved",
+  );
+  assert.equal(
+    splits.models[2]?.promptTokens,
+    null,
+    "a prompt-null row with output usage is preserved",
+  );
+
+  assert.deepEqual(splits.agents, [
+    {
+      key: "agent-a",
+      requestCount: 1,
+      requestsWithUsage: 1,
+      promptTokens: 50,
+      cachedTokens: null,
+      outputTokens: null,
+      totalTokens: null,
+    },
+    {
+      key: "agent-b",
+      requestCount: 2,
+      requestsWithUsage: 2,
+      promptTokens: 100,
+      cachedTokens: 40,
+      outputTokens: 5,
+      totalTokens: 12,
+    },
+    {
+      key: null,
+      requestCount: 2,
+      requestsWithUsage: 1,
+      promptTokens: 30,
+      cachedTokens: 10,
+      outputTokens: null,
+      totalTokens: null,
+    },
+  ]);
+  assert.equal(
+    splits.agents.some((row) => row.key === "agent-null"),
+    false,
+    "agent rows whose every counter is null are dropped",
+  );
+});
+
+test("context splits emit the (no agent) row only for an agentless usage request", () => {
+  const withAgentlessUsage = buildContextSplits([
+    request({
+      id: "a",
+      agentId: "agent-1",
+      usage: usage({ promptTokens: 10, cachedTokens: 2 }),
+    }),
+    request({ id: "b", agentId: null, usage: usage({ promptTokens: 5 }) }),
+  ]);
+  assert.deepEqual(
+    withAgentlessUsage.agents.map((row) => row.key),
+    ["agent-1", null],
+  );
+  assert.equal(withAgentlessUsage.agents[1]?.promptTokens, 5);
+  assert.equal(withAgentlessUsage.agents[1]?.cachedTokens, null);
+
+  const allWithAgent = buildContextSplits([
+    request({
+      id: "a",
+      agentId: "agent-1",
+      usage: usage({ promptTokens: 10, cachedTokens: 2 }),
+    }),
+    request({
+      id: "b",
+      agentId: "agent-2",
+      usage: usage({ promptTokens: 20 }),
+    }),
+  ]);
+  assert.equal(allWithAgent.agents.some((row) => row.key === null), false);
+
+  const agentlessWithoutUsage = buildContextSplits([
+    request({
+      id: "a",
+      agentId: "agent-1",
+      usage: usage({ promptTokens: 10 }),
+    }),
+    request({ id: "b", agentId: null }),
+  ]);
+  assert.equal(
+    agentlessWithoutUsage.agents.some((row) => row.key === null),
+    false,
+    "an agentless request without usage does not create a (no agent) row",
+  );
+
+  const agentlessAllNullUsage = buildContextSplits([
+    request({
+      id: "a",
+      agentId: "agent-1",
+      usage: usage({ promptTokens: 10 }),
+    }),
+    request({ id: "b", agentId: null, usage: usage() }),
+  ]);
+  assert.equal(
+    agentlessAllNullUsage.agents.some((row) => row.key === null),
+    false,
+    "an agentless usage object with every counter null creates no (no agent) row",
+  );
+});
+
+test("hasAnomalousCacheRatio flags cached > prompt rows and tolerates missing metrics (018 P2)", () => {
+  const anomalous = request({
+    id: "a",
+    usage: usage({ promptTokens: 40, cachedTokens: 100 }),
+  });
+  const normal = request({
+    id: "b",
+    usage: usage({ promptTokens: 100, cachedTokens: 40 }),
+  });
+
+  assert.equal(hasAnomalousCacheRatio([anomalous], null), true);
+  assert.equal(hasAnomalousCacheRatio([normal], null), false);
+  assert.equal(hasAnomalousCacheRatio([], null), false);
+  assert.equal(hasAnomalousCacheRatio([request({ id: "c" })], null), false);
+  assert.doesNotThrow(() => hasAnomalousCacheRatio([normal], null));
+  assert.equal(hasAnomalousCacheRatio([normal], undefined), false);
+
+  const metrics: SessionMetrics = {
+    sessionId: "session-1",
+    requestCount: 1,
+    modelIds: ["gpt-4o"],
+    hasTokenUsage: true,
+    usage: {
+      promptTokens: 10,
+      outputTokens: 0,
+      totalTokens: 10,
+      cachedTokens: 20,
+      reasoningTokens: 0,
+    },
+    tokenTotal: 10,
+    timing: {
+      totalElapsed: { count: 0, medianMs: null, p90Ms: null },
+      waitMs: { count: 0, medianMs: null, p90Ms: null },
+    },
+    models: [],
+    daily: [],
+    activeDays: 1,
+    firstRequestAt: null,
+    lastRequestAt: null,
+  };
+  assert.equal(
+    hasAnomalousCacheRatio([normal], metrics),
+    true,
+    "a metrics-level anomaly is detected without a request-level one",
+  );
+  assert.equal(hasAnomalousCacheRatio([normal], { ...metrics, usage: null }), false);
 });
 
 /* --------------------------------------------------------- component contract */
