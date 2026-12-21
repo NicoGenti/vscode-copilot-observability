@@ -78,6 +78,12 @@ export interface ContextUsageSummary {
   peakPromptTokens: number | null;
   /** 1-based trajectory index of the peak prompt request, or `null`. */
   peakIndex: number | null;
+  /**
+   * `modelLimits.maxInputTokens` of the SAME peak request (card 019), or `null`
+   * when that request reported no finite positive input limit. Computed in the
+   * peak scan so the ring never re-derives the peak identity.
+   */
+  peakContextLimit: number | null;
   firstPromptTokens: number | null;
   firstIndex: number | null;
   lastPromptTokens: number | null;
@@ -225,6 +231,7 @@ export function buildContextUsageSummary(
   let requestCountWithUsage = 0;
   let peakPromptTokens: number | null = null;
   let peakIndex: number | null = null;
+  let peakContextLimit: number | null = null;
   let firstPromptTokens: number | null = null;
   let firstIndex: number | null = null;
   let lastPromptTokens: number | null = null;
@@ -248,6 +255,7 @@ export function buildContextUsageSummary(
       if (peakPromptTokens === null || promptTokens > peakPromptTokens) {
         peakPromptTokens = promptTokens;
         peakIndex = index;
+        peakContextLimit = requestInputLimit(request);
       }
       if (firstPromptTokens === null) {
         firstPromptTokens = promptTokens;
@@ -274,6 +282,7 @@ export function buildContextUsageSummary(
     requestCountWithUsage,
     peakPromptTokens,
     peakIndex,
+    peakContextLimit,
     firstPromptTokens,
     firstIndex,
     lastPromptTokens,
@@ -389,6 +398,87 @@ export function hasUsage(requests: readonly RedactedRequest[]): boolean {
 /** True when the context line has at least one non-gap point. */
 export function hasContextPoints(points: readonly ContextGrowthPoint[]): boolean {
   return points.some((point) => point.cumulativePromptTokens !== null);
+}
+
+/* ------------------------------------------- context ring (card 019 P1) */
+
+/** Exact honest fallback reason when no input limit is derivable. */
+export const NO_CONTEXT_LIMIT_REASON = "No context limit was recorded for this session.";
+
+/** Ring projection for the largest prompt against its request's input limit. */
+export interface ContextRing {
+  /** `peakPromptTokens / maxInputTokens` of the peak request, or `null`. */
+  percent: number | null;
+  /** The peak request's `maxInputTokens` (never the window), or `null`. */
+  limit: number | null;
+  /** True when the real ratio exceeds 100% (text is never clamped). */
+  overLimit: boolean;
+  /** Honest fallback reason, or `null` when the percentage is derivable. */
+  reason: string | null;
+}
+
+/**
+ * `modelLimits.maxInputTokens` of the request carrying the largest recorded
+ * prompt (first occurrence on ties, trajectory order). `maxContextWindowTokens`
+ * is NEVER used: it is input + output, not the input-context denominator.
+ */
+export function contextLimitForPeak(requests: readonly RedactedRequest[]): number | null {
+  let peakPrompt: number | null = null;
+  let peakLimit: number | null = null;
+  for (const request of orderRequestsForTrajectory(requests)) {
+    const usage = request.usage;
+    if (usage === null) continue;
+    const prompt = finiteOrNull(usage.promptTokens);
+    if (prompt === null) continue;
+    if (peakPrompt === null || prompt > peakPrompt) {
+      peakPrompt = prompt;
+      peakLimit = requestInputLimit(request);
+    }
+  }
+  return peakLimit;
+}
+
+/** Finite-positive `maxInputTokens` of one request, or `null` (card 019). */
+function requestInputLimit(request: RedactedRequest): number | null {
+  const limit = finiteOrNull(request.modelLimits?.maxInputTokens);
+  return limit !== null && limit > 0 ? limit : null;
+}
+
+/**
+ * Ring percentage: `peakPromptTokens ÷ maxInputTokens` of that same request.
+ * No limit ⇒ `{ percent: null, limit: null, reason: NO_CONTEXT_LIMIT_REASON }`.
+ * The percentage is the real ratio (unclamped); the component clamps the fill.
+ * `summary.peakContextLimit` is the single source of the denominator, computed
+ * in the same peak scan as `peakPromptTokens`; `_requests` stays in the
+ * signature for API compatibility and is never re-scanned here.
+ */
+export function buildContextRing(
+  summary: ContextUsageSummary | null,
+  _requests: readonly RedactedRequest[],
+): ContextRing {
+  if (summary === null || summary.peakPromptTokens === null) {
+    return { percent: null, limit: null, overLimit: false, reason: NO_CONTEXT_LIMIT_REASON };
+  }
+  const limit = summary.peakContextLimit;
+  if (limit === null) {
+    return { percent: null, limit: null, overLimit: false, reason: NO_CONTEXT_LIMIT_REASON };
+  }
+  const percent = summary.peakPromptTokens / limit;
+  if (!Number.isFinite(percent)) {
+    return { percent: null, limit: null, overLimit: false, reason: NO_CONTEXT_LIMIT_REASON };
+  }
+  return { percent, limit, overLimit: percent > 1, reason: null };
+}
+
+/**
+ * Whole-percent text with round-half-down at ties (12.5% → "12%", 12.6% → "13%").
+ * Over-100% ratios keep their real rounded value (never clamped).
+ */
+export function formatContextRingPercent(percent: number): string {
+  if (!Number.isFinite(percent)) return "—";
+  const scaled = percent * 100;
+  const rounded = Math.floor(scaled + 0.5 - 1e-9);
+  return `${rounded}%`;
 }
 
 /**

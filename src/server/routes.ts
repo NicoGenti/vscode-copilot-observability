@@ -906,6 +906,9 @@ function withoutContent(request: RedactedRequest): ContentlessRequest {
     // Card 017 L1: card 015's per-model usage vector is structural and rides
     // the gate-off detail row like `usage`; absent when the request has one model.
     ...(request.usageByModel === undefined ? {} : { usageByModel: request.usageByModel }),
+    // Card 019 Phase 1: stored model limits are numeric and ride the gate-off
+    // detail row; omitted when the request carried none.
+    ...(request.modelLimits === undefined ? {} : { modelLimits: request.modelLimits }),
   };
 }
 

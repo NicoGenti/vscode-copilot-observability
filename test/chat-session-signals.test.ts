@@ -56,6 +56,9 @@ const TYPES_MISSING_FIXTURE = "schema-v3-class-b-signals-types-missing.jsonl";
 const OPLOG_SESSION_ID = "90909090-9090-4090-8090-909090909090";
 const OPLOG_FIXTURE = "schema-v3-class-b-signals-oplog.jsonl";
 const OPLOG_PATH = `workspaceStorage/9090/chatSessions/${OPLOG_FIXTURE}`;
+const LIMITS_SESSION_ID = "56565656-5656-4656-8656-565656565656";
+const LIMITS_FIXTURE = "schema-v3-class-b-signals-limits.jsonl";
+const LIMITS_PATH = `workspaceStorage/5656/chatSessions/${LIMITS_FIXTURE}`;
 const FIXED_GENERATED_AT = "2026-12-21T00:00:00.000Z";
 
 let tempRoot = "";
@@ -81,6 +84,7 @@ before(async () => {
       target: `globalStorage/emptyWindowChatSessions/${TYPES_MISSING_FIXTURE}`,
     },
     { fixture: OPLOG_FIXTURE, target: OPLOG_PATH },
+    { fixture: LIMITS_FIXTURE, target: LIMITS_PATH },
   ];
   for (const entry of files) {
     const destination = join(treeRoot, ...entry.target.split("/"));
@@ -338,6 +342,115 @@ test("SC2: modelId falls back to selectedModel.identifier and agent ids follow D
   );
   assert.ok(agentIds.includes(bad.agentId ?? ""), "hashed agent id is exposed on the session");
   assert.ok(session.modelIds.includes("synthetic-model-identifier"));
+});
+
+/* ------------------------------------------- card 019 Phase 1: model limits */
+
+test("card 019 P1: adapter surfaces finite-positive modelLimits from selectedModel.metadata", () => {
+  const normal = requestRowById("req-limits-normal");
+  assert.deepEqual(normal.modelLimits, {
+    maxInputTokens: 128000,
+    maxOutputTokens: 8192,
+    maxContextWindowTokens: 136192,
+  });
+  assert.equal(
+    normal.modelLimits?.maxContextWindowTokens,
+    136192,
+    "window = input + output and stays distinct from maxInputTokens",
+  );
+
+  const over = requestRowById("req-limits-over");
+  assert.equal(over.modelLimits?.maxOutputTokens, undefined, "non-positive fields are omitted");
+  assert.deepEqual(over.modelLimits, {
+    maxInputTokens: 128000,
+    maxContextWindowTokens: 136192,
+  });
+
+  const noMeta = requestRowById("req-limits-nometa");
+  assert.equal(noMeta.modelLimits, undefined);
+  assert.equal("modelLimits" in noMeta, false);
+
+  const fileDiagnostics = getScan().diagnostics.filter(
+    (diagnostic) => diagnostic.file === LIMITS_PATH,
+  );
+  assert.deepEqual(fileDiagnostics, []);
+});
+
+test("card 019 P1: core passes modelLimits through normalization and redaction", () => {
+  const normal = requestById("req-limits-normal");
+  assert.deepEqual(normal.modelLimits, {
+    maxInputTokens: 128000,
+    maxOutputTokens: 8192,
+    maxContextWindowTokens: 136192,
+  });
+  assert.deepEqual(requestById("req-limits-over").modelLimits, {
+    maxInputTokens: 128000,
+    maxContextWindowTokens: 136192,
+  });
+  assert.equal(requestById("req-limits-nometa").modelLimits, undefined);
+
+  const view = buildViewData(getNormalized(), { generatedAt: FIXED_GENERATED_AT });
+  const redactedNormal = view.requests.find((request) => request.id === "req-limits-normal");
+  assert.deepEqual(redactedNormal?.modelLimits, normal.modelLimits);
+  const redactedNoMeta = view.requests.find((request) => request.id === "req-limits-nometa");
+  assert.equal(redactedNoMeta?.modelLimits, undefined);
+
+  // Core validation ignores non-positive / non-finite fields per field (DR-11).
+  const handBuilt = normalizeRawRequests([
+    {
+      modelLimits: {
+        maxInputTokens: 0,
+        maxOutputTokens: -5,
+        maxContextWindowTokens: 136192,
+      },
+    },
+  ]);
+  assert.deepEqual(handBuilt[0]?.modelLimits, { maxContextWindowTokens: 136192 });
+});
+
+test("card 019 P1: gate-off detail payload carries modelLimits and omits it when absent", async () => {
+  const token = "card-019-limits-gate-off-token";
+  const handler = createRequestHandler({
+    token,
+    sessionSignature: signSessionToken(token),
+    uiDir: join(tmpdir(), "vscode-copilot-019-limits-ui-does-not-exist"),
+    normalized: getNormalized(),
+  });
+  const server = createHttpServer(handler);
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => resolve());
+  });
+  try {
+    const address = server.address();
+    assert.ok(typeof address === "object" && address !== null);
+    const response = await fetch(
+      new URL(`/api/sessions/${LIMITS_SESSION_ID}`, `http://127.0.0.1:${address.port}`),
+      { headers: { cookie: `${SESSION_COOKIE_NAME}=${signSessionToken(token)}` } },
+    );
+    assert.equal(response.status, 200);
+    const body = JSON.parse(await response.text()) as {
+      requests: Array<Record<string, unknown>>;
+    };
+    const normal = body.requests.find((request) => request.id === "req-limits-normal");
+    assert.ok(normal);
+    assert.equal(Object.prototype.hasOwnProperty.call(normal, "content"), false);
+    assert.deepEqual(normal.modelLimits, {
+      maxInputTokens: 128000,
+      maxOutputTokens: 8192,
+      maxContextWindowTokens: 136192,
+    });
+    const over = body.requests.find((request) => request.id === "req-limits-over");
+    assert.deepEqual(over?.modelLimits, {
+      maxInputTokens: 128000,
+      maxContextWindowTokens: 136192,
+    });
+    const noMeta = body.requests.find((request) => request.id === "req-limits-nometa");
+    assert.ok(noMeta);
+    assert.equal(Object.prototype.hasOwnProperty.call(noMeta, "modelLimits"), false);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 });
 
 /* ------------------------------------------------------ redaction/API seam */

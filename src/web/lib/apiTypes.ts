@@ -154,6 +154,13 @@ export interface RedactedSession {
   diagnostics: CoreDiagnostic[];
 }
 
+/** Finite-positive model limits mirrored from `selectedModel.metadata` (card 019). */
+export interface ModelLimits {
+  maxInputTokens?: number;
+  maxOutputTokens?: number;
+  maxContextWindowTokens?: number;
+}
+
 /**
  * Outbound request. Chat bodies are absent by default (the pre-card-009 shape);
  * `content` appears only on `GET /api/sessions/:id?content=1`.
@@ -167,6 +174,8 @@ export interface RedactedRequest {
   waitMs: number | null;
   usage: TokenUsage | null;
   vote: number | null;
+  /** Stored model limits (card 019 Phase 1), numeric passthrough; absent when unreported. */
+  modelLimits?: ModelLimits;
   /** Structural agent id (card 017 Phase 1); `null` when absent. */
   agentId?: string | null;
   /** Structural tool-call surface (card 017 Phase 2): counts + id-safe tool ids only. */

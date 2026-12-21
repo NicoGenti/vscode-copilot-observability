@@ -38,6 +38,7 @@ import { hash8, structuralIdFor, structuralIdPattern } from "./ids.ts";
 import { asRedactable, asRequestContent } from "./types.ts";
 import type {
   CoreDiagnostic,
+  ModelLimits,
   NormalizedScan,
   Redactable,
   Request,
@@ -132,6 +133,8 @@ interface RequestAccumulator {
   waitMs: number | null;
   usage: TokenUsage | null;
   vote: number | null;
+  /** First finite-positive `modelLimits` row (card 019 Phase 1). */
+  modelLimits: ModelLimits | null;
   /**
    * Content carriers are merged independently with first-non-null semantics
    * (card 009 Phase 3), so a Class A snapshot can supply the prompt while a
@@ -692,6 +695,7 @@ function createRequestAccumulator(
     waitMs: finiteOrNull(row.timeSpentWaiting),
     usage,
     vote: finiteOrNull(row.vote),
+    modelLimits: modelLimitsFromRow(row),
     contentPromptText: null,
     contentPromptParts: null,
     contentResponseEntries: null,
@@ -723,6 +727,7 @@ function mergeRequestAccumulator(
   }
   if (accumulator.waitMs === null) accumulator.waitMs = finiteOrNull(row.timeSpentWaiting);
   if (accumulator.vote === null) accumulator.vote = finiteOrNull(row.vote);
+  if (accumulator.modelLimits === null) accumulator.modelLimits = modelLimitsFromRow(row);
 
   accumulator.usage = mergeUsage(accumulator.usage, usage);
   mergeRequestContent(accumulator, row);
@@ -828,6 +833,7 @@ function materializeRequest(accumulator: RequestAccumulator, sessionId: string):
     waitMs: accumulator.waitMs,
     usage: accumulator.usage,
     vote: accumulator.vote,
+    ...(accumulator.modelLimits === null ? {} : { modelLimits: accumulator.modelLimits }),
     content: materializeRequestContent(accumulator),
   };
 }
@@ -1666,6 +1672,20 @@ function modelIdFromRow(row: RawRequestRow): string | null {
     nonEmpty(row.selectedModelIdentifier) ??
     nonEmpty(row.inputState?.selectedModel?.identifier)
   );
+}
+
+/** Finite-positive model limits carried by a raw row (card 019 Phase 1). */
+function modelLimitsFromRow(row: RawRequestRow): ModelLimits | null {
+  const source = row.modelLimits;
+  if (source === undefined) return null;
+  const limits: ModelLimits = {};
+  for (const key of ["maxInputTokens", "maxOutputTokens", "maxContextWindowTokens"] as const) {
+    const value = source[key];
+    if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+      limits[key] = value;
+    }
+  }
+  return Object.keys(limits).length > 0 ? limits : null;
 }
 
 /**

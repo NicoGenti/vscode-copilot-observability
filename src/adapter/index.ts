@@ -38,6 +38,7 @@ import type {
   RawFileRef,
   RawInputState,
   RawMessage,
+  RawModelLimits,
   RawRequestResult,
   RawRequestRow,
   RawResponseEntry,
@@ -2156,6 +2157,12 @@ function buildRequestRow(
   const selectedModelRecord = asRecord(asRecord(request.inputState)?.selectedModel);
   const selectedModelIdentifier =
     selectedModelRecord === undefined ? undefined : stringField(selectedModelRecord, "identifier");
+  // Card 019 Phase 1: project the model limits tolerantly from
+  // `selectedModel.metadata`; only finite numbers > 0 survive, per field.
+  const modelLimits = modelLimitsFromRecord(
+    selectedModelRecord === undefined ? undefined : asRecord(selectedModelRecord.metadata),
+  );
+  if (modelLimits !== undefined) row.modelLimits = modelLimits;
 
   const modelId = stringField(request, "modelId");
   if (modelId !== undefined) row.modelId = modelId;
@@ -2241,6 +2248,21 @@ function missingField(
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
   return value as Record<string, unknown>;
+}
+
+/** Finite positive model limits from a metadata record, each field optional. */
+function modelLimitsFromRecord(
+  record: Record<string, unknown> | undefined,
+): RawModelLimits | undefined {
+  if (record === undefined) return undefined;
+  const limits: RawModelLimits = {};
+  const input = numberField(record, "maxInputTokens");
+  if (input !== undefined && input > 0) limits.maxInputTokens = input;
+  const output = numberField(record, "maxOutputTokens");
+  if (output !== undefined && output > 0) limits.maxOutputTokens = output;
+  const window = numberField(record, "maxContextWindowTokens");
+  if (window !== undefined && window > 0) limits.maxContextWindowTokens = window;
+  return Object.keys(limits).length > 0 ? limits : undefined;
 }
 
 function stringField(record: Record<string, unknown>, key: string): string | undefined {

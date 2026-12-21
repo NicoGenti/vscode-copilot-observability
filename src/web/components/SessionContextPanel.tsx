@@ -17,8 +17,10 @@ import type {
 } from "../lib/apiTypes.ts";
 import {
   buildContextAddedSeries,
+  buildContextRing,
   buildContextSplits,
   buildContextUsageSummary,
+  formatContextRingPercent,
   hasAnomalousCacheRatio,
   hasUsage,
   type ContextSplitRow,
@@ -82,18 +84,26 @@ function ContextUsageBody({
   const usage = useMemo(() => hasUsage(requests), [requests]);
   const summary = useMemo(() => buildContextUsageSummary(requests), [requests]);
   const series = useMemo(() => buildContextAddedSeries(requests), [requests]);
+  const ring = useMemo(() => buildContextRing(summary, requests), [summary, requests]);
   const ratio = sessionCacheRatio(metrics?.usage ?? null);
   const ratioAnomalous = hasAnomalousCacheRatio(requests, metrics);
   const ratioLabel = ratioDisplayText(ratio, ratioAnomalous);
 
-  const ringRatio = ratio === null ? null : Math.min(1, Math.max(0, ratio));
+  const ringRatio =
+    ring.percent === null ? null : Math.min(1, Math.max(0, ring.percent));
   const ringDash = ringRatio === null ? 0 : ringRatio * RING_CIRCUMFERENCE;
+  const ringPercentText =
+    ring.percent === null
+      ? "—"
+      : `${formatContextRingPercent(ring.percent)} of ${formatTokens(ring.limit)}${
+          ring.overLimit ? " · over limit" : ""
+        }`;
   const ringSummary =
     summary === null
       ? "Context usage: no token usage was recorded for this session."
       : `Context usage: largest prompt ${formatTokens(
           summary.peakPromptTokens,
-        )} · cache-hit ${ratioLabel} across ${summary.requestCountWithUsage} request(s) with usage.`;
+        )} · cache-hit ${ratioLabel} · ${ring.reason ?? ringPercentText} across ${summary.requestCountWithUsage} request(s) with usage.`;
   const stripSummary =
     summary === null
       ? "Prompt per request: no prompt-token counters were recorded."
@@ -152,6 +162,10 @@ function ContextUsageBody({
             </div>
 
             <div className="min-w-0 flex-1 space-y-1">
+              <p className="text-xs font-semibold text-ink">{ringPercentText}</p>
+              {ring.reason !== null ? (
+                <p className="text-xs text-ink-muted">{ring.reason}</p>
+              ) : null}
               <p className="text-xs text-ink-muted">
                 first {formatTokens(summary.firstPromptTokens)} · last reported prompt{" "}
                 {formatTokens(summary.lastPromptTokens)} ·{" "}

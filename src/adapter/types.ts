@@ -288,6 +288,13 @@ export interface RawModelMetadata {
   cacheCost?: number;
 }
 
+/** Finite positive model limits projected from `selectedModel.metadata`. */
+export interface RawModelLimits {
+  maxInputTokens?: number;
+  maxOutputTokens?: number;
+  maxContextWindowTokens?: number;
+}
+
 /** `inputState.selectedModel` for a request. */
 export interface RawSelectedModel {
   /** Model identifier (card 017 Phase 1); core falls back to it when `modelId` is absent. */
@@ -479,6 +486,12 @@ export interface RawRequestRow extends RawFileRef {
    * diagnostic; core uses it only as the `modelId` fallback.
    */
   selectedModelIdentifier?: string;
+  /**
+   * Finite-positive limits read from `inputState.selectedModel.metadata`
+   * (card 019 Phase 1). Each field is independent; absent when no finite
+   * positive limit was reported.
+   */
+  modelLimits?: RawModelLimits;
 }
 
 /**

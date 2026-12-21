@@ -606,6 +606,34 @@ test("SessionTrajectory hosts the context-usage panel before the charts (018)", 
   );
 });
 
+/* ------------------------------------------- context ring % (card 019 P1) */
+
+test("Context usage ring renders % of input context with honest fallback (019 P1)", async () => {
+  const source = await readFile(
+    join(WEB_ROOT, "components", "SessionContextPanel.tsx"),
+    "utf8",
+  );
+
+  assert.ok(source.includes("buildContextRing(summary, requests)"));
+  assert.ok(source.includes("formatContextRingPercent(ring.percent)"));
+  assert.ok(source.includes(" of ${formatTokens(ring.limit)}"));
+  assert.ok(source.includes("over limit"));
+  assert.ok(source.includes("ring.reason"));
+  assert.ok(source.includes("ring.reason ?? ringPercentText"));
+  assert.ok(source.includes("Math.min(1, Math.max(0, ring.percent))"));
+  assert.ok(source.includes("—"));
+  assert.equal(
+    source.includes("maxContextWindowTokens"),
+    false,
+    "the input+output window is never the ring denominator",
+  );
+  assert.equal(
+    source.includes('label="Context limit"'),
+    false,
+    "the Context limit card label lands in Phase 5",
+  );
+});
+
 /* ------------------------------------------- context breakdown (018 P2) */
 
 test("Context breakdown shows only derivable dimensions at Advanced (018)", async () => {

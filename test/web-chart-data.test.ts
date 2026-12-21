@@ -13,14 +13,18 @@ import type {
 import {
   buildContextAddedSeries,
   buildContextGrowthSeries,
+  buildContextRing,
   buildContextSplits,
   buildContextUsageSummary,
   buildSessionTokenSeries,
   buildTokenDistributionSeries,
+  contextLimitForPeak,
+  formatContextRingPercent,
   hasAnomalousCacheRatio,
   hasContextPoints,
   hasDistributionPoints,
   hasUsage,
+  NO_CONTEXT_LIMIT_REASON,
   orderRequestsForTrajectory,
 } from "../src/web/lib/chart-data.ts";
 import { sessionCacheRatio } from "../src/web/lib/trajectory.ts";
@@ -782,6 +786,176 @@ test("hasAnomalousCacheRatio flags cached > prompt rows and tolerates missing me
     "a metrics-level anomaly is detected without a request-level one",
   );
   assert.equal(hasAnomalousCacheRatio([normal], { ...metrics, usage: null }), false);
+});
+
+/* ------------------------------------------- context ring (card 019 P1) */
+
+test("context ring computes peak percent from the peak request's maxInputTokens", () => {
+  const requests = [
+    request({
+      id: "low",
+      timestamp: 1,
+      usage: usage({ promptTokens: 1000 }),
+      modelLimits: { maxInputTokens: 9000 },
+    }),
+    request({
+      id: "peak",
+      timestamp: 2,
+      usage: usage({ promptTokens: 64000 }),
+      modelLimits: { maxInputTokens: 128000, maxContextWindowTokens: 136192 },
+    }),
+  ];
+  const summary = buildContextUsageSummary(requests);
+  const ring = buildContextRing(summary, requests);
+  assert.deepEqual(ring, {
+    percent: 0.5,
+    limit: 128000,
+    overLimit: false,
+    reason: null,
+  });
+  assert.equal(contextLimitForPeak(requests), 128000);
+
+  // The denominator is ALWAYS maxInputTokens, never maxContextWindowTokens.
+  const atLimitRequests = [
+    request({
+      id: "at-limit",
+      timestamp: 1,
+      usage: usage({ promptTokens: 128000 }),
+      modelLimits: { maxInputTokens: 128000, maxContextWindowTokens: 136192 },
+    }),
+  ];
+  const atLimit = buildContextRing(
+    buildContextUsageSummary(atLimitRequests),
+    atLimitRequests,
+  );
+  assert.equal(atLimit.percent, 1);
+  assert.equal(atLimit.limit, 128000);
+  assert.equal(atLimit.overLimit, false);
+  assert.equal(atLimit.reason, null);
+});
+
+test("context summary peakContextLimit is the limit of the request at peakIndex", () => {
+  const requests = [
+    request({
+      id: "a",
+      timestamp: 1,
+      usage: usage({ promptTokens: 64000 }),
+      modelLimits: { maxInputTokens: 128000 },
+    }),
+    request({
+      id: "b",
+      timestamp: 2,
+      usage: usage({ promptTokens: 90000 }),
+      modelLimits: { maxInputTokens: 200000 },
+    }),
+    // Tie on the peak prompt: the strict `>` rule keeps the first peak (b).
+    request({
+      id: "c",
+      timestamp: 3,
+      usage: usage({ promptTokens: 90000 }),
+      modelLimits: { maxInputTokens: 999999 },
+    }),
+  ];
+  const summary = buildContextUsageSummary(requests);
+  assert.ok(summary);
+  const ordered = orderRequestsForTrajectory(requests);
+  const peakRequest = ordered[(summary.peakIndex ?? 0) - 1];
+  assert.equal(summary.peakIndex, 2);
+  assert.equal(summary.peakContextLimit, 200000);
+  assert.equal(summary.peakContextLimit, peakRequest?.modelLimits?.maxInputTokens);
+  assert.equal(summary.peakContextLimit, contextLimitForPeak(requests));
+
+  // Single source: buildContextRing reads summary.peakContextLimit and never
+  // re-derives the peak from the requests argument.
+  const otherRequests = [
+    request({
+      id: "z",
+      timestamp: 1,
+      usage: usage({ promptTokens: 90000 }),
+      modelLimits: { maxInputTokens: 1000 },
+    }),
+  ];
+  const ring = buildContextRing(summary, otherRequests);
+  assert.equal(ring.limit, 200000);
+  assert.equal(ring.percent, 90000 / 200000);
+});
+
+test("context ring keeps the real over-limit ratio with an overLimit flag", () => {
+  const requests = [
+    request({
+      id: "over",
+      timestamp: 1,
+      usage: usage({ promptTokens: 150000 }),
+      modelLimits: { maxInputTokens: 128000, maxContextWindowTokens: 136192 },
+    }),
+  ];
+  const ring = buildContextRing(buildContextUsageSummary(requests), requests);
+  assert.equal(ring.percent, 150000 / 128000);
+  assert.equal(ring.limit, 128000);
+  assert.equal(ring.overLimit, true);
+  assert.equal(ring.reason, null);
+  assert.equal(formatContextRingPercent(ring.percent ?? 0), "117%");
+});
+
+test("context ring falls back honestly when no input limit is recorded", () => {
+  const windowOnly = [
+    request({
+      id: "window-only",
+      timestamp: 1,
+      usage: usage({ promptTokens: 64000 }),
+      modelLimits: { maxContextWindowTokens: 136192 },
+    }),
+  ];
+  const summary = buildContextUsageSummary(windowOnly);
+  assert.equal(NO_CONTEXT_LIMIT_REASON, "No context limit was recorded for this session.");
+  assert.deepEqual(buildContextRing(summary, windowOnly), {
+    percent: null,
+    limit: null,
+    overLimit: false,
+    reason: NO_CONTEXT_LIMIT_REASON,
+  });
+  assert.equal(contextLimitForPeak(windowOnly), null);
+
+  // A lower request's limit is never borrowed for the peak request.
+  const mixed = [
+    request({
+      id: "low",
+      timestamp: 1,
+      usage: usage({ promptTokens: 10 }),
+      modelLimits: { maxInputTokens: 100 },
+    }),
+    request({ id: "peak", timestamp: 2, usage: usage({ promptTokens: 900 }) }),
+  ];
+  assert.equal(contextLimitForPeak(mixed), null);
+  const mixedRing = buildContextRing(buildContextUsageSummary(mixed), mixed);
+  assert.equal(mixedRing.percent, null);
+  assert.equal(mixedRing.limit, null);
+  assert.equal(mixedRing.reason, NO_CONTEXT_LIMIT_REASON);
+
+  assert.deepEqual(buildContextRing(null, windowOnly), {
+    percent: null,
+    limit: null,
+    overLimit: false,
+    reason: NO_CONTEXT_LIMIT_REASON,
+  });
+  assert.deepEqual(buildContextRing(summary, []), {
+    percent: null,
+    limit: null,
+    overLimit: false,
+    reason: NO_CONTEXT_LIMIT_REASON,
+  });
+  assert.equal(contextLimitForPeak([]), null);
+});
+
+test("context ring percent text rounds half down to whole percent", () => {
+  assert.equal(formatContextRingPercent(0.125), "12%");
+  assert.equal(formatContextRingPercent(0.126), "13%");
+  assert.equal(formatContextRingPercent(0), "0%");
+  assert.equal(formatContextRingPercent(0.5), "50%");
+  assert.equal(formatContextRingPercent(1), "100%");
+  assert.equal(formatContextRingPercent(1.005), "100%");
+  assert.equal(formatContextRingPercent(1.171875), "117%");
+  assert.equal(formatContextRingPercent(Number.NaN), "—");
 });
 
 /* --------------------------------------------------------- component contract */

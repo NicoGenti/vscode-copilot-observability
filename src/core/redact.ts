@@ -312,6 +312,8 @@ export function redactRequest(request: Request): RedactedRequest {
             reasoningTokens: request.usage.reasoningTokens,
           },
     vote: request.vote,
+    // Card 019 Phase 1: numeric model limits, passthrough (no string redaction).
+    ...(request.modelLimits === undefined ? {} : { modelLimits: { ...request.modelLimits } }),
     // Card 017 Phase 1: structural agent id, explicit DR-3 passthrough (already
     // id-rule safe from normalization; safeStructuralId is defence in depth).
     agentId:

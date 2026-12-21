@@ -298,6 +298,13 @@ export interface Session {
   diagnostics: CoreDiagnostic[];
 }
 
+/** Finite-positive model limits carried from the stored model metadata (card 019). */
+export interface ModelLimits {
+  maxInputTokens?: number;
+  maxOutputTokens?: number;
+  maxContextWindowTokens?: number;
+}
+
 /** A normalized request. Content is retained for local display (card 009). */
 export interface Request {
   id: string;
@@ -308,6 +315,11 @@ export interface Request {
   waitMs: number | null;
   usage: TokenUsage | null;
   vote: number | null;
+  /**
+   * Stored model limits (card 019 Phase 1): numeric passthrough from
+   * `selectedModel.metadata`, each field optional. Never redacted (numbers only).
+   */
+  modelLimits?: ModelLimits;
   /**
    * Agent identity for this request (card 017 Phase 1): `requests[].agent.id`,
    * else `result.metadata.agentId`, gated through the DR-3 structural id rule
@@ -447,6 +459,8 @@ export interface RedactedRequest {
   waitMs: number | null;
   usage: TokenUsage | null;
   vote: number | null;
+  /** Stored model limits (card 019 Phase 1), numeric passthrough; absent when unreported. */
+  modelLimits?: ModelLimits;
   /** Structural agent id (card 017 Phase 1, DR-3 passthrough); `null` when absent. */
   agentId?: string | null;
   /** Structural tool-call counts and id-safe tool ids (card 017 Phase 2, DR-3). */
