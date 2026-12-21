@@ -127,8 +127,30 @@ export interface RedactedSession {
   tokenTotal: number | null;
   /** Origin-store key, or `null` when the session could not be tagged (DR-11). */
   originStore: StoreKey | null;
+  /** Classified session type + provenance (card 017 Phase 4). */
+  sessionType?: string | null;
+  sessionTypeSource?: "stored" | "derived" | null;
   parentId: string | null;
   childIds: string[];
+  /** Distinct sorted structural agent ids (card 017 Phase 1). */
+  agentIds?: string[];
+  /** Summed request tool-call counters (card 017 Phase 2). */
+  toolCallRoundCount?: number;
+  toolCallCount?: number;
+  toolInvocationCount?: number;
+  /** Capped union of request tool ids + honesty markers (card 017 Phase 2). */
+  toolIds?: string[];
+  toolIdCount?: number;
+  toolIdsTruncated?: boolean;
+  /** Capped MCP server union + honesty markers + `mcpRequestCount` (card 017 Phase 3). */
+  mcpServerIds?: string[];
+  mcpServerCount?: number;
+  mcpServerIdsTruncated?: boolean;
+  mcpRequestCount?: number;
+  /** Capped service-linkage union + honesty markers (card 017 Phase 5). */
+  serviceSessionIds?: string[];
+  serviceSessionIdCount?: number;
+  serviceSessionIdsTruncated?: boolean;
   diagnostics: CoreDiagnostic[];
 }
 
@@ -145,6 +167,22 @@ export interface RedactedRequest {
   waitMs: number | null;
   usage: TokenUsage | null;
   vote: number | null;
+  /** Structural agent id (card 017 Phase 1); `null` when absent. */
+  agentId?: string | null;
+  /** Structural tool-call surface (card 017 Phase 2): counts + id-safe tool ids only. */
+  toolCallRoundCount?: number;
+  toolCallCount?: number;
+  toolInvocationCount?: number;
+  /** First 64 sorted distinct tool ids; `toolIdCount` is the total distinct count. */
+  toolIds?: string[];
+  toolIdCount?: number;
+  toolIdsTruncated?: boolean;
+  /** MCP server surface (card 017 Phase 3): capped ids + honest counts. */
+  mcpServerIds?: string[];
+  mcpServerCount?: number;
+  mcpServerIdsTruncated?: boolean;
+  /** Service linkage key (card 017 Phase 5); `null` when absent/owner. */
+  serviceSessionId?: string | null;
   /**
    * Bounded chat-content preview; present only when the detail request opted in.
    * Card 015: the served object is the card-009 preview plus the step list.
@@ -460,6 +498,10 @@ export interface SessionMetrics {
   activeDays: number;
   firstRequestAt: number | null;
   lastRequestAt: number | null;
+  /** Per-tool request counts (card 017 Phase 2), sorted by `toolId`; opt-in detail only. */
+  toolUsage?: Array<{ toolId: string; requestCount: number }>;
+  /** Per-MCP-server request counts (card 017 Phase 3), sorted by `serverId`; opt-in detail only. */
+  mcpServerUsage?: Array<{ serverId: string; requestCount: number }>;
 }
 
 /** `GET /api/sessions?page&pageSize&sort&direction&project` envelope. */

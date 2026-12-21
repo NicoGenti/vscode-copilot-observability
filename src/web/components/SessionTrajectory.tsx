@@ -120,11 +120,15 @@ function TrajectoryItem({
   client,
   content,
   showContent,
+  toolCallCount,
+  mcpServerCount,
 }: {
   row: TrajectoryRow;
   client: ApiClient;
   content: ContentPreviewWithSteps | null;
   showContent: boolean;
+  toolCallCount: number;
+  mcpServerCount: number;
 }) {
   const iso = timestampIso(row.timestamp);
   const detailsId = useId();
@@ -180,6 +184,18 @@ function TrajectoryItem({
               {row.id}
             </dd>
           </div>
+          {toolCallCount > 0 ? (
+            <div>
+              <dt className="text-ink-muted">Tool calls</dt>
+              <dd className="text-ink-soft">{formatCount(toolCallCount)}</dd>
+            </div>
+          ) : null}
+          {mcpServerCount > 0 ? (
+            <div>
+              <dt className="text-ink-muted">MCP servers</dt>
+              <dd className="text-ink-soft">{formatCount(mcpServerCount)}</dd>
+            </div>
+          ) : null}
         </dl>
         {open ? (
           <div
@@ -845,6 +861,20 @@ export function SessionTrajectory({
     }
     return map;
   }, [detail]);
+  const toolCountByRequest = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const request of detail?.requests ?? []) {
+      map.set(request.id, request.toolCallCount ?? 0);
+    }
+    return map;
+  }, [detail]);
+  const mcpServerCountByRequest = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const request of detail?.requests ?? []) {
+      map.set(request.id, request.mcpServerCount ?? request.mcpServerIds?.length ?? 0);
+    }
+    return map;
+  }, [detail]);
   const votes = useMemo(() => summarizeVotes(detail?.requests ?? []), [detail]);
   const tokens = useMemo(() => requestTokenSum(detail?.requests ?? []), [detail]);
   const tokenBreakdown = useMemo(
@@ -909,6 +939,22 @@ export function SessionTrajectory({
   const metrics = detail.metrics;
   const diagnostics = session.diagnostics;
   const originStoreLabel = storeLabel(session.originStore);
+  const agentIds = session.agentIds ?? [];
+  // N3: cap the header list so an unbounded agentIds array cannot stretch it.
+  const shownAgentIds = agentIds.slice(0, 3);
+  const hiddenAgentCount = agentIds.length - shownAgentIds.length;
+  const sessionToolCallCount = session.toolCallCount ?? 0;
+  const sessionToolCallRoundCount = session.toolCallRoundCount ?? 0;
+  const sessionInvocationCount = session.toolInvocationCount ?? 0;
+  // M2: invocations are an ALTERNATIVE record of the same events, never summed;
+  // surface them only when present and different from the rounds count.
+  const showInvocationCount =
+    sessionInvocationCount > 0 && sessionInvocationCount !== sessionToolCallRoundCount;
+  const sessionToolIdCount = session.toolIdCount ?? session.toolIds?.length ?? 0;
+  // Phase 3 badge shows the server union count (the more honest structural
+  // headline; `mcpRequestCount` is a separate request-denominator figure).
+  const sessionMcpServerCount =
+    session.mcpServerCount ?? session.mcpServerIds?.length ?? 0;
   const hasChildren = detail.children.length > 0 || detail.unresolvedChildCount > 0;
   const childrenPanelId = `${childrenPrefix}-children-panel`;
   const childrenTitleId = `${childrenPrefix}-children-title`;
@@ -940,6 +986,33 @@ export function SessionTrajectory({
           <p className="font-mono text-xs text-ink-muted">
             session {session.id} · workspace {session.workspaceHash}
             {originStoreLabel !== null ? <> · store {originStoreLabel}</> : null}
+            {agentIds.length > 0 ? (
+              <>
+                {" "}
+                · agent {shownAgentIds.join(", ")}
+                {hiddenAgentCount > 0 ? ` +${hiddenAgentCount}` : ""}
+              </>
+            ) : null}
+            {sessionToolCallCount > 0 || sessionToolIdCount > 0 ? (
+              <>
+                {" "}
+                · {sessionToolCallCount} tool calls
+                {showInvocationCount ? ` (+${sessionInvocationCount} invocations)` : ""} ·{" "}
+                {sessionToolIdCount} tools
+              </>
+            ) : null}
+            {sessionMcpServerCount > 0 ? <> · MCP servers {sessionMcpServerCount}</> : null}
+            {session.sessionType !== null && session.sessionType !== undefined ? (
+              <>
+                {" "}
+                · type {session.sessionType}
+                {session.sessionTypeSource === "derived"
+                  ? " (derived)"
+                  : session.sessionTypeSource === "stored"
+                    ? " (stored)"
+                    : ""}
+              </>
+            ) : null}
           </p>
         </div>
         <div className="flex flex-wrap items-center justify-end gap-2">
@@ -1180,6 +1253,8 @@ export function SessionTrajectory({
                   client={client}
                   content={contentByRequest.get(row.id) ?? null}
                   showContent={showContent}
+                  toolCallCount={toolCountByRequest.get(row.id) ?? 0}
+                  mcpServerCount={mcpServerCountByRequest.get(row.id) ?? 0}
                 />
               ))}
             </ol>
