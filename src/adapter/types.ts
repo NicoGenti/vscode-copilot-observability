@@ -717,10 +717,45 @@ export interface RawSessionStateTurn {
 }
 
 /**
+ * `subagent.started` / `subagent.completed` / `subagent.failed` payload
+ * (card 019 Phase 3). Status is carried by the event type, never by a data key.
+ * `agentDescription` is deliberately NOT modelled/read (DR-2).
+ */
+export interface RawSessionStateSubagent {
+  toolCallId?: string;
+  agentName?: string;
+  agentDisplayName?: string;
+  model?: string;
+  parentToolCallId?: string;
+  agentType?: string;
+  executionMode?: string;
+  totalTokens?: number;
+  totalToolCalls?: number;
+  durationMs?: number;
+}
+
+/** `session.usage_info` payload (card 019 Phase 3). */
+export interface RawSessionStateUsageInfo {
+  currentTokens?: number;
+  tokenLimit?: number;
+  messagesLength?: number;
+}
+
+/** `session.usage_record` payload: only `usage.maxPromptTokens` is read (card 019). */
+export interface RawSessionStateUsageRecord {
+  usage?: { maxPromptTokens?: number };
+}
+
+/** `session.title_changed` payload (card 019 SC3b). */
+export interface RawSessionStateTitleChanged {
+  title?: string;
+}
+
+/**
  * One line of `~/.copilot/session-state/<uuid>/events.jsonl`.
  *
  * `data` keeps the whole raw record (wholesale retention, DR-11); the typed
- * carriers below are an additive view over the probe-verified keys of the five
+ * carriers below are an additive view over the probe-verified keys of the
  * modeled types only. A carrier is present only on its own event type and may
  * be a partial object (schema drift): consumers must treat every field as
  * optional.
@@ -743,6 +778,14 @@ export interface RawSessionStateEvent {
   toolExecution?: RawSessionStateToolExecution;
   /** `assistant.turn_start` / `assistant.turn_end` carrier. */
   turn?: RawSessionStateTurn;
+  /** `subagent.started` / `subagent.completed` / `subagent.failed` carrier. */
+  subagent?: RawSessionStateSubagent;
+  /** `session.usage_info` carrier. */
+  usageInfo?: RawSessionStateUsageInfo;
+  /** `session.usage_record` carrier. */
+  usageRecord?: RawSessionStateUsageRecord;
+  /** `session.title_changed` carrier. */
+  titleChanged?: RawSessionStateTitleChanged;
 }
 
 /** A CLI session-state directory: `workspace.yaml` + `events.jsonl`. */
@@ -756,6 +799,12 @@ export interface RawSessionStateSession {
   eventsPresent: boolean;
   eventCount: number;
   events: RawSessionStateEvent[];
+  /**
+   * Native input-context limit (card 019 Phase 3): first finite
+   * `session.usage_info.tokenLimit` else first finite
+   * `session.usage_record.usage.maxPromptTokens`; absent when neither exists.
+   */
+  contextTokenLimit?: number;
 }
 
 /** Where a project path mapping was resolved from. */

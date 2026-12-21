@@ -50,6 +50,8 @@ import type {
   RequestModelUsage,
   RequestTiming,
   Session,
+  SubagentInvocation,
+  SubagentInvocationStatus,
   TokenUsage,
   VirtualTurnStats,
 } from "./types.ts";
@@ -97,8 +99,14 @@ interface SessionAccumulator {
    */
   sdkSessionIds: Set<string>;
   title: Redactable | null;
-  titleSource: StorageClass | null;
+  titleSource: StorageClass | "session-state" | null;
   originStore: StoreKey | null;
+  /** CLI subagent invocation rows (card 019 Phase 3); null until supplied. */
+  subagentInvocations: SubagentInvocation[] | null;
+  subagentInvocationCount: number;
+  subagentInvocationsTruncated: boolean;
+  /** Native CLI context limit (card 019 Phase 3); null when absent. */
+  contextTokenLimit: number | null;
   /**
    * Session-type inputs (card 017 Phase 4). No persisted carrier was verified
    * by the 2026-12-21 structure-only probe, so `storedSessionType` is only
@@ -269,6 +277,10 @@ export function normalizeScan(
   for (const [key, accumulator] of sessions) {
     sessionIds.set(key, sessionIdFor(accumulator, key));
   }
+
+  // Card 019 Phase 3: attach session-state CLI enrichment (native context
+  // limit, subagent invocation rows, persisted title when no title exists).
+  applySessionStateEnrichment(result.sessionState ?? [], sessions, sessionIds);
 
   const projectPaths = resolveProjectPaths(sessions, result.projectMappings ?? []);
   const links = computeSessionLinks(result, sessions, sessionIds);
@@ -542,6 +554,182 @@ function userNamedSessionTitles(
   return titles;
 }
 
+/** Cap for the CLI subagent invocation rows (card 017 honesty-marker rule). */
+export const SUBAGENT_INVOCATION_CAP = 64;
+
+/**
+ * Pure CLI subagent invocation projection (card 019 Phase 3).
+ *
+ * One row per `subagent.started|completed|failed` event in event order; the
+ * status comes from the event type. `agentDescription` is never read (DR-2).
+ * Ids go through the DR-3 structural rule; rows are capped at 64 with the true
+ * event count + truncation flag.
+ */
+export function subagentInvocations(events: readonly RawSessionStateEvent[]): {
+  invocations: SubagentInvocation[];
+  count: number;
+  truncated: boolean;
+} {
+  const invocations: SubagentInvocation[] = [];
+  let count = 0;
+  const fallbackOccurrences = new Map<string, number>();
+  for (const event of events) {
+    const status: SubagentInvocationStatus | null =
+      event.type === "subagent.started"
+        ? "started"
+        : event.type === "subagent.completed"
+          ? "completed"
+          : event.type === "subagent.failed"
+            ? "failed"
+            : null;
+    if (status === null) continue;
+    count += 1;
+    if (invocations.length >= SUBAGENT_INVOCATION_CAP) continue;
+    const subagent = event.subagent;
+    const rawId =
+      nonEmpty(event.id) ??
+      nonEmpty(subagent?.toolCallId) ??
+      fallbackSubagentEventIdentity(event, fallbackOccurrences);
+    const name = nonEmpty(subagent?.agentName);
+    const displayName = nonEmpty(subagent?.agentDisplayName);
+    const parentToolCallId = nonEmpty(subagent?.parentToolCallId);
+    invocations.push({
+      id: structuralIdFor("subagent", rawId),
+      name: name === null ? null : asRedactable(name),
+      displayName: displayName === null ? null : asRedactable(displayName),
+      status,
+      totalTokens: finiteOrNull(subagent?.totalTokens),
+      totalToolCalls: finiteOrNull(subagent?.totalToolCalls),
+      durationMs: finiteOrNull(subagent?.durationMs),
+      parentToolCallId:
+        parentToolCallId === null ? null : structuralIdFor("tool", parentToolCallId),
+    });
+  }
+  return {
+    invocations,
+    count,
+    truncated: count > invocations.length,
+  };
+}
+
+/**
+ * Stable fallback identity for a subagent event without `event.id` /
+ * `toolCallId`: timestamp + 1-based occurrence among events sharing that
+ * timestamp. Inserting an earlier event with a different timestamp never
+ * changes later events' ids; the caller hashes through the DR-3 id rule.
+ */
+function fallbackSubagentEventIdentity(
+  event: RawSessionStateEvent,
+  occurrences: Map<string, number>,
+): string {
+  const timestamp =
+    event.timestamp !== undefined
+      ? String(event.timestamp)
+      : event.occurredAt !== undefined && event.occurredAt.length > 0
+        ? event.occurredAt
+        : "no-timestamp";
+  const index = (occurrences.get(timestamp) ?? 0) + 1;
+  occurrences.set(timestamp, index);
+  return `${timestamp}-subagent-${index}`;
+}
+
+/** Session-state -> session accumulator key resolver (card 019 Phase 3). */
+function buildSessionKeyResolver(
+  sessions: ReadonlyMap<string, SessionAccumulator>,
+  sessionIds: ReadonlyMap<string, string>,
+): (value: string | undefined) => string | undefined {
+  const aliasToId = buildSessionAliasMap(sessions, sessionIds);
+  const keyById = new Map<string, string>();
+  for (const [key, id] of sessionIds) keyById.set(id, key);
+  return (value: string | undefined): string | undefined => {
+    if (value === undefined || value.length === 0) return undefined;
+    for (const candidate of idAliases(value)) {
+      const id = aliasToId.get(candidate);
+      if (id === undefined) continue;
+      const key = keyById.get(id);
+      if (key !== undefined) return key;
+    }
+    return undefined;
+  };
+}
+
+/**
+ * Core-only fallback for the native CLI context limit (card 019 Phase 3).
+ *
+ * The adapter's `contextTokenLimitFromEvents` (`src/adapter/index.ts`) is the
+ * authoritative first-finite-`usage_info.tokenLimit`-else-`usage_record`
+ * extraction and populates `RawSessionStateSession.contextTokenLimit`; this
+ * helper runs only when that adapter value is absent (hand-built records).
+ * Both paths are pinned by the session-state fixture legs.
+ */
+function contextLimitFromState(state: RawSessionStateSession): number | null {
+  const explicit = finiteOrNull(state.contextTokenLimit);
+  if (explicit !== null && explicit > 0) return explicit;
+  let tokenLimit: number | null = null;
+  let maxPrompt: number | null = null;
+  for (const event of state.events) {
+    if (event.type === "session.usage_info" && tokenLimit === null) {
+      const value = finiteOrNull(event.usageInfo?.tokenLimit);
+      if (value !== null && value > 0) tokenLimit = value;
+    } else if (event.type === "session.usage_record" && maxPrompt === null) {
+      const value = finiteOrNull(event.usageRecord?.usage?.maxPromptTokens);
+      if (value !== null && value > 0) maxPrompt = value;
+    }
+  }
+  return tokenLimit ?? maxPrompt;
+}
+
+/**
+ * Apply session-state CLI enrichment to the matching session accumulators
+ * (card 019 Phase 3): native context limit, subagent invocations, and the
+ * persisted `session.title_changed` title only when no title was recorded.
+ */
+function applySessionStateEnrichment(
+  sessionState: readonly RawSessionStateSession[],
+  sessions: ReadonlyMap<string, SessionAccumulator>,
+  sessionIds: ReadonlyMap<string, string>,
+): void {
+  if (sessionState.length === 0) return;
+  const keyFor = buildSessionKeyResolver(sessions, sessionIds);
+  const eventsByKey = new Map<string, RawSessionStateEvent[]>();
+
+  for (const state of sessionState) {
+    const key = keyFor(state.sessionId);
+    if (key === undefined) continue;
+    const accumulator = sessions.get(key);
+    if (accumulator === undefined) continue;
+    if (accumulator.contextTokenLimit === null) {
+      accumulator.contextTokenLimit = contextLimitFromState(state);
+    }
+    const bucket = eventsByKey.get(key);
+    if (bucket === undefined) eventsByKey.set(key, [...state.events]);
+    else bucket.push(...state.events);
+  }
+
+  for (const [key, events] of eventsByKey) {
+    const accumulator = sessions.get(key);
+    if (accumulator === undefined) continue;
+    if (accumulator.title === null) {
+      let stateTitle: string | null = null;
+      for (const event of events) {
+        if (event.type !== "session.title_changed") continue;
+        const candidate = nonEmpty(event.titleChanged?.title);
+        if (candidate !== null) stateTitle = candidate;
+      }
+      if (stateTitle !== null) {
+        accumulator.title = asRedactable(stateTitle);
+        accumulator.titleSource = "session-state";
+      }
+    }
+    const projected = subagentInvocations(events);
+    if (projected.count > 0) {
+      accumulator.subagentInvocations = projected.invocations;
+      accumulator.subagentInvocationCount = projected.count;
+      accumulator.subagentInvocationsTruncated = projected.truncated;
+    }
+  }
+}
+
 /** Canonical store key or `null` for an untagged/unknown raw value (DR-11). */
 function storeKeyOrNull(value: string | undefined): StoreKey | null {
   return typeof value === "string" && (STORE_KEYS as readonly string[]).includes(value)
@@ -620,6 +808,10 @@ function createSessionAccumulator(key: string, raw: RawSession): SessionAccumula
     title: null,
     titleSource: null,
     originStore: storeKeyOrNull(raw.originStore),
+    subagentInvocations: null,
+    subagentInvocationCount: 0,
+    subagentInvocationsTruncated: false,
+    contextTokenLimit: null,
     storedSessionType: rawSessionTypeHint(raw),
     provider: null,
     hostType: null,
@@ -1644,6 +1836,16 @@ function materializeSession(
     serviceSessionIds: cappedServiceIds.serviceSessionIds,
     serviceSessionIdCount: cappedServiceIds.serviceSessionIdCount,
     serviceSessionIdsTruncated: cappedServiceIds.serviceSessionIdsTruncated,
+    ...(accumulator.contextTokenLimit === null
+      ? {}
+      : { contextTokenLimit: accumulator.contextTokenLimit }),
+    ...(accumulator.subagentInvocations === null
+      ? {}
+      : {
+          subagentInvocations: accumulator.subagentInvocations,
+          subagentInvocationCount: accumulator.subagentInvocationCount,
+          subagentInvocationsTruncated: accumulator.subagentInvocationsTruncated,
+        }),
     hasTokenUsage: sessionRequests.some((request) => request.usage !== null),
     tokenTotal: computeTokenTotal(sessionRequests),
     originStore: accumulator.originStore,

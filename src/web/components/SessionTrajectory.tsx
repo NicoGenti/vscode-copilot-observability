@@ -67,15 +67,35 @@ function DetailField({
   label,
   value,
   mono = false,
+  primary,
 }: {
   label: string;
   value: string;
   mono?: boolean;
+  primary?: string;
 }) {
   return (
     <div className="min-w-0">
       <dt className="text-ink-muted">{label}</dt>
-      <dd className={mono ? "break-all font-mono text-ink-soft" : "text-ink-soft"}>{value}</dd>
+      {primary !== undefined ? (
+        <dd className="text-ink-soft">
+          <span className="block truncate font-medium text-ink" title={primary}>
+            {primary}
+          </span>
+          <span
+            className={
+              mono
+                ? "block break-all font-mono text-xs text-ink-muted"
+                : "block text-xs text-ink-muted"
+            }
+            title={value}
+          >
+            {value}
+          </span>
+        </dd>
+      ) : (
+        <dd className={mono ? "break-all font-mono text-ink-soft" : "text-ink-soft"}>{value}</dd>
+      )}
     </div>
   );
 }
@@ -89,6 +109,7 @@ function DetailField({
  */
 function TrajectoryItem({
   row,
+  sessionTitle,
   client,
   content,
   showContent,
@@ -96,6 +117,7 @@ function TrajectoryItem({
   mcpServerCount,
 }: {
   row: TrajectoryRow;
+  sessionTitle: string;
   client: ApiClient;
   content: ContentPreviewWithSteps | null;
   showContent: boolean;
@@ -178,7 +200,7 @@ function TrajectoryItem({
           >
             <dl className="grid grid-cols-1 gap-x-4 gap-y-2 text-xs sm:grid-cols-2 lg:grid-cols-3">
               <DetailField label="Request ID" value={row.id} mono />
-              <DetailField label="Session ID" value={row.sessionId} mono />
+              <DetailField label="Session ID" value={row.sessionId} mono primary={sessionTitle} />
               <DetailField label="Timestamp" value={formatTimestamp(row.timestamp)} />
               <DetailField label="Model" value={row.modelId || "—"} />
               <DetailField
@@ -1133,6 +1155,7 @@ export function SessionTrajectory({
                 <TrajectoryItem
                   key={`${row.id}-${row.index}`}
                   row={row}
+                  sessionTitle={session.title}
                   client={client}
                   content={contentByRequest.get(row.id) ?? null}
                   showContent={showContent}

@@ -216,6 +216,33 @@ export interface TokenUsage {
 /** Provenance of a session-type classification (card 017 Phase 4). */
 export type SessionTypeSource = "stored" | "derived" | null;
 
+/** Status of a CLI subagent invocation event (card 019 Phase 3). */
+export type SubagentInvocationStatus = "started" | "completed" | "failed";
+
+/** One CLI subagent invocation row (`events.jsonl` event order, card 019). */
+export interface SubagentInvocation {
+  id: string;
+  name: Redactable | null;
+  displayName: Redactable | null;
+  status: SubagentInvocationStatus;
+  totalTokens: number | null;
+  totalToolCalls: number | null;
+  durationMs: number | null;
+  parentToolCallId: string | null;
+}
+
+/** Outbound mirror of a CLI subagent invocation row. */
+export interface RedactedSubagentInvocation {
+  id: string;
+  name: string | null;
+  displayName: string | null;
+  status: SubagentInvocationStatus;
+  totalTokens: number | null;
+  totalToolCalls: number | null;
+  durationMs: number | null;
+  parentToolCallId: string | null;
+}
+
 /** A normalized session. `title`/locations/usernames remain redactable. */
 export interface Session {
   id: string;
@@ -295,6 +322,16 @@ export interface Session {
   serviceSessionIds?: string[];
   serviceSessionIdCount?: number;
   serviceSessionIdsTruncated?: boolean;
+  /**
+   * CLI subagent invocations from `events.jsonl` (card 019 Phase 3), event
+   * order, capped at 64 with `subagentInvocationCount` (true total) +
+   * `subagentInvocationsTruncated`. Absent for chat/store sessions (DR-11).
+   */
+  subagentInvocations?: SubagentInvocation[];
+  subagentInvocationCount?: number;
+  subagentInvocationsTruncated?: boolean;
+  /** Native CLI input-context limit from `usage_info`/`usage_record` (card 019). */
+  contextTokenLimit?: number;
   diagnostics: CoreDiagnostic[];
 }
 
@@ -443,6 +480,12 @@ export interface RedactedSession {
   serviceSessionIds?: string[];
   serviceSessionIdCount?: number;
   serviceSessionIdsTruncated?: boolean;
+  /** CLI subagent invocations (card 019 Phase 3); absent for chat/store sessions. */
+  subagentInvocations?: RedactedSubagentInvocation[];
+  subagentInvocationCount?: number;
+  subagentInvocationsTruncated?: boolean;
+  /** Native CLI input-context limit (card 019 Phase 3); absent when not recorded. */
+  contextTokenLimit?: number;
   diagnostics: CoreDiagnostic[];
 }
 

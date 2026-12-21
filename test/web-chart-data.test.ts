@@ -1067,6 +1067,39 @@ test("subagent summary renders the empty state counts without inventing rows", (
   });
 });
 
+test("context ring prefers the CLI session contextTokenLimit over the peak request limit (019 P3)", () => {
+  const requests = [
+    request({
+      id: "a",
+      timestamp: 1,
+      usage: usage({ promptTokens: 50000 }),
+      modelLimits: { maxInputTokens: 100000 },
+    }),
+  ];
+  const summary = buildContextUsageSummary(requests);
+  const ring = buildContextRing(summary, requests, 200000);
+  assert.deepEqual(ring, {
+    percent: 0.25,
+    limit: 200000,
+    overLimit: false,
+    reason: null,
+  });
+  // Absent/invalid session limit falls back to the peak request limit.
+  assert.equal(buildContextRing(summary, requests, null).limit, 100000);
+  assert.equal(buildContextRing(summary, requests, 0).limit, 100000);
+  assert.equal(buildContextRing(summary, requests, Number.NaN).limit, 100000);
+
+  const over = buildContextRing(summary, requests, 25000);
+  assert.equal(over.percent, 2);
+  assert.equal(over.overLimit, true);
+
+  const bare = [request({ id: "b", timestamp: 1, usage: usage({ promptTokens: 10 }) })];
+  assert.equal(
+    buildContextRing(buildContextUsageSummary(bare), bare, null).reason,
+    NO_CONTEXT_LIMIT_REASON,
+  );
+});
+
 /* --------------------------------------------------------- component contract */
 
 test("SessionCharts renders both series with null gaps and no data fetch", async () => {

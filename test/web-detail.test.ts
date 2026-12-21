@@ -676,6 +676,10 @@ test("Session group row expands ranked subagent rows from payload children (019 
 
   // MEDIUM-2 branch pins: the empty sentence means 0 linked AND 0 unresolved;
   // unresolved-only gets its own note; rows + unresolved appends the note.
+  assert.ok(region.includes("subagents.totalCount === 0"));
+  assert.ok(
+    region.includes("linked subagent references could not be resolved to sessions."),
+  );
   const branchStart = region.indexOf('aria-label="Session subagents"');
   assert.notEqual(branchStart, -1, "Session subagents region missing");
   const branches = region.slice(branchStart);
@@ -714,6 +718,63 @@ test("Session group row expands ranked subagent rows from payload children (019 
     ),
     "host line passes children/unresolvedChildCount from the detail payload",
   );
+});
+
+/* ------------------------------------------- CLI enrichment (019 P3) */
+
+test("CLI session-state enrichment renders invocations and prefers the native context limit (019 P3)", async () => {
+  const panel = await readFile(
+    join(WEB_ROOT, "components", "SessionContextPanel.tsx"),
+    "utf8",
+  );
+  const trajectory = await readFile(
+    join(WEB_ROOT, "components", "SessionTrajectory.tsx"),
+    "utf8",
+  );
+
+  // Ring prefers session.contextTokenLimit while keeping the peak-limit call.
+  assert.ok(panel.includes("session.contextTokenLimit === undefined"));
+  assert.ok(panel.includes("buildContextRing(summary, requests, session.contextTokenLimit)"));
+  assert.ok(panel.includes("buildContextRing(summary, requests)"));
+  assert.ok(panel.includes("session.contextTokenLimit === undefined"));
+
+  // CLI invocation rows live inside the existing Session subagents region.
+  const marker = 'aria-label="Session subagents"';
+  const componentStart = panel.indexOf("function SessionSubagents");
+  assert.notEqual(componentStart, -1, "SessionSubagents sub-component missing");
+  const markerIndex = panel.indexOf(marker);
+  assert.notEqual(markerIndex, -1, "Session subagents region missing");
+  assert.ok(markerIndex > componentStart);
+  const region = panel.slice(componentStart);
+  assert.ok(panel.indexOf("CLI subagent events") > markerIndex);
+  for (const needle of [
+    "session.subagentInvocations ?? []",
+    "session.subagentInvocationCount",
+    "session.subagentInvocationsTruncated",
+    "{invocations.length > 0 ? (",
+    "CLI subagent events",
+    "subagent events",
+    "invocation.displayName ?? invocation.name",
+    "invocation.status",
+    "invocation.totalTokens",
+    "invocation.totalToolCalls",
+    "invocation.durationMs",
+    "formatDuration(invocation.durationMs)",
+    "Showing first ",
+    "invocations.",
+  ]) {
+    assert.ok(region.includes(needle), `missing CLI invocation contract ${needle}`);
+  }
+
+  // SC3b: title-first Session ID display, raw id demoted with the pinned label kept.
+  assert.ok(
+    trajectory.includes(
+      'label="Session ID" value={row.sessionId} mono primary={sessionTitle}',
+    ),
+  );
+  assert.ok(trajectory.includes("sessionTitle={session.title}"));
+  assert.ok(trajectory.includes("title={primary}"));
+  assert.ok(trajectory.includes("sessionTitle: string;"));
 });
 
 /* ------------------------------------------- context breakdown (018 P2) */

@@ -151,7 +151,28 @@ export interface RedactedSession {
   serviceSessionIds?: string[];
   serviceSessionIdCount?: number;
   serviceSessionIdsTruncated?: boolean;
+  /** CLI subagent invocations (card 019 Phase 3), event order, capped at 64. */
+  subagentInvocations?: RedactedSubagentInvocation[];
+  subagentInvocationCount?: number;
+  subagentInvocationsTruncated?: boolean;
+  /** Native CLI input-context limit (card 019 Phase 3); absent when unreported. */
+  contextTokenLimit?: number;
   diagnostics: CoreDiagnostic[];
+}
+
+/** Status of a CLI subagent invocation event (card 019 Phase 3). */
+export type SubagentInvocationStatus = "started" | "completed" | "failed";
+
+/** Outbound CLI subagent invocation row (card 019 Phase 3). */
+export interface RedactedSubagentInvocation {
+  id: string;
+  name: string | null;
+  displayName: string | null;
+  status: SubagentInvocationStatus;
+  totalTokens: number | null;
+  totalToolCalls: number | null;
+  durationMs: number | null;
+  parentToolCallId: string | null;
 }
 
 /** Finite-positive model limits mirrored from `selectedModel.metadata` (card 019). */

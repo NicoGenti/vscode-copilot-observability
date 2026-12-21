@@ -27,7 +27,7 @@ import {
   type ContextSplitRow,
   type ContextUsageSummary,
 } from "../lib/chart-data.ts";
-import { formatCount, formatTokens, shortModel } from "../lib/format.ts";
+import { formatCount, formatDuration, formatTokens, shortModel } from "../lib/format.ts";
 import { formatPercent } from "../lib/overview.ts";
 import type { DetailDensity } from "../lib/sessions.ts";
 import { sessionCacheRatio } from "../lib/trajectory.ts";
@@ -93,7 +93,13 @@ function ContextUsageBody({
   const usage = useMemo(() => hasUsage(requests), [requests]);
   const summary = useMemo(() => buildContextUsageSummary(requests), [requests]);
   const series = useMemo(() => buildContextAddedSeries(requests), [requests]);
-  const ring = useMemo(() => buildContextRing(summary, requests), [summary, requests]);
+  const ring = useMemo(
+    () =>
+      session.contextTokenLimit === undefined
+        ? buildContextRing(summary, requests)
+        : buildContextRing(summary, requests, session.contextTokenLimit),
+    [summary, requests, session.contextTokenLimit],
+  );
   const ratio = sessionCacheRatio(metrics?.usage ?? null);
   const ratioAnomalous = hasAnomalousCacheRatio(requests, metrics);
   const ratioLabel = ratioDisplayText(ratio, ratioAnomalous);
@@ -370,6 +376,7 @@ function ContextBreakdownContent({
   return (
     <>
       <SessionSubagents
+        session={session}
         summary={summary}
         children={children}
         unresolvedChildCount={unresolvedChildCount}
@@ -502,10 +509,12 @@ function ContextBreakdownContent({
  * strings and render verbatim; no other free-form string is shown (DR-2).
  */
 function SessionSubagents({
+  session,
   summary,
   children,
   unresolvedChildCount,
 }: {
+  session: RedactedSession;
   summary: ContextUsageSummary | null;
   children: readonly RedactedSession[];
   unresolvedChildCount: number;
@@ -516,6 +525,10 @@ function SessionSubagents({
     () => buildSubagentSummary(children, unresolvedChildCount),
     [children, unresolvedChildCount],
   );
+  const invocations = session.subagentInvocations ?? [];
+  const subagentInvocationCount = session.subagentInvocationCount ?? invocations.length;
+  const invocationsTruncated =
+    session.subagentInvocationsTruncated === true || subagentInvocationCount > invocations.length;
   const panelId = `${prefix}-subagents-panel`;
   const titleId = `${prefix}-session-group-title`;
 
@@ -598,6 +611,60 @@ function SessionSubagents({
               ) : null}
             </>
           )}
+          {invocations.length > 0 ? (
+            <div className="space-y-1 border-t border-hairline pt-2">
+              <p className="text-xs font-semibold uppercase tracking-wide text-ink-muted">
+                CLI subagent events
+              </p>
+              <p className="text-xs text-ink-muted">
+                {formatCount(subagentInvocationCount)} subagent events
+              </p>
+              <ul className="space-y-1">
+                {invocations.map((invocation) => (
+                  <li
+                    key={invocation.id}
+                    className="glass-raised flex flex-wrap items-center justify-between gap-2 p-2"
+                  >
+                    <span
+                      className="min-w-0 truncate text-xs font-medium text-ink-soft"
+                      title={invocation.displayName ?? invocation.name ?? "subagent"}
+                    >
+                      {invocation.displayName ?? invocation.name ?? "subagent"}
+                    </span>
+                    <span className="flex flex-wrap items-center gap-2 text-xs text-ink-muted">
+                      <span
+                        className="badge"
+                        data-tone={
+                          invocation.status === "failed"
+                            ? "down"
+                            : invocation.status === "completed"
+                              ? "up"
+                              : "accent"
+                        }
+                      >
+                        {invocation.status}
+                      </span>
+                      {invocation.totalTokens !== null ? (
+                        <span>{formatTokens(invocation.totalTokens)} tokens</span>
+                      ) : null}
+                      {invocation.totalToolCalls !== null ? (
+                        <span>{formatCount(invocation.totalToolCalls)} tool calls</span>
+                      ) : null}
+                      {invocation.durationMs !== null ? (
+                        <span>{formatDuration(invocation.durationMs)}</span>
+                      ) : null}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+              {invocationsTruncated ? (
+                <p className="text-xs text-ink-muted">
+                  Showing first {formatCount(invocations.length)} of{" "}
+                  {formatCount(subagentInvocationCount)} invocations.
+                </p>
+              ) : null}
+            </div>
+          ) : null}
         </div>
       ) : null}
     </section>

@@ -49,11 +49,15 @@ import type {
   RawSessionStateFileEdit,
   RawSessionStateSession,
   RawSessionStateShellExecution,
+  RawSessionStateSubagent,
+  RawSessionStateTitleChanged,
   RawSessionStateToolError,
   RawSessionStateToolExecution,
   RawSessionStateToolRequest,
   RawSessionStateToolResult,
   RawSessionStateTurn,
+  RawSessionStateUsageInfo,
+  RawSessionStateUsageRecord,
   RawSessionStateUserMessage,
   RawSessionStateWorkspace,
   RawStoreChatLink,
@@ -1173,6 +1177,7 @@ async function scanSessionState(
       );
     }
 
+    const contextTokenLimit = contextTokenLimitFromEvents(events);
     sessions.push({
       sessionId,
       relativePath,
@@ -1181,6 +1186,7 @@ async function scanSessionState(
       eventsPresent,
       eventCount: events.length,
       events,
+      ...(contextTokenLimit === undefined ? {} : { contextTokenLimit }),
     });
   }
 
@@ -1360,9 +1366,73 @@ function extractSessionStateCarriers(
       event.turn = carrier;
       return;
     }
+    case "subagent.started":
+    case "subagent.completed":
+    case "subagent.failed": {
+      // Status comes from the event type; `agentDescription` is never read (DR-2).
+      const carrier: RawSessionStateSubagent = {};
+      assignString(carrier, "toolCallId", data, "toolCallId");
+      assignString(carrier, "agentName", data, "agentName");
+      assignString(carrier, "agentDisplayName", data, "agentDisplayName");
+      assignString(carrier, "model", data, "model");
+      assignString(carrier, "parentToolCallId", data, "parentToolCallId");
+      assignString(carrier, "agentType", data, "agentType");
+      assignString(carrier, "executionMode", data, "executionMode");
+      assignNumber(carrier, "totalTokens", data, "totalTokens");
+      assignNumber(carrier, "totalToolCalls", data, "totalToolCalls");
+      assignNumber(carrier, "durationMs", data, "durationMs");
+      event.subagent = carrier;
+      return;
+    }
+    case "session.usage_info": {
+      const carrier: RawSessionStateUsageInfo = {};
+      assignNumber(carrier, "currentTokens", data, "currentTokens");
+      assignNumber(carrier, "tokenLimit", data, "tokenLimit");
+      assignNumber(carrier, "messagesLength", data, "messagesLength");
+      event.usageInfo = carrier;
+      return;
+    }
+    case "session.usage_record": {
+      const carrier: RawSessionStateUsageRecord = {};
+      const usage = asRecord(data.usage);
+      const maxPromptTokens = usage === undefined ? undefined : numberField(usage, "maxPromptTokens");
+      if (maxPromptTokens !== undefined && maxPromptTokens > 0) {
+        carrier.usage = { maxPromptTokens };
+      }
+      event.usageRecord = carrier;
+      return;
+    }
+    case "session.title_changed": {
+      const carrier: RawSessionStateTitleChanged = {};
+      assignString(carrier, "title", data, "title");
+      event.titleChanged = carrier;
+      return;
+    }
     default:
       return;
   }
+}
+
+/** Native CLI context limit: first finite usage_info.tokenLimit, else usage_record. */
+function contextTokenLimitFromEvents(
+  events: readonly RawSessionStateEvent[],
+): number | undefined {
+  let tokenLimit: number | undefined;
+  let maxPrompt: number | undefined;
+  for (const event of events) {
+    if (event.type === "session.usage_info" && tokenLimit === undefined) {
+      const value = event.usageInfo?.tokenLimit;
+      if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+        tokenLimit = value;
+      }
+    } else if (event.type === "session.usage_record" && maxPrompt === undefined) {
+      const value = event.usageRecord?.usage?.maxPromptTokens;
+      if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+        maxPrompt = value;
+      }
+    }
+  }
+  return tokenLimit ?? maxPrompt;
 }
 
 /** Attachment metadata only: no asset content is ever read into the carrier. */
@@ -2320,11 +2390,15 @@ export type {
   RawSessionStateFileEdit,
   RawSessionStateSession,
   RawSessionStateShellExecution,
+  RawSessionStateSubagent,
+  RawSessionStateTitleChanged,
   RawSessionStateToolError,
   RawSessionStateToolExecution,
   RawSessionStateToolRequest,
   RawSessionStateToolResult,
   RawSessionStateTurn,
+  RawSessionStateUsageInfo,
+  RawSessionStateUsageRecord,
   RawSessionStateUserMessage,
   RawSessionStateWorkspace,
   RawSnapshotRequest,

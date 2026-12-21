@@ -446,21 +446,27 @@ function requestInputLimit(request: RedactedRequest): number | null {
 }
 
 /**
- * Ring percentage: `peakPromptTokens ÷ maxInputTokens` of that same request.
+ * Ring percentage: `peakPromptTokens ÷ limit`.
+ *
+ * Card 019 Phase 3: the CLI-native `session.contextTokenLimit` (when supplied
+ * and finite positive) is preferred over the per-request
+ * `summary.peakContextLimit`; `maxContextWindowTokens` is never used.
  * No limit ⇒ `{ percent: null, limit: null, reason: NO_CONTEXT_LIMIT_REASON }`.
  * The percentage is the real ratio (unclamped); the component clamps the fill.
- * `summary.peakContextLimit` is the single source of the denominator, computed
- * in the same peak scan as `peakPromptTokens`; `_requests` stays in the
- * signature for API compatibility and is never re-scanned here.
+ * `_requests` stays in the signature for API compatibility; it is never
+ * re-scanned here.
  */
 export function buildContextRing(
   summary: ContextUsageSummary | null,
   _requests: readonly RedactedRequest[],
+  sessionContextTokenLimit: number | null = null,
 ): ContextRing {
   if (summary === null || summary.peakPromptTokens === null) {
     return { percent: null, limit: null, overLimit: false, reason: NO_CONTEXT_LIMIT_REASON };
   }
-  const limit = summary.peakContextLimit;
+  const sessionLimit = finiteOrNull(sessionContextTokenLimit);
+  const limit =
+    sessionLimit !== null && sessionLimit > 0 ? sessionLimit : summary.peakContextLimit;
   if (limit === null) {
     return { percent: null, limit: null, overLimit: false, reason: NO_CONTEXT_LIMIT_REASON };
   }

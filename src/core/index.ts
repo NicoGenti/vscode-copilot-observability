@@ -7,7 +7,11 @@
  */
 
 export * from "./types.ts";
-export { normalizeScan } from "./normalize.ts";
+export {
+  normalizeScan,
+  SUBAGENT_INVOCATION_CAP,
+  subagentInvocations,
+} from "./normalize.ts";
 export { runScan } from "./scan.ts";
 export type { RunScanOptions } from "./scan.ts";
 export type { MetricsRequest, MetricsSession } from "./metrics.ts";

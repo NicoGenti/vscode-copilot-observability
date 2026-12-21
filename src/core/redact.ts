@@ -197,6 +197,7 @@ const STRUCTURAL_ID_KEYS = new Set([
   "sessionType",
   "serviceSessionId",
   "serviceSessionIds",
+  "parentToolCallId",
 ]);
 
 /**
@@ -279,6 +280,36 @@ export function redactSession(session: Session): RedactedSession {
     serviceSessionIdCount:
       session.serviceSessionIdCount ?? session.serviceSessionIds?.length ?? 0,
     serviceSessionIdsTruncated: session.serviceSessionIdsTruncated ?? false,
+    // Card 019 Phase 3: only present for CLI sessions with session-state data.
+    ...(session.contextTokenLimit === undefined
+      ? {}
+      : { contextTokenLimit: session.contextTokenLimit }),
+    ...(session.subagentInvocations === undefined
+      ? {}
+      : {
+          subagentInvocations: session.subagentInvocations.map((invocation) => ({
+            id: safeStructuralId(invocation.id),
+            name:
+              invocation.name === null
+                ? null
+                : redactTitle(invocation.name, invocation.id),
+            displayName:
+              invocation.displayName === null
+                ? null
+                : redactTitle(invocation.displayName, invocation.id),
+            status: invocation.status,
+            totalTokens: invocation.totalTokens,
+            totalToolCalls: invocation.totalToolCalls,
+            durationMs: invocation.durationMs,
+            parentToolCallId:
+              invocation.parentToolCallId === null
+                ? null
+                : safeStructuralId(invocation.parentToolCallId),
+          })),
+          subagentInvocationCount:
+            session.subagentInvocationCount ?? session.subagentInvocations.length,
+          subagentInvocationsTruncated: session.subagentInvocationsTruncated ?? false,
+        }),
     // Per-session diagnostics share the scan-bucket masking (summarizeScanDiagnostics).
     // Owner decision 2026-12-02: masked labels on the trajectory/detail panels are
     // the accepted trade-off vs the card-002 showProjectPaths posture (P8 memo).
@@ -565,6 +596,14 @@ function redactByKey(key: string, value: string): string {
       // Titles are short user-authored labels and pass verbatim (2026-11-27
       // posture); chat bodies never reach a `title` field.
       return redactTitle(value, value);
+    case "name":
+    case "displayName":
+      // Card 019 Phase 3: CLI subagent labels use the same short-label posture.
+      return redactTitle(value, value);
+    case "status":
+      return value === "started" || value === "completed" || value === "failed"
+        ? value
+        : redactText(value);
     case "initialLocation":
     case "projectPath":
       return redactText(value, "location");
