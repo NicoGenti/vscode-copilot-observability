@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import type { RedactedRequest, TokenUsage } from "../src/web/lib/apiTypes.ts";
 import { storeLabel } from "../src/web/lib/apiTypes.ts";
 import { formatTokens } from "../src/web/lib/format.ts";
+import { buildContextSplits } from "../src/web/lib/chart-data.ts";
 import {
   createDetailDensityPreferenceStore,
   DETAIL_DENSITY_STORAGE_KEY,
@@ -14,7 +15,6 @@ import {
 } from "../src/web/lib/sessions.ts";
 import {
   buildTrajectory,
-  requestTokenBreakdown,
   TRAJECTORY_VISIBLE_ITEMS,
   trajectoryIsScrollable,
 } from "../src/web/lib/trajectory.ts";
@@ -77,20 +77,13 @@ const BLOCKED_STORAGE: StorageLike = {
   },
 };
 
-const EMPTY_BREAKDOWN = {
-  promptTokens: null,
-  outputTokens: null,
-  cachedTokens: null,
-  reasoningTokens: null,
-  totalTokens: null,
-};
+/* ------------------------------------- context splits (R8 → card 018 P3) */
 
-/* ------------------------------------------------- token distribution (R8) */
-
-test("requestTokenBreakdown sums each counter and skips absent usage", () => {
-  const breakdown = requestTokenBreakdown([
+test("buildContextSplits sums each counter per model and skips absent usage", () => {
+  const splits = buildContextSplits([
     request({
       id: "a",
+      modelId: "gpt-4o",
       usage: usage({
         promptTokens: 100,
         outputTokens: 40,
@@ -99,37 +92,70 @@ test("requestTokenBreakdown sums each counter and skips absent usage", () => {
         reasoningTokens: 5,
       }),
     }),
-    // No total: requestTokenTotal degrades to prompt + output (60).
-    request({ id: "b", usage: usage({ promptTokens: 50, outputTokens: 10 }) }),
-    request({ id: "c" }),
+    // No total: contextRequestTotal degrades to prompt + output (60).
+    request({
+      id: "b",
+      modelId: "gpt-4o",
+      usage: usage({ promptTokens: 50, outputTokens: 10 }),
+    }),
+    request({ id: "c", modelId: "gpt-4o" }),
   ]);
 
-  assert.deepEqual(breakdown, {
-    promptTokens: 150,
-    outputTokens: 50,
-    cachedTokens: 20,
-    reasoningTokens: 5,
-    totalTokens: 200,
-  });
+  assert.deepEqual(splits.models, [
+    {
+      key: "gpt-4o",
+      requestCount: 3,
+      requestsWithUsage: 2,
+      promptTokens: 150,
+      cachedTokens: 20,
+      outputTokens: 50,
+      totalTokens: 200,
+    },
+  ]);
 });
 
-test("every counter is null — never 0 — when no request carries usage", () => {
-  const breakdown = requestTokenBreakdown([
-    request({ id: "a" }),
-    request({ id: "b", usage: usage() }),
-  ]);
+test("unreported split counters stay null — never 0 — and all-null rows drop", () => {
+  assert.deepEqual(buildContextSplits([]), { models: [], agents: [] });
+  assert.deepEqual(
+    buildContextSplits([
+      request({ id: "a" }),
+      request({ id: "b", usage: usage() }),
+    ]),
+    { models: [], agents: [] },
+  );
 
-  assert.deepEqual(breakdown, EMPTY_BREAKDOWN);
-  for (const value of Object.values(breakdown)) {
+  const partial = buildContextSplits([
+    request({
+      id: "c",
+      modelId: "gpt-4o",
+      usage: usage({ promptTokens: 10 }),
+    }),
+  ]);
+  assert.deepEqual(partial.models, [
+    {
+      key: "gpt-4o",
+      requestCount: 1,
+      requestsWithUsage: 1,
+      promptTokens: 10,
+      cachedTokens: null,
+      outputTokens: null,
+      totalTokens: null,
+    },
+  ]);
+  for (const value of [
+    partial.models[0]?.cachedTokens,
+    partial.models[0]?.outputTokens,
+    partial.models[0]?.totalTokens,
+  ]) {
     assert.equal(formatTokens(value), "—");
   }
-  assert.deepEqual(requestTokenBreakdown([]), EMPTY_BREAKDOWN);
 });
 
 test("a genuine zero sum stays 0 and is not folded into the em dash", () => {
-  const breakdown = requestTokenBreakdown([
+  const splits = buildContextSplits([
     request({
       id: "a",
+      modelId: "gpt-4o",
       usage: usage({
         promptTokens: 0,
         outputTokens: 0,
@@ -140,32 +166,41 @@ test("a genuine zero sum stays 0 and is not folded into the em dash", () => {
     }),
   ]);
 
-  assert.deepEqual(breakdown, {
-    promptTokens: 0,
-    outputTokens: 0,
-    cachedTokens: 0,
-    reasoningTokens: 0,
-    totalTokens: 0,
-  });
-  assert.equal(formatTokens(breakdown.totalTokens), "0");
+  assert.deepEqual(splits.models, [
+    {
+      key: "gpt-4o",
+      requestCount: 1,
+      requestsWithUsage: 1,
+      promptTokens: 0,
+      cachedTokens: 0,
+      outputTokens: 0,
+      totalTokens: 0,
+    },
+  ]);
+  assert.equal(formatTokens(splits.models[0]?.totalTokens), "0");
 });
 
-test("the Total card degrades to prompt + output and prefers an authoritative total", () => {
-  const degraded = requestTokenBreakdown([
-    request({ id: "a", usage: usage({ promptTokens: 10, outputTokens: 5 }) }),
-  ]);
-  assert.equal(degraded.totalTokens, 15);
-  assert.equal(degraded.promptTokens, 10);
-  assert.equal(degraded.outputTokens, 5);
-  assert.equal(degraded.cachedTokens, null, "an unreported counter stays absent");
-
-  const authoritative = requestTokenBreakdown([
+test("the Total row degrades to prompt + output and prefers an authoritative total", () => {
+  const degraded = buildContextSplits([
     request({
       id: "a",
+      modelId: "gpt-4o",
+      usage: usage({ promptTokens: 10, outputTokens: 5 }),
+    }),
+  ]);
+  assert.equal(degraded.models[0]?.totalTokens, 15);
+  assert.equal(degraded.models[0]?.promptTokens, 10);
+  assert.equal(degraded.models[0]?.outputTokens, 5);
+  assert.equal(degraded.models[0]?.cachedTokens, null, "an unreported counter stays absent");
+
+  const authoritative = buildContextSplits([
+    request({
+      id: "a",
+      modelId: "gpt-4o",
       usage: usage({ promptTokens: 10, outputTokens: 5, totalTokens: 999 }),
     }),
   ]);
-  assert.equal(authoritative.totalTokens, 999);
+  assert.equal(authoritative.models[0]?.totalTokens, 999);
 });
 
 /* ------------------------------------- per-request disclosure projection (R10) */
@@ -269,13 +304,19 @@ test("SessionTrajectory renders the persisted Basic/Advanced switch (R8)", async
   assert.ok(source.includes('changeDensity("basic")'));
   assert.ok(source.includes('changeDensity("advanced")'));
 
-  // Both KPI grids are Advanced-only and the token row is the new addition.
-  assert.equal(source.match(/\{advanced \? \(/g)?.length, 2);
+  // One Advanced block remains (Session summary); the token breakdown moved to
+  // the context panel as the single session-level aggregate surface (018 P3).
+  assert.equal(source.match(/\{advanced \? \(/g)?.length, 1);
   assert.ok(source.includes('aria-label="Session summary"'));
-  assert.ok(source.includes('aria-label="Token distribution"'));
-  assert.ok(source.includes("requestTokenBreakdown"));
-  for (const label of ["Prompt", "Output", "Cached", "Reasoning", "Total"]) {
-    assert.ok(source.includes(`label="${label}"`), `missing token card ${label}`);
+  assert.equal(source.includes('aria-label="Token distribution"'), false);
+  assert.equal(source.includes("requestTokenBreakdown"), false);
+  const panel = await readFile(
+    join(WEB_ROOT, "components", "SessionContextPanel.tsx"),
+    "utf8",
+  );
+  assert.ok(panel.includes('aria-label="Context breakdown"'));
+  for (const label of ["Prompt", "Cached prompt", "Fresh prompt", "Output", "Reasoning (output)", "Total"]) {
+    assert.ok(panel.includes(`label="${label}"`), `missing panel card ${label}`);
   }
 });
 
@@ -358,7 +399,7 @@ test("SessionTrajectory surfaces Cache % and Throughput inside the request discl
   assert.ok(region.includes("requestThroughput"), "requestThroughput not used at render site");
 });
 
-test("SessionTrajectory surfaces session span, p90 timing, and per-model token breakdown in Advanced summary (Phase 3)", async () => {
+test("SessionTrajectory surfaces session span and p90 timing in Advanced summary (Phase 3)", async () => {
   const source = await readFile(
     join(WEB_ROOT, "components", "SessionTrajectory.tsx"),
     "utf8",
@@ -370,11 +411,11 @@ test("SessionTrajectory surfaces session span, p90 timing, and per-model token b
     "sessionLastRequestAt",
     "sessionP90ElapsedMs",
     "sessionP90WaitMs",
-    "modelTokenBreakdown",
-    "ModelTokenBreakdownItem",
   ]) {
     assert.ok(source.includes(name), `${name} missing from component source`);
   }
+  assert.equal(source.includes("modelTokenBreakdown"), false);
+  assert.equal(source.includes("ModelTokenBreakdownItem"), false);
 
   // Advanced summary grid gains first/last/p90 cards.
   const summaryMarker = 'aria-label="Session summary"';
@@ -389,20 +430,24 @@ test("SessionTrajectory surfaces session span, p90 timing, and per-model token b
   assert.ok(summaryRegion.includes("formatDuration(p90Elapsed)"));
   assert.ok(summaryRegion.includes("formatDuration(p90Wait)"));
 
-  // Per-model breakdown lives under the token-distribution grid.
-  const tokenMarker = 'aria-label="Token distribution"';
-  const tokenStart = source.indexOf(tokenMarker);
-  assert.notEqual(tokenStart, -1, "Token distribution marker missing");
-  const tokenRegion = source.slice(tokenStart);
-  assert.ok(tokenRegion.includes("Per-model tokens"));
-  assert.ok(tokenRegion.includes("shortModel(item.modelId)"));
-  assert.ok(tokenRegion.includes("formatTokens(item.promptTokens)"));
-  assert.ok(tokenRegion.includes("formatTokens(item.outputTokens)"));
-  assert.ok(tokenRegion.includes("formatTokens(item.totalTokens)"));
-  assert.ok(tokenRegion.includes("No token usage was recorded by model."));
+  // Per-model breakdown lives in the context panel breakdown region (018 P3).
+  const panel = await readFile(
+    join(WEB_ROOT, "components", "SessionContextPanel.tsx"),
+    "utf8",
+  );
+  const breakdownMarker = 'aria-label="Context breakdown"';
+  const breakdownStart = panel.indexOf(breakdownMarker);
+  assert.notEqual(breakdownStart, -1, "Context breakdown marker missing");
+  const breakdownRegion = panel.slice(breakdownStart);
+  assert.ok(breakdownRegion.includes("Per-model prompt"));
+  assert.ok(breakdownRegion.includes("shortModel(row.key)"));
+  assert.ok(breakdownRegion.includes("formatTokens(row.promptTokens)"));
+  assert.ok(breakdownRegion.includes("formatTokens(row.outputTokens)"));
+  assert.ok(breakdownRegion.includes("formatTokens(row.totalTokens)"));
+  assert.ok(breakdownRegion.includes("No token usage was recorded by model."));
 
-  // Phase 3 render sites reuse existing theme tokens; no raw color literals.
-  const combined = summaryRegion + tokenRegion;
+  // Render sites reuse existing theme tokens; no raw color literals.
+  const combined = summaryRegion + breakdownRegion;
   assert.equal(
     /#[0-9a-fA-F]{3,8}\b|rgb\(|rgba\(|hsl\(|hsla\(/.test(combined),
     false,
@@ -410,24 +455,51 @@ test("SessionTrajectory surfaces session span, p90 timing, and per-model token b
   );
 });
 
-test("SessionTrajectory shows the session-level Cache hit ratio tile next to Cached (006)", async () => {
-  const source = await readFile(
-    join(WEB_ROOT, "components", "SessionTrajectory.tsx"),
+test("Context usage ring shows the session-level cache hit ratio card (006 → 018)", async () => {
+  const panel = await readFile(
+    join(WEB_ROOT, "components", "SessionContextPanel.tsx"),
     "utf8",
   );
 
-  const tokenMarker = 'aria-label="Token distribution"';
-  const tokenStart = source.indexOf(tokenMarker);
-  assert.notEqual(tokenStart, -1, "Token distribution marker missing");
-  const tokenRegion = source.slice(tokenStart);
+  const breakdownMarker = 'aria-label="Context breakdown"';
+  const breakdownStart = panel.indexOf(breakdownMarker);
+  assert.notEqual(breakdownStart, -1, "Context breakdown marker missing");
+  const breakdownRegion = panel.slice(breakdownStart);
 
-  assert.ok(tokenRegion.includes('label="Cache hit ratio"'), "Cache hit ratio tile missing (R1)");
-  assert.ok(tokenRegion.includes("sessionCacheRatio"), "sessionCacheRatio not used at render site");
-  assert.ok(tokenRegion.includes("formatPercent"), "formatPercent not used at render site (R3)");
-  assert.ok(tokenRegion.includes("lg:grid-cols-6"), "token grid must widen to six columns");
+  assert.ok(breakdownRegion.includes('label="Cache hit ratio"'), "Cache hit ratio card missing (R1)");
+  assert.ok(breakdownRegion.includes("ratioLabel"), "ratioLabel not used at card render site");
+  assert.ok(panel.includes("sessionCacheRatio(metrics?.usage ?? null)"), "sessionCacheRatio not used");
+  assert.ok(panel.includes("formatPercent"), "formatPercent not used (R3)");
 
-  // The tile lives inside the existing Advanced-gated section: no new block.
-  assert.equal(source.match(/\{advanced \? \(/g)?.length, 2);
+  // Owner decision 2026-12-21: ring centre = largest prompt; the cache percent
+  // lives ONLY on the Advanced Cache hit ratio card.
+  const usageMarker = 'aria-label="Context usage"';
+  const usageStart = panel.indexOf(usageMarker);
+  assert.notEqual(usageStart, -1, "Context usage marker missing");
+  const panelRegion = panel.slice(usageStart);
+  const gateStart = panelRegion.lastIndexOf('{density === "advanced" ? (');
+  assert.notEqual(gateStart, -1, "breakdown density gate missing");
+  const ringStripRegion = panelRegion.slice(0, gateStart);
+  assert.ok(ringStripRegion.includes("largest prompt"));
+  assert.ok(ringStripRegion.includes("formatTokens(summary?.peakPromptTokens ?? null)"));
+  // Owner decision 2026-12-21: single peak readout — the stats line keeps
+  // first / last reported prompt / requests with usage, never a second peak.
+  assert.ok(ringStripRegion.includes("last reported prompt"));
+  assert.ok(ringStripRegion.includes("{summary.requestCountWithUsage} requests with usage"));
+  assert.equal(ringStripRegion.includes("· peak"), false, "stats line must not repeat peak");
+  assert.equal(
+    />\s*\{ratioLabel\}\s*</.test(ringStripRegion),
+    false,
+    "ring centre must not render the ratio string",
+  );
+  assert.ok(breakdownRegion.includes("text={ratioLabel}"), "Cache hit ratio card is the ratio readout");
+
+  const trajectory = await readFile(
+    join(WEB_ROOT, "components", "SessionTrajectory.tsx"),
+    "utf8",
+  );
+  // The panel hosts the only Advanced breakdown; the trajectory keeps one block.
+  assert.equal(trajectory.match(/\{advanced \? \(/g)?.length, 1);
 });
 
 test("SessionTrajectory adds the sessionId row and the mirror-labelled store (R7)", async () => {
@@ -529,8 +601,8 @@ test("SessionTrajectory hosts the context-usage panel before the charts (018)", 
   );
   assert.equal(
     trajectory.match(/\{advanced \? \(/g)?.length,
-    2,
-    "density pins unchanged in Phase 1",
+    1,
+    "density pin consolidated to the single Session summary block",
   );
 });
 
@@ -546,6 +618,7 @@ test("Context breakdown shows only derivable dimensions at Advanced (018)", asyn
   const usageStart = source.indexOf(usageMarker);
   assert.notEqual(usageStart, -1, "context usage marker missing");
   const panelSource = source.slice(usageStart);
+  assert.ok(panelSource.includes("largest prompt"));
 
   const marker = 'aria-label="Context breakdown"';
   const markerStart = source.indexOf(marker);
@@ -579,7 +652,6 @@ test("Context breakdown shows only derivable dimensions at Advanced (018)", asyn
     "mcpServerIdsTruncated",
     "toolUsage",
     "mcpServerUsage",
-    "ratioDisplayText(ratio, ratioAnomalous)",
     "buildContextSplits",
     "shortModel(row.key)",
     "formatTokens(row.promptTokens)",
@@ -594,7 +666,12 @@ test("Context breakdown shows only derivable dimensions at Advanced (018)", asyn
     1,
     "the session ratio is computed once and passed down (NIT-1)",
   );
-  assert.ok(panelSource.includes("{ratioLabel}"), "ring centre renders ratioLabel");
+  assert.equal(
+    source.match(/ratioDisplayText\(ratio, ratioAnomalous\)/g)?.length,
+    1,
+    "ratioDisplayText remains the single string builder",
+  );
+  assert.ok(region.includes("ratioLabel"), "breakdown receives the shared ratio label");
   assert.equal(
     source.includes("cacheHitRatio"),
     false,
@@ -622,12 +699,12 @@ test("Context breakdown shows only derivable dimensions at Advanced (018)", asyn
   );
   assert.equal(
     trajectory.match(/\{advanced \? \(/g)?.length,
-    2,
-    "SessionTrajectory stays untouched in Phase 2",
+    1,
+    "SessionTrajectory consolidated to one Advanced block (018 P3)",
   );
 });
 
-test("Context breakdown renders independently of the token-usage gate (018 P2)", async () => {
+test("Context breakdown hides token cards without usage and keeps tool/MCP visible (018 P2/P3)", async () => {
   const source = await readFile(
     join(WEB_ROOT, "components", "SessionContextPanel.tsx"),
     "utf8",
@@ -652,16 +729,159 @@ test("Context breakdown renders independently of the token-usage gate (018 P2)",
     "no null-summary early return may skip the Advanced breakdown",
   );
 
-  // The breakdown subtree accepts a nullable summary (usage-derived cards
-  // degrade to the em dash) while tool/MCP cards stay usage-independent.
+  // Owner decision 2026-12-21: when summary === null the six token-derived
+  // cards (+ Cache hit ratio), the split rows and their "No token usage…"
+  // sub-states are hidden; tool/MCP cards and per-tool/server rows stay.
   assert.ok(region.includes("summary: ContextUsageSummary | null"));
-  assert.ok(region.includes("summary?.promptTokens ?? null"));
-  assert.ok(region.includes("summary?.cachedPromptTokens ?? null"));
-  assert.ok(region.includes("summary?.freshPromptTokens ?? null"));
-  assert.ok(region.includes("Tool calls"));
-  assert.ok(region.includes("MCP engagement"));
-  assert.ok(region.includes("toolUsage"));
-  assert.ok(region.includes("mcpServerUsage"));
+  const tokenGateStart = region.indexOf("{summary !== null ? (");
+  assert.notEqual(tokenGateStart, -1, "summary gate missing");
+  const toolCallsIndex = region.indexOf('label="Tool calls"');
+  assert.notEqual(toolCallsIndex, -1, "Tool calls card missing");
+  assert.ok(tokenGateStart < toolCallsIndex, "token cards must be gated on summary");
+  const tokenGatedRegion = region.slice(tokenGateStart, toolCallsIndex);
+  for (const label of [
+    "Prompt",
+    "Cached prompt",
+    "Fresh prompt",
+    "Output",
+    "Reasoning (output)",
+    "Total",
+    "Cache hit ratio",
+  ]) {
+    assert.ok(
+      tokenGatedRegion.includes(`label="${label}"`),
+      `token card ${label} must sit inside the summary gate`,
+    );
+  }
+  assert.ok(tokenGatedRegion.includes('title="Per-model prompt"') || tokenGatedRegion.includes("Per-model prompt"));
+  assert.ok(tokenGatedRegion.includes('renderLabel={(row) => row.key ?? "(no agent)"}'));
+  assert.ok(tokenGatedRegion.includes("No token usage was recorded by model."));
+  assert.ok(tokenGatedRegion.includes("No token usage was recorded by agent."));
+  const afterToolCalls = region.slice(toolCallsIndex);
+  assert.ok(afterToolCalls.includes('label="MCP engagement"'));
+  assert.ok(afterToolCalls.includes("toolUsage"));
+  assert.ok(afterToolCalls.includes("mcpServerUsage"));
+  assert.equal(afterToolCalls.includes('label="Prompt"'), false);
+
+  // Low-2 rider: the capped agent badge block moved into the panel.
+  assert.ok(region.includes("const agentIds = session.agentIds ?? [];"));
+  assert.ok(region.includes("const shownAgentIds = agentIds.slice(0, 3);"));
+  assert.ok(region.includes("const hiddenAgentCount = agentIds.length - shownAgentIds.length;"));
+  assert.ok(region.includes("`+${hiddenAgentCount}`"));
+
+  // LOW-3: the per-agent card deliberately sits outside the summary gate,
+  // while its split rows and sub-state stay gated on a populated summary.
+  assert.ok(region.includes("rows={summary !== null ? splits.agents : []}"));
+  assert.ok(region.includes("showSubState={summary !== null}"));
+});
+
+/* ------------------------------------- card 018 P3 consolidation (SC6) */
+
+test("SessionContextPanel is the only session-level aggregate surface (018)", async () => {
+  const trajectory = await readFile(
+    join(WEB_ROOT, "components", "SessionTrajectory.tsx"),
+    "utf8",
+  );
+  const charts = await readFile(
+    join(WEB_ROOT, "components", "SessionCharts.tsx"),
+    "utf8",
+  );
+  const panel = await readFile(
+    join(WEB_ROOT, "components", "SessionContextPanel.tsx"),
+    "utf8",
+  );
+
+  const headerStart = trajectory.indexOf(
+    "session {session.id} · workspace {session.workspaceHash}",
+  );
+  assert.notEqual(headerStart, -1, "trajectory header marker missing");
+  const headerEnd = trajectory.indexOf("</p>", headerStart);
+  assert.notEqual(headerEnd, -1, "trajectory header closing tag missing");
+  const headerRegion = trajectory.slice(headerStart, headerEnd);
+
+  const summaryStart = trajectory.indexOf('aria-label="Session summary"');
+  assert.notEqual(summaryStart, -1, "Session summary marker missing");
+  const summaryEnd = trajectory.indexOf("</section>", summaryStart);
+  assert.notEqual(summaryEnd, -1, "Session summary closing tag missing");
+  const summaryRegion = trajectory.slice(summaryStart, summaryEnd);
+
+  const contextFigureStart = charts.indexOf("Context growth");
+  const tokenFigureStart = charts.indexOf("Token distribution");
+  assert.notEqual(contextFigureStart, -1, "Context growth figure missing");
+  assert.notEqual(tokenFigureStart, -1, "Token distribution figure missing");
+  const contextFigureRegion = charts.slice(contextFigureStart, tokenFigureStart);
+  const tokenFigureRegion = charts.slice(tokenFigureStart);
+
+  // RequestContent.tsx is EXCLUDED from the negatives on purpose: its carrier
+  // labels are per-request disclosures, not session-level aggregates.
+  const requestContent = await readFile(
+    join(WEB_ROOT, "components", "RequestContent.tsx"),
+    "utf8",
+  );
+  assert.ok(requestContent.includes('label="Prompt"'));
+  assert.ok(requestContent.includes('label="Reasoning"'));
+
+  const regions: Array<[string, string]> = [
+    ["headerRegion", headerRegion],
+    ["summaryRegion", summaryRegion],
+    ["trajectory", trajectory],
+    ["charts", charts],
+    ["contextFigureRegion", contextFigureRegion],
+    ["tokenFigureRegion", tokenFigureRegion],
+  ];
+  for (const [regionName, region] of regions) {
+    for (const forbidden of [
+      'label="Cache hit ratio"',
+      'label="Cached"',
+      'label="Prompt"',
+      'label="Output"',
+      'label="Reasoning"',
+      'label="Total"',
+      "Per-model tokens",
+      "{sessionToolCallCount} tool calls",
+      "· MCP servers",
+      "· agent {",
+      "Models {session.modelIds",
+      "requestTokenBreakdown",
+      "modelTokenBreakdown",
+    ]) {
+      assert.equal(region.includes(forbidden), false, `${forbidden} surfaced in ${regionName}`);
+    }
+  }
+
+  // Per-request and time-series surfaces stay untouched.
+  for (const kept of [
+    'label="Cache %"',
+    'label="Cached tokens"',
+    '<dt className="text-ink-muted">Tool calls</dt>',
+    '<dt className="text-ink-muted">MCP servers</dt>',
+    "<SessionCharts requests={detail.requests} />",
+  ]) {
+    assert.ok(trajectory.includes(kept), `SessionTrajectory pin missing: ${kept}`);
+  }
+  assert.ok(contextFigureRegion.includes("connectNulls={false}"));
+  assert.ok(tokenFigureRegion.includes('dataKey="outputTokens"'));
+  assert.ok(tokenFigureRegion.includes('dataKey="reasoningTokens"'));
+  assert.equal(tokenFigureRegion.includes('dataKey="promptTokens"'), false);
+  assert.equal(tokenFigureRegion.includes('dataKey="cachedTokens"'), false);
+
+  // Each panel card label occurs exactly once, anchored on label="…" only
+  // (strip name= attributes must never double-count).
+  for (const label of [
+    "Prompt",
+    "Cached prompt",
+    "Fresh prompt",
+    "Output",
+    "Reasoning (output)",
+    "Total",
+    "Cache hit ratio",
+    "Tool calls",
+    "MCP engagement",
+  ]) {
+    const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const occurrences = panel.match(new RegExp(`label="${escaped}"`, "g")) ?? [];
+    assert.equal(occurrences.length, 1, `panel label ${label} must occur exactly once`);
+  }
 });
 
 /* --------------------------------------------------- card 014 Phase 3 join */
@@ -706,15 +926,28 @@ function joinedFixtureRequests(): RedactedRequest[] {
   ];
 }
 
-test("Fixture A joined requests project the Advanced token breakdown (card 014)", () => {
+test("Fixture A joined requests project the Advanced context splits (card 014)", () => {
   const requests = joinedFixtureRequests();
-  assert.deepEqual(requestTokenBreakdown(requests), {
-    promptTokens: 350,
-    outputTokens: 70,
-    cachedTokens: 10,
-    reasoningTokens: 5,
-    totalTokens: 420,
-  });
+  assert.deepEqual(buildContextSplits(requests).models, [
+    {
+      key: "synthetic-model",
+      requestCount: 2,
+      requestsWithUsage: 2,
+      promptTokens: 300,
+      cachedTokens: 10,
+      outputTokens: 60,
+      totalTokens: 360,
+    },
+    {
+      key: "synthetic-model-2",
+      requestCount: 1,
+      requestsWithUsage: 1,
+      promptTokens: 50,
+      cachedTokens: null,
+      outputTokens: 10,
+      totalTokens: 60,
+    },
+  ]);
 
   const rows = buildTrajectory(requests);
   assert.equal(rows.length, 3);

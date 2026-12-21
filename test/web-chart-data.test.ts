@@ -174,6 +174,34 @@ test("a request without usage keeps every counter null, never zero", () => {
   });
 });
 
+test("distribution predicate ignores prompt/cached-only counters (018 P3)", () => {
+  const promptOnly = buildTokenDistributionSeries([
+    request({
+      id: "a",
+      timestamp: 1,
+      usage: usage({ promptTokens: 100, cachedTokens: 40 }),
+    }),
+  ]);
+  assert.equal(hasDistributionPoints(promptOnly), false);
+  assert.deepEqual(promptOnly[0], {
+    index: 1,
+    modelId: "gpt-4o",
+    promptTokens: 100,
+    outputTokens: null,
+    cachedTokens: 40,
+    reasoningTokens: null,
+  });
+
+  const outputOnly = buildTokenDistributionSeries([
+    request({ id: "b", timestamp: 1, usage: usage({ outputTokens: 1 }) }),
+  ]);
+  assert.equal(hasDistributionPoints(outputOnly), true);
+  const reasoningOnly = buildTokenDistributionSeries([
+    request({ id: "c", timestamp: 1, usage: usage({ reasoningTokens: 1 }) }),
+  ]);
+  assert.equal(hasDistributionPoints(reasoningOnly), true);
+});
+
 test("non-finite counters become null while recorded ones survive", () => {
   const series = buildTokenDistributionSeries([
     request({
@@ -460,7 +488,7 @@ test("context added series treats non-finite counters as gaps, never zero", () =
 
 /* ------------------------------------------- context usage reconciliation (018 P2) */
 
-test("context summary cards reconcile cached + fresh = prompt with a cached-null request", () => {
+test("context summary cards reconcile cached + fresh = prompt when a row reports no cached counter", () => {
   const requests = [
     request({
       id: "a",
@@ -772,6 +800,11 @@ test("SessionCharts renders both series with null gaps and no data fetch", async
   assert.ok(source.includes("aria-label={contextSummary}"));
   assert.ok(source.includes("aria-label={tokenSummary}"));
   assert.ok(source.includes('aria-expanded={expanded}'));
+  // Card 018 P3: prompt/cached bars moved to the context panel strip.
+  assert.ok(source.includes('dataKey="outputTokens"'));
+  assert.ok(source.includes('dataKey="reasoningTokens"'));
+  assert.equal(source.includes('dataKey="promptTokens"'), false);
+  assert.equal(source.includes('dataKey="cachedTokens"'), false);
   assert.equal(/\.session\(|client\.|fetch\(/.test(source), false, "charts never fetch");
   assert.equal(/localStorage|sessionStorage/.test(source), false);
 });

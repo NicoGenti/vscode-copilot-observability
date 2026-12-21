@@ -291,9 +291,9 @@ export function buildContextUsageSummary(
 /**
  * Group requests into per-model and per-agent context splits.
  *
- * Grouping mirrors `modelTokenBreakdown`: raw `modelId` keys with an empty id
- * mapped to `"unknown"`, rows sorted by code-unit key order, and rows whose
- * prompt/cached counters are all `null` dropped. Agents use the structural
+ * Grouping uses raw `modelId` keys with an empty id mapped to `"unknown"`,
+ * rows sorted by code-unit key order, and rows whose counters are all `null`
+ * dropped. Agents use the structural
  * `agentId`; requests without one form a single `null`-key `(no agent)` row,
  * emitted only when a usage-bearing request lacks it. A counter no request in
  * the group reported stays `null`.
@@ -391,14 +391,14 @@ export function hasContextPoints(points: readonly ContextGrowthPoint[]): boolean
   return points.some((point) => point.cumulativePromptTokens !== null);
 }
 
-/** True when the stacked bar has at least one recorded counter. */
+/**
+ * True when the stacked bar has at least one recorded counter among the two
+ * counters `SessionCharts` actually draws (output + reasoning). Prompt/cached
+ * live in the context panel above, so a prompt-only series is not chartable.
+ */
 export function hasDistributionPoints(points: readonly TokenDistributionPoint[]): boolean {
   return points.some(
-    (point) =>
-      point.promptTokens !== null ||
-      point.outputTokens !== null ||
-      point.cachedTokens !== null ||
-      point.reasoningTokens !== null,
+    (point) => point.outputTokens !== null || point.reasoningTokens !== null,
   );
 }
 

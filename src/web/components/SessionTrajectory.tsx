@@ -19,10 +19,8 @@ import {
   formatTimestamp,
   formatTokens,
   formatVote,
-  shortModel,
   timestampIso,
 } from "../lib/format.ts";
-import { formatPercent } from "../lib/overview.ts";
 import { getSettings } from "../lib/settings.ts";
 import {
   createDetailDensityPreferenceStore,
@@ -32,19 +30,14 @@ import {
   buildTrajectory,
   formatRequestCache,
   formatThroughput,
-  modelTokenBreakdown,
   requestCacheRatio,
   requestThroughput,
-  requestTokenBreakdown,
-  requestTokenSum,
-  sessionCacheRatio,
   sessionFirstRequestAt,
   sessionLastRequestAt,
   sessionP90ElapsedMs,
   sessionP90WaitMs,
   summarizeVotes,
   trajectoryIsScrollable,
-  type ModelTokenBreakdownItem,
   type TrajectoryRow,
 } from "../lib/trajectory.ts";
 import { ExportBar } from "./ExportBar.tsx";
@@ -66,28 +59,6 @@ function VoteBadge({ vote }: { vote: number | null }) {
     <span className="badge" data-tone={tone}>
       {label}
     </span>
-  );
-}
-
-/**
- * One KPI-style card for the Advanced token distribution (R8). `value` is
- * token-formatted; `text` carries an already-formatted non-token readout
- * (e.g. the Cache hit ratio percentage) and wins when present.
- */
-function TokenMetricCard({
-  label,
-  value,
-  text,
-}: {
-  label: string;
-  value?: number | null;
-  text?: string;
-}) {
-  return (
-    <div className="glass-raised p-3">
-      <p className="text-xs uppercase tracking-wide text-ink-muted">{label}</p>
-      <p className="mt-1 text-xl font-semibold text-ink">{text ?? formatTokens(value)}</p>
-    </div>
   );
 }
 
@@ -877,11 +848,6 @@ export function SessionTrajectory({
     return map;
   }, [detail]);
   const votes = useMemo(() => summarizeVotes(detail?.requests ?? []), [detail]);
-  const tokens = useMemo(() => requestTokenSum(detail?.requests ?? []), [detail]);
-  const tokenBreakdown = useMemo(
-    () => requestTokenBreakdown(detail?.requests ?? []),
-    [detail],
-  );
   const firstAt = useMemo(
     () => sessionFirstRequestAt(detail?.metrics, detail?.requests ?? []),
     [detail],
@@ -896,10 +862,6 @@ export function SessionTrajectory({
   );
   const p90Wait = useMemo(
     () => sessionP90WaitMs(detail?.metrics, detail?.requests ?? []),
-    [detail],
-  );
-  const modelBreakdown = useMemo(
-    () => modelTokenBreakdown(detail?.requests ?? []),
     [detail],
   );
 
@@ -940,22 +902,6 @@ export function SessionTrajectory({
   const metrics = detail.metrics;
   const diagnostics = session.diagnostics;
   const originStoreLabel = storeLabel(session.originStore);
-  const agentIds = session.agentIds ?? [];
-  // N3: cap the header list so an unbounded agentIds array cannot stretch it.
-  const shownAgentIds = agentIds.slice(0, 3);
-  const hiddenAgentCount = agentIds.length - shownAgentIds.length;
-  const sessionToolCallCount = session.toolCallCount ?? 0;
-  const sessionToolCallRoundCount = session.toolCallRoundCount ?? 0;
-  const sessionInvocationCount = session.toolInvocationCount ?? 0;
-  // M2: invocations are an ALTERNATIVE record of the same events, never summed;
-  // surface them only when present and different from the rounds count.
-  const showInvocationCount =
-    sessionInvocationCount > 0 && sessionInvocationCount !== sessionToolCallRoundCount;
-  const sessionToolIdCount = session.toolIdCount ?? session.toolIds?.length ?? 0;
-  // Phase 3 badge shows the server union count (the more honest structural
-  // headline; `mcpRequestCount` is a separate request-denominator figure).
-  const sessionMcpServerCount =
-    session.mcpServerCount ?? session.mcpServerIds?.length ?? 0;
   const hasChildren = detail.children.length > 0 || detail.unresolvedChildCount > 0;
   const childrenPanelId = `${childrenPrefix}-children-panel`;
   const childrenTitleId = `${childrenPrefix}-children-title`;
@@ -987,22 +933,6 @@ export function SessionTrajectory({
           <p className="font-mono text-xs text-ink-muted">
             session {session.id} · workspace {session.workspaceHash}
             {originStoreLabel !== null ? <> · store {originStoreLabel}</> : null}
-            {agentIds.length > 0 ? (
-              <>
-                {" "}
-                · agent {shownAgentIds.join(", ")}
-                {hiddenAgentCount > 0 ? ` +${hiddenAgentCount}` : ""}
-              </>
-            ) : null}
-            {sessionToolCallCount > 0 || sessionToolIdCount > 0 ? (
-              <>
-                {" "}
-                · {sessionToolCallCount} tool calls
-                {showInvocationCount ? ` (+${sessionInvocationCount} invocations)` : ""} ·{" "}
-                {sessionToolIdCount} tools
-              </>
-            ) : null}
-            {sessionMcpServerCount > 0 ? <> · MCP servers {sessionMcpServerCount}</> : null}
             {session.sessionType !== null && session.sessionType !== undefined ? (
               <>
                 {" "}
@@ -1044,7 +974,7 @@ export function SessionTrajectory({
       {advanced ? (
         <section
           aria-label="Session summary"
-          className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5"
+          className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4"
         >
           <div className="glass-raised p-3">
             <p className="text-xs uppercase tracking-wide text-ink-muted">Requests</p>
@@ -1053,12 +983,6 @@ export function SessionTrajectory({
           <div className="glass-raised p-3">
             <p className="text-xs uppercase tracking-wide text-ink-muted">Active days</p>
             <p className="mt-1 text-xl font-semibold text-ink">{formatCount(metrics?.activeDays ?? 0)}</p>
-          </div>
-          <div className="glass-raised p-3">
-            <p className="text-xs uppercase tracking-wide text-ink-muted">Tokens</p>
-            <p className="mt-1 text-xl font-semibold text-ink">
-              {formatTokens(metrics?.usage?.totalTokens ?? (session.hasTokenUsage ? tokens : null))}
-            </p>
           </div>
           <div className="glass-raised p-3">
             <p className="text-xs uppercase tracking-wide text-ink-muted">Median</p>
@@ -1091,52 +1015,9 @@ export function SessionTrajectory({
         </section>
       ) : null}
 
-      {advanced ? (
-        <section aria-label="Token distribution">
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
-            <TokenMetricCard label="Prompt" value={tokenBreakdown.promptTokens} />
-            <TokenMetricCard label="Output" value={tokenBreakdown.outputTokens} />
-            <TokenMetricCard label="Cached" value={tokenBreakdown.cachedTokens} />
-            <TokenMetricCard
-              label="Cache hit ratio"
-              text={formatPercent(sessionCacheRatio(metrics?.usage ?? null))}
-            />
-            <TokenMetricCard label="Reasoning" value={tokenBreakdown.reasoningTokens} />
-            <TokenMetricCard label="Total" value={tokenBreakdown.totalTokens} />
-          </div>
-          <div className="mt-3">
-            <p className="text-xs uppercase tracking-wide text-ink-muted">Per-model tokens</p>
-            {modelBreakdown.length === 0 ? (
-              <p className="mt-1 text-sm text-ink-muted">No token usage was recorded by model.</p>
-            ) : (
-              <ul className="mt-1 space-y-1">
-                {modelBreakdown.map((item: ModelTokenBreakdownItem) => (
-                  <li
-                    key={item.modelId}
-                    className="glass-raised p-2"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-xs font-medium text-ink-soft">{shortModel(item.modelId)}</span>
-                      <span className="text-xs text-ink-muted">
-                        {formatTokens(item.promptTokens)} prompt ·{" "}
-                        {formatTokens(item.outputTokens)} output ·{" "}
-                        {formatTokens(item.totalTokens)} total
-                      </span>
-                    </div>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
-        </section>
-      ) : null}
-
       <div className="flex flex-wrap gap-2 text-xs text-ink-muted">
         <span className="badge">Created {formatTimestamp(session.createdAt)}</span>
         <span className="badge">Last activity {formatTimestamp(session.lastActivityAt)}</span>
-        {session.modelIds.length > 0 ? (
-          <span className="badge">Models {session.modelIds.map(shortModel).join(", ")}</span>
-        ) : null}
       </div>
 
       {hasChildren ? (

@@ -14,14 +14,13 @@ import {
   shortModel,
 } from "../src/web/lib/format.ts";
 import { cacheHitRatio, formatPercent } from "../src/web/lib/overview.ts";
+import { buildContextSplits } from "../src/web/lib/chart-data.ts";
 import {
   buildTrajectory,
   formatRequestCache,
   formatThroughput,
-  modelTokenBreakdown,
   pageBounds,
   requestCacheRatio,
-  requestTokenSum,
   requestTokenTotal,
   requestThroughput,
   sessionCacheRatio,
@@ -180,16 +179,15 @@ test("requestTokenTotal degrades cleanly when usage is absent", () => {
   );
 });
 
-test("summarizeVotes and requestTokenSum aggregate a trajectory", () => {
+test("summarizeVotes aggregates a trajectory", () => {
   const requests = [
-    request({ id: "a", vote: 1, usage: usage({ totalTokens: 10 }) }),
-    request({ id: "b", vote: -1, usage: usage({ totalTokens: 5 }) }),
+    request({ id: "a", vote: 1 }),
+    request({ id: "b", vote: -1 }),
     request({ id: "c", vote: 0 }),
     request({ id: "d", vote: null }),
   ];
 
   assert.deepEqual(summarizeVotes(requests), { up: 1, down: 1, none: 2 });
-  assert.equal(requestTokenSum(requests), 15);
 });
 
 /* ---------------------------------------------------------------------- paging */
@@ -360,9 +358,9 @@ test("sessionP90WaitMs prefers payload and falls back to nearest-rank", () => {
   assert.equal(sessionP90WaitMs(sessionMetrics(), [request({ id: "only", waitMs: 77 })]), 77);
 });
 
-/* ------------------------------------------------------------------ per-model token breakdown */
+/* --------------------------------------------------------- context splits (018 P3) */
 
-test("modelTokenBreakdown groups, sums, and sorts by raw modelId", () => {
+test("buildContextSplits groups, sums, and sorts by raw modelId", () => {
   const requests = [
     request({
       id: "a",
@@ -380,15 +378,19 @@ test("modelTokenBreakdown groups, sums, and sorts by raw modelId", () => {
       usage: usage({ promptTokens: 5, outputTokens: 5, totalTokens: 10 }),
     }),
   ];
-  const rows = modelTokenBreakdown(requests);
-  assert.deepEqual(rows.map((r) => r.modelId), ["claude", "gpt-4o"]);
-  const gpt = rows.find((r) => r.modelId === "gpt-4o");
+  const rows = buildContextSplits(requests).models;
+  assert.deepEqual(
+    rows.map((r) => r.key),
+    ["claude", "gpt-4o"],
+  );
+  const gpt = rows.find((r) => r.key === "gpt-4o");
   assert.equal(gpt?.promptTokens, 15);
   assert.equal(gpt?.outputTokens, 10);
   assert.equal(gpt?.totalTokens, 25);
+  assert.equal(gpt?.cachedTokens, null);
 });
 
-test("modelTokenBreakdown maps empty modelId to unknown and excludes null usage", () => {
+test("buildContextSplits maps empty modelId to unknown and excludes null usage", () => {
   const requests = [
     request({
       id: "a",
@@ -402,13 +404,15 @@ test("modelTokenBreakdown maps empty modelId to unknown and excludes null usage"
       usage: usage({ promptTokens: 2, outputTokens: 1 }),
     }),
   ];
-  const rows = modelTokenBreakdown(requests);
+  const rows = buildContextSplits(requests).models;
   assert.equal(rows.length, 2);
-  const unknown = rows.find((r) => r.modelId === "unknown");
+  const unknown = rows.find((r) => r.key === "unknown");
   assert.equal(unknown?.promptTokens, 7);
-  const gpt = rows.find((r) => r.modelId === "gpt-4o");
+  const gpt = rows.find((r) => r.key === "gpt-4o");
   assert.equal(gpt?.promptTokens, 2);
   assert.equal(gpt?.outputTokens, 1);
+  assert.equal(gpt?.requestCount, 2, "null-usage request still counts in requestCount");
+  assert.equal(gpt?.requestsWithUsage, 1);
 });
 
 /* ----------------------------------------------------- GREEN review polish L1 */
@@ -424,27 +428,30 @@ test("requestCacheRatio treats non-finite cachedTokens as invalid input", () => 
 
 /* ----------------------------------------------------- GREEN review polish L2 */
 
-test("modelTokenBreakdown drops rows whose every counter is null", () => {
+test("buildContextSplits drops rows whose every counter is null", () => {
   assert.deepEqual(
-    modelTokenBreakdown([
+    buildContextSplits([
       request({ id: "only-null", modelId: "empty-model", usage: usage() }),
-    ]),
+    ]).models,
     [],
   );
 
-  const partial = modelTokenBreakdown([
+  const partial = buildContextSplits([
     request({ id: "keep", modelId: "has-cached", usage: usage({ cachedTokens: 1 }) }),
-  ]);
+  ]).models;
   assert.equal(partial.length, 1);
-  assert.equal(partial[0]?.modelId, "has-cached");
+  assert.equal(partial[0]?.key, "has-cached");
   assert.equal(partial[0]?.cachedTokens, 1);
+  assert.equal(partial[0]?.promptTokens, null);
+  assert.equal(partial[0]?.outputTokens, null);
+  assert.equal(partial[0]?.totalTokens, null);
 
-  const mixed = modelTokenBreakdown([
+  const mixed = buildContextSplits([
     request({ id: "drop", modelId: "all-null", usage: usage() }),
     request({ id: "keep", modelId: "has-cached", usage: usage({ cachedTokens: 7 }) }),
-  ]);
+  ]).models;
   assert.deepEqual(
-    mixed.map((r) => r.modelId),
+    mixed.map((r) => r.key),
     ["has-cached"],
   );
 });

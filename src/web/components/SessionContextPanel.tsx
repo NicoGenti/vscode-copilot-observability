@@ -1,4 +1,4 @@
-import { useMemo, type CSSProperties } from "react";
+import { useMemo, type CSSProperties, type ReactNode } from "react";
 import {
   Bar,
   BarChart,
@@ -91,9 +91,9 @@ function ContextUsageBody({
   const ringSummary =
     summary === null
       ? "Context usage: no token usage was recorded for this session."
-      : `Context usage: largest request prompt ${formatTokens(
+      : `Context usage: largest prompt ${formatTokens(
           summary.peakPromptTokens,
-        )}, cache hit ${ratioLabel} across ${summary.requestCountWithUsage} request(s) with usage.`;
+        )} · cache-hit ${ratioLabel} across ${summary.requestCountWithUsage} request(s) with usage.`;
   const stripSummary =
     summary === null
       ? "Prompt per request: no prompt-token counters were recorded."
@@ -142,25 +142,21 @@ function ContextUsageBody({
               </svg>
               <span
                 aria-hidden="true"
-                className="pointer-events-none absolute inset-0 flex items-center justify-center px-1 text-center"
+                className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center px-1 text-center"
               >
-                <span className="text-xs font-semibold leading-tight text-ink">
-                  {ratioLabel}
+                <span className="text-sm font-semibold leading-tight text-ink">
+                  {formatTokens(summary?.peakPromptTokens ?? null)}
+                </span>
+                <span className="text-[10px] uppercase tracking-wide text-ink-muted">
+                  largest prompt
                 </span>
               </span>
             </div>
 
             <div className="min-w-0 flex-1 space-y-1">
-              <p className="text-xs uppercase tracking-wide text-ink-muted">
-                Largest request prompt
-              </p>
-              <p className="text-2xl font-semibold text-ink">
-                {formatTokens(summary.peakPromptTokens)}
-              </p>
               <p className="text-xs text-ink-muted">
                 first {formatTokens(summary.firstPromptTokens)} · last reported prompt{" "}
-                {formatTokens(summary.lastPromptTokens)} · peak{" "}
-                {formatTokens(summary.peakPromptTokens)} ·{" "}
+                {formatTokens(summary.lastPromptTokens)} ·{" "}
                 {summary.requestCountWithUsage} requests with usage
               </p>
             </div>
@@ -240,8 +236,7 @@ function ContextUsageBody({
           requests={requests}
           metrics={metrics}
           summary={summary}
-          ratio={ratio}
-          ratioAnomalous={ratioAnomalous}
+          ratioLabel={ratioLabel}
         />
       ) : null}
     </div>
@@ -253,15 +248,13 @@ function ContextBreakdown({
   requests,
   metrics,
   summary,
-  ratio,
-  ratioAnomalous,
+  ratioLabel,
 }: {
   session: RedactedSession;
   requests: readonly RedactedRequest[];
   metrics: SessionMetrics | null;
   summary: ContextUsageSummary | null;
-  ratio: number | null;
-  ratioAnomalous: boolean;
+  ratioLabel: string;
 }) {
   return (
     <section
@@ -276,8 +269,7 @@ function ContextBreakdown({
         requests={requests}
         metrics={metrics}
         summary={summary}
-        ratio={ratio}
-        ratioAnomalous={ratioAnomalous}
+        ratioLabel={ratioLabel}
       />
     </section>
   );
@@ -288,75 +280,111 @@ function ContextBreakdownContent({
   requests,
   metrics,
   summary,
-  ratio,
-  ratioAnomalous,
+  ratioLabel,
 }: {
   session: RedactedSession;
   requests: readonly RedactedRequest[];
   metrics: SessionMetrics | null;
   summary: ContextUsageSummary | null;
-  ratio: number | null;
-  ratioAnomalous: boolean;
+  ratioLabel: string;
 }) {
   const splits = useMemo(() => buildContextSplits(requests), [requests]);
-  const ratioLabel = ratioDisplayText(ratio, ratioAnomalous);
-
+  const agentIds = session.agentIds ?? [];
+  // N3: cap the header list so an unbounded agentIds array cannot stretch it.
+  const shownAgentIds = agentIds.slice(0, 3);
+  const hiddenAgentCount = agentIds.length - shownAgentIds.length;
   const sessionToolCallCount = session.toolCallCount ?? 0;
   const sessionToolCallRoundCount = session.toolCallRoundCount ?? 0;
   const sessionInvocationCount = session.toolInvocationCount ?? 0;
-  // M2 rule (mirrors SessionTrajectory): invocations are an ALTERNATIVE record
-  // of the same events, never summed; show them only when present and different.
+  // M2: invocations are an ALTERNATIVE record of the same events, never summed;
+  // surface them only when present and different from the rounds count.
   const showInvocationCount =
     sessionInvocationCount > 0 && sessionInvocationCount !== sessionToolCallRoundCount;
   const sessionToolIdCount = session.toolIdCount ?? session.toolIds?.length ?? 0;
   const toolIdsLabel = session.toolIdsTruncated
     ? `from ${formatCount(sessionToolIdCount)} tools`
     : `${formatCount(sessionToolIdCount)} tools`;
+  // Phase 3 badge shows the server union count (the more honest structural
+  // headline; `mcpRequestCount` is a separate request-denominator figure).
   const sessionMcpServerCount =
     session.mcpServerCount ?? session.mcpServerIds?.length ?? 0;
   const sessionMcpRequestCount = session.mcpRequestCount ?? 0;
   const mcpServerIdsLabel = session.mcpServerIdsTruncated
     ? `from ${formatCount(sessionMcpServerCount)} servers`
     : `${formatCount(sessionMcpServerCount)} servers`;
-  const cachedShare = shareOfPrompt(
-    summary?.cachedPromptTokens ?? null,
-    summary?.promptTokens ?? null,
-  );
-  const freshShare = shareOfPrompt(
-    summary?.freshPromptTokens ?? null,
-    summary?.promptTokens ?? null,
-  );
+  const cachedShare =
+    summary === null
+      ? null
+      : shareOfPrompt(summary.cachedPromptTokens, summary.promptTokens);
+  const freshShare =
+    summary === null ? null : shareOfPrompt(summary.freshPromptTokens, summary.promptTokens);
   const toolUsage = metrics?.toolUsage;
   const mcpServerUsage = metrics?.mcpServerUsage;
+  const agentBadges =
+    agentIds.length > 0 ? (
+      <div className="flex flex-wrap gap-2">
+        {shownAgentIds.map((agentId) => (
+          <span key={agentId} className="badge" data-tone="accent">
+            {agentId}
+          </span>
+        ))}
+        {hiddenAgentCount > 0 ? (
+          <span className="badge">{`+${hiddenAgentCount}`}</span>
+        ) : null}
+      </div>
+    ) : null;
 
   return (
     <>
+      {summary !== null ? (
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
+          <BreakdownCard label="Prompt" value={summary.promptTokens} hint="all input" />
+          <BreakdownCard
+            label="Cached prompt"
+            value={summary.cachedPromptTokens}
+            bar={cachedShare}
+            barTone="cached"
+          />
+          <BreakdownCard
+            label="Fresh prompt"
+            value={summary.freshPromptTokens}
+            bar={freshShare}
+            barTone="fresh"
+          />
+          <BreakdownCard label="Output" value={summary.outputTokens} />
+          <BreakdownCard
+            label="Reasoning (output)"
+            value={summary.reasoningTokens}
+            hint="output-side counter, not part of the prompt"
+          />
+          <BreakdownCard label="Total" value={summary.totalTokens} />
+          <BreakdownCard label="Cache hit ratio" text={ratioLabel} />
+        </div>
+      ) : null}
+
+      {summary !== null || agentIds.length > 0 ? (
+        <div className="grid gap-4 lg:grid-cols-2">
+          {summary !== null ? (
+            <SplitList
+              title="Per-model prompt"
+              rows={splits.models}
+              emptyCopy="No token usage was recorded by model."
+              renderLabel={(row) => shortModel(row.key)}
+              showCounters
+            />
+          ) : null}
+          <SplitList
+            title="Per-agent prompt"
+            rows={summary !== null ? splits.agents : []}
+            emptyCopy="No token usage was recorded by agent."
+            renderLabel={(row) => row.key ?? "(no agent)"}
+            badges={agentBadges}
+            showSubState={summary !== null}
+          />
+        </div>
+      ) : null}
+
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
-        <BreakdownCard
-          label="Prompt"
-          value={summary?.promptTokens ?? null}
-          hint="all input"
-        />
-        <BreakdownCard
-          label="Cached prompt"
-          value={summary?.cachedPromptTokens ?? null}
-          bar={cachedShare}
-          barTone="cached"
-        />
-        <BreakdownCard
-          label="Fresh prompt"
-          value={summary?.freshPromptTokens ?? null}
-          bar={freshShare}
-          barTone="fresh"
-        />
-        <BreakdownCard label="Output" value={summary?.outputTokens ?? null} />
-        <BreakdownCard
-          label="Reasoning (output)"
-          value={summary?.reasoningTokens ?? null}
-          hint="output-side counter, not part of the prompt"
-        />
-        <BreakdownCard label="Total" value={summary?.totalTokens ?? null} />
-        <BreakdownCard label="Cache hit ratio" text={ratioLabel} />
         <BreakdownCard
           label="Tool calls"
           text={formatCount(sessionToolCallCount)}
@@ -366,22 +394,6 @@ function ContextBreakdownContent({
           label="MCP engagement"
           text={formatCount(sessionMcpServerCount)}
           hint={`${formatCount(sessionMcpRequestCount)} requests · ${mcpServerIdsLabel}`}
-        />
-      </div>
-
-      <div className="grid gap-4 lg:grid-cols-2">
-        <SplitList
-          title="Per-model prompt"
-          rows={splits.models}
-          emptyCopy="No token usage was recorded by model."
-          renderLabel={(row) => shortModel(row.key)}
-          showCounters
-        />
-        <SplitList
-          title="Per-agent prompt"
-          rows={splits.agents}
-          emptyCopy="No token usage was recorded by agent."
-          renderLabel={(row) => row.key ?? "(no agent)"}
         />
       </div>
 
@@ -473,12 +485,16 @@ function SplitList<K extends string | null>({
   emptyCopy,
   renderLabel,
   showCounters = false,
+  badges,
+  showSubState = true,
 }: {
   title: string;
   rows: readonly (ContextSplitRow & { key: K })[];
   emptyCopy: string;
   renderLabel: (row: ContextSplitRow & { key: K }) => string;
   showCounters?: boolean;
+  badges?: ReactNode;
+  showSubState?: boolean;
 }) {
   const maxPrompt = rows.reduce(
     (max, row) =>
@@ -488,8 +504,9 @@ function SplitList<K extends string | null>({
   return (
     <div className="space-y-2">
       <p className="text-xs uppercase tracking-wide text-ink-muted">{title}</p>
+      {badges ?? null}
       {rows.length === 0 ? (
-        <p className="text-sm text-ink-muted">{emptyCopy}</p>
+        showSubState ? <p className="text-sm text-ink-muted">{emptyCopy}</p> : null
       ) : (
         <ul className="space-y-2">
           {rows.map((row, position) => (

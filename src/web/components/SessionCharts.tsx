@@ -168,8 +168,7 @@ export function SessionCharts({ requests }: SessionChartsProps) {
                   Token distribution
                 </figcaption>
                 <p className="text-xs text-ink-muted">
-                  Prompt, output, cached and reasoning counters per request, stacked. Every key is
-                  a counter the storage model actually reports.
+                  Output and reasoning counters per request, stacked. Prompt counters live in the context panel above.
                 </p>
                 {hasDistributionPoints(tokenSeries) ? (
                   <div className="h-56 w-full" role="img" aria-label={tokenSummary}>
@@ -203,22 +202,10 @@ export function SessionCharts({ requests }: SessionChartsProps) {
                           wrapperStyle={{ color: "var(--glass-text-secondary)", fontSize: 12 }}
                         />
                         <Bar
-                          dataKey="promptTokens"
-                          name="Prompt"
-                          stackId="tokens"
-                          fill="var(--glass-chart-bar)"
-                        />
-                        <Bar
                           dataKey="outputTokens"
                           name="Output"
                           stackId="tokens"
                           fill="var(--glass-success)"
-                        />
-                        <Bar
-                          dataKey="cachedTokens"
-                          name="Cached"
-                          stackId="tokens"
-                          fill="var(--glass-warning)"
                         />
                         <Bar
                           dataKey="reasoningTokens"
@@ -260,28 +247,19 @@ function describeContext(points: readonly ContextGrowthPoint[]): string {
 }
 
 function describeTokens(points: readonly TokenDistributionPoint[]): string {
-  const sums = { prompt: 0, output: 0, cached: 0, reasoning: 0 };
+  const sums = { output: 0, reasoning: 0 };
   let recorded = 0;
   for (const point of points) {
-    if (point.promptTokens !== null) sums.prompt += point.promptTokens;
     if (point.outputTokens !== null) sums.output += point.outputTokens;
-    if (point.cachedTokens !== null) sums.cached += point.cachedTokens;
     if (point.reasoningTokens !== null) sums.reasoning += point.reasoningTokens;
-    if (
-      point.promptTokens !== null ||
-      point.outputTokens !== null ||
-      point.cachedTokens !== null ||
-      point.reasoningTokens !== null
-    ) {
+    if (point.outputTokens !== null || point.reasoningTokens !== null) {
       recorded += 1;
     }
   }
   if (recorded === 0) {
     return "Token distribution: no token counters were recorded.";
   }
-  return `Token distribution across ${recorded} request(s) with recorded usage: prompt ${formatTokens(
-    sums.prompt,
-  )}, output ${formatTokens(sums.output)}, cached ${formatTokens(
-    sums.cached,
+  return `Token distribution across ${recorded} request(s) with recorded usage: output ${formatTokens(
+    sums.output,
   )}, reasoning ${formatTokens(sums.reasoning)}.`;
 }

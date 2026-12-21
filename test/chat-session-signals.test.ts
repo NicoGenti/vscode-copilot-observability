@@ -1248,23 +1248,26 @@ test("SC6 link regression: existing fixtures produce no link diagnostics", async
 
 /* ---------------------------------------------------------------- web seam */
 
-test("SessionTrajectory header shows a capped agent badge when agentIds are present", async () => {
-  const source = await readFile(join(WEB_ROOT, "components", "SessionTrajectory.tsx"), "utf8");
-  assert.ok(source.includes("const agentIds = session.agentIds ?? [];"));
-  assert.ok(source.includes("const shownAgentIds = agentIds.slice(0, 3);"));
-  assert.ok(source.includes("const hiddenAgentCount = agentIds.length - shownAgentIds.length;"));
+test("SessionContextPanel shows a capped agent badge block when agentIds are present", async () => {
+  const panel = await readFile(join(WEB_ROOT, "components", "SessionContextPanel.tsx"), "utf8");
+  const marker = 'aria-label="Context usage"';
+  const start = panel.indexOf(marker);
+  assert.notEqual(start, -1, "panel marker missing");
+  const region = panel.slice(start);
+  assert.ok(region.includes("const agentIds = session.agentIds ?? [];"));
+  assert.ok(region.includes("const shownAgentIds = agentIds.slice(0, 3);"));
+  assert.ok(region.includes("const hiddenAgentCount = agentIds.length - shownAgentIds.length;"));
+  assert.ok(region.includes("agentIds.length > 0"));
+  assert.ok(region.includes("{shownAgentIds.map((agentId) => ("));
+  assert.ok(region.includes("hiddenAgentCount > 0"));
+  assert.ok(region.includes("`+${hiddenAgentCount}`"));
 
-  const marker = "session {session.id} · workspace {session.workspaceHash}";
-  const start = source.indexOf(marker);
-  assert.notEqual(start, -1, "trajectory header marker missing");
-  const end = source.indexOf("</p>", start);
-  assert.notEqual(end, -1, "trajectory header closing tag missing");
-  const header = source.slice(start, end);
-  assert.ok(header.includes("· store {originStoreLabel}"));
-  assert.ok(header.includes("agentIds.length > 0"));
-  assert.ok(header.includes('· agent {shownAgentIds.join(", ")}'));
-  assert.ok(header.includes("hiddenAgentCount > 0"));
-  assert.ok(header.includes("` +${hiddenAgentCount}`"));
+  const trajectory = await readFile(
+    join(WEB_ROOT, "components", "SessionTrajectory.tsx"),
+    "utf8",
+  );
+  assert.equal(trajectory.includes("const agentIds = session.agentIds ?? [];"), false);
+  assert.equal(trajectory.includes('· agent {shownAgentIds.join(", ")}'), false);
 
   // The hand-written API mirror carries the additive fields (DR-13).
   const apiTypes = await readFile(join(WEB_ROOT, "lib", "apiTypes.ts"), "utf8");
@@ -1276,51 +1279,65 @@ test("SessionTrajectory header shows a capped agent badge when agentIds are pres
   assert.match(apiTypes, /toolUsage\?: Array<\{ toolId: string; requestCount: number \}>;/u);
 });
 
-test("SessionTrajectory header and rows show structural tool counts", async () => {
-  const source = await readFile(join(WEB_ROOT, "components", "SessionTrajectory.tsx"), "utf8");
-  assert.ok(source.includes("const sessionToolCallCount = session.toolCallCount ?? 0;"));
-  assert.ok(source.includes("const sessionToolCallRoundCount = session.toolCallRoundCount ?? 0;"));
-  assert.ok(source.includes("const sessionInvocationCount = session.toolInvocationCount ?? 0;"));
-  assert.ok(source.includes("const toolCountByRequest = useMemo(() => {"));
-
-  const marker = "session {session.id} · workspace {session.workspaceHash}";
-  const start = source.indexOf(marker);
-  assert.notEqual(start, -1, "trajectory header marker missing");
-  const end = source.indexOf("</p>", start);
-  assert.notEqual(end, -1, "trajectory header closing tag missing");
-  const header = source.slice(start, end);
-  assert.ok(header.includes("{sessionToolCallCount} tool calls"));
-  assert.ok(header.includes("showInvocationCount"));
-  assert.ok(header.includes("` (+${sessionInvocationCount} invocations)`"));
-  assert.ok(header.includes("{sessionToolIdCount} tools"));
-  assert.ok(header.includes("sessionToolCallCount > 0 || sessionToolIdCount > 0"));
-
+test("SessionContextPanel shows structural tool counts and rows keep per-request counts", async () => {
+  const panel = await readFile(join(WEB_ROOT, "components", "SessionContextPanel.tsx"), "utf8");
+  const marker = 'aria-label="Context usage"';
+  const start = panel.indexOf(marker);
+  assert.notEqual(start, -1, "panel marker missing");
+  const region = panel.slice(start);
+  assert.ok(region.includes("const sessionToolCallCount = session.toolCallCount ?? 0;"));
+  assert.ok(region.includes("const sessionToolCallRoundCount = session.toolCallRoundCount ?? 0;"));
+  assert.ok(region.includes("const sessionInvocationCount = session.toolInvocationCount ?? 0;"));
+  assert.ok(
+    region.includes("const sessionToolIdCount = session.toolIdCount ?? session.toolIds?.length ?? 0;"),
+  );
+  assert.ok(region.includes("showInvocationCount"));
   // M2: the invocation counter is suppressed when zero or equal to rounds.
   assert.ok(
-    source.includes(
+    region.includes(
       "sessionInvocationCount > 0 && sessionInvocationCount !== sessionToolCallRoundCount",
     ),
   );
-  assert.ok(source.includes('<dt className="text-ink-muted">Tool calls</dt>'));
-  assert.ok(source.includes("toolCallCount={toolCountByRequest.get(row.id) ?? 0}"));
+  assert.ok(region.includes('label="Tool calls"'));
+  assert.ok(region.includes("formatCount(sessionToolCallCount)"));
+  assert.ok(region.includes("+${formatCount(sessionInvocationCount)} invocations"));
+  assert.ok(region.includes("toolIdsTruncated"));
+  assert.ok(region.includes("from ${formatCount(sessionToolIdCount)} tools"));
+
+  const trajectory = await readFile(
+    join(WEB_ROOT, "components", "SessionTrajectory.tsx"),
+    "utf8",
+  );
+  assert.ok(trajectory.includes("const toolCountByRequest = useMemo(() => {"));
+  assert.ok(trajectory.includes('<dt className="text-ink-muted">Tool calls</dt>'));
+  assert.ok(trajectory.includes("toolCallCount={toolCountByRequest.get(row.id) ?? 0}"));
+  assert.equal(trajectory.includes("const sessionToolCallCount = session.toolCallCount ?? 0;"), false);
+  assert.equal(trajectory.includes("{sessionToolCallCount} tool calls"), false);
 });
 
-test("SessionTrajectory header and rows show MCP server counts", async () => {
-  const source = await readFile(join(WEB_ROOT, "components", "SessionTrajectory.tsx"), "utf8");
-  assert.ok(source.includes("const mcpServerCountByRequest = useMemo(() => {"));
-  assert.ok(source.includes("const sessionMcpServerCount ="));
+test("SessionContextPanel shows MCP engagement and rows keep per-request counts", async () => {
+  const panel = await readFile(join(WEB_ROOT, "components", "SessionContextPanel.tsx"), "utf8");
+  const marker = 'aria-label="Context usage"';
+  const start = panel.indexOf(marker);
+  assert.notEqual(start, -1, "panel marker missing");
+  const region = panel.slice(start);
+  assert.ok(region.includes("const sessionMcpServerCount ="));
+  assert.ok(region.includes("session.mcpServerCount ?? session.mcpServerIds?.length ?? 0;"));
+  assert.ok(region.includes("const sessionMcpRequestCount = session.mcpRequestCount ?? 0;"));
+  assert.ok(region.includes('label="MCP engagement"'));
+  assert.ok(region.includes("formatCount(sessionMcpServerCount)"));
+  assert.ok(region.includes("mcpServerIdsTruncated"));
+  assert.ok(region.includes("from ${formatCount(sessionMcpServerCount)} servers"));
 
-  const marker = "session {session.id} · workspace {session.workspaceHash}";
-  const start = source.indexOf(marker);
-  assert.notEqual(start, -1, "trajectory header marker missing");
-  const end = source.indexOf("</p>", start);
-  assert.notEqual(end, -1, "trajectory header closing tag missing");
-  const header = source.slice(start, end);
-  assert.ok(header.includes("sessionMcpServerCount > 0"));
-  assert.ok(header.includes("· MCP servers {sessionMcpServerCount}"));
-
-  assert.ok(source.includes('<dt className="text-ink-muted">MCP servers</dt>'));
-  assert.ok(source.includes("mcpServerCount={mcpServerCountByRequest.get(row.id) ?? 0}"));
+  const trajectory = await readFile(
+    join(WEB_ROOT, "components", "SessionTrajectory.tsx"),
+    "utf8",
+  );
+  assert.ok(trajectory.includes("const mcpServerCountByRequest = useMemo(() => {"));
+  assert.ok(trajectory.includes('<dt className="text-ink-muted">MCP servers</dt>'));
+  assert.ok(trajectory.includes("mcpServerCount={mcpServerCountByRequest.get(row.id) ?? 0}"));
+  assert.equal(trajectory.includes("const sessionMcpServerCount ="), false);
+  assert.equal(trajectory.includes("· MCP servers {sessionMcpServerCount}"), false);
 
   const apiTypes = await readFile(join(WEB_ROOT, "lib", "apiTypes.ts"), "utf8");
   assert.match(apiTypes, /mcpServerIds\?: string\[\];/u);
