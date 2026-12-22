@@ -1012,15 +1012,17 @@ export function SessionTrajectory({
       </div>
 
       {/*
-       * Card 021 P2: the detail view is split into three in-memory tabs under
-       * the always-rendered header (Back, title, project/session line, density
-       * chip, Export bar). All three panels use forceMount so the 020
-       * render-once state and cached bodies survive tab switches; `hidden`
+       * Card 021 P2 + QA fix: the detail view is split into three in-memory
+       * tabs under the always-rendered header (Back, title, project/session
+       * line, density chip, Export bar). All three panels use forceMount so the
+       * 020 render-once state and cached bodies survive tab switches; `hidden`
        * keeps the inactive panels hidden while their state stays mounted.
        * Panels sit in visual/tab order Metrics → Context → Trajectory; the
        * Metrics charts mount only while Metrics is active so Recharts never
-       * measures a hidden 0x0 container. Explicit role attributes keep the
-       * skin pins independent of Radix internals (card 021 P2 LOW-2).
+       * measures a hidden 0x0 container. Auxiliary sections live in their tabs:
+       * Diagnostics in Metrics; Child sessions, Recommendations, Guardrails and
+       * Review digest in Trajectory. Explicit role attributes keep the skin
+       * pins independent of Radix internals (card 021 P2 LOW-2).
        */}
       <TabsRoot
         defaultValue="metrics"
@@ -1097,6 +1099,28 @@ export function SessionTrajectory({
           {activeTab === "metrics" ? (
             <SessionCharts requests={detail.requests} />
           ) : null}
+
+          {diagnostics.length > 0 ? (
+        <section className="glass-panel p-4" aria-labelledby="diagnostics-title">
+          <h3 id="diagnostics-title" className="text-sm font-semibold text-ink">
+            Diagnostics ({diagnostics.length})
+          </h3>
+          <ul className="mt-2 space-y-1 text-xs text-ink-soft">
+            {diagnostics.map((diagnostic, index) => (
+              <li key={`${diagnostic.code}-${diagnostic.file}-${diagnostic.line ?? 0}-${index}`}>
+                <span className="badge" data-tone="accent">
+                  {diagnostic.code}
+                </span>{" "}
+                <span className="font-mono text-ink-muted">{diagnostic.file}</span>
+                {diagnostic.line !== undefined ? (
+                  <span className="text-ink-muted">:{diagnostic.line}</span>
+                ) : null}{" "}
+                — {diagnostic.message}
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
         </TabsContent>
 
         <TabsContent
@@ -1149,15 +1173,8 @@ export function SessionTrajectory({
               </div>
             )}
           </section>
-        </TabsContent>
-      </TabsRoot>
 
-      <div className="flex flex-wrap gap-2 text-xs text-ink-muted">
-        <span className="badge">Created {formatTimestamp(session.createdAt)}</span>
-        <span className="badge">Last activity {formatTimestamp(session.lastActivityAt)}</span>
-      </div>
-
-      {hasChildren ? (
+          {hasChildren ? (
         <section className="glass-panel overflow-hidden" aria-labelledby={childrenTitleId}>
           <button
             type="button"
@@ -1206,45 +1223,30 @@ export function SessionTrajectory({
         </section>
       ) : null}
 
-      <RecommendationsPanel
+          <RecommendationsPanel
         key={`recommendations-${session.id}-${reloadKey}`}
         client={client}
         sessionId={session.id}
       />
 
-      <GuardrailsPanel
+          <GuardrailsPanel
         key={`guardrails-${session.id}-${reloadKey}`}
         client={client}
         sessionId={session.id}
       />
 
-      <DigestPanel
+          <DigestPanel
         key={`digest-${session.id}-${reloadKey}`}
         client={client}
         sessionId={session.id}
       />
+        </TabsContent>
+      </TabsRoot>
 
-      {diagnostics.length > 0 ? (
-        <section className="glass-panel p-4" aria-labelledby="diagnostics-title">
-          <h3 id="diagnostics-title" className="text-sm font-semibold text-ink">
-            Diagnostics ({diagnostics.length})
-          </h3>
-          <ul className="mt-2 space-y-1 text-xs text-ink-soft">
-            {diagnostics.map((diagnostic, index) => (
-              <li key={`${diagnostic.code}-${diagnostic.file}-${diagnostic.line ?? 0}-${index}`}>
-                <span className="badge" data-tone="accent">
-                  {diagnostic.code}
-                </span>{" "}
-                <span className="font-mono text-ink-muted">{diagnostic.file}</span>
-                {diagnostic.line !== undefined ? (
-                  <span className="text-ink-muted">:{diagnostic.line}</span>
-                ) : null}{" "}
-                — {diagnostic.message}
-              </li>
-            ))}
-          </ul>
-        </section>
-      ) : null}
+      <div className="flex flex-wrap gap-2 text-xs text-ink-muted">
+        <span className="badge">Created {formatTimestamp(session.createdAt)}</span>
+        <span className="badge">Last activity {formatTimestamp(session.lastActivityAt)}</span>
+      </div>
     </article>
   );
 }

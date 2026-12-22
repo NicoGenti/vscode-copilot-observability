@@ -1472,6 +1472,18 @@ test("card 021: each tab panel hosts only its own sections", async () => {
   assert.equal(metrics.includes("<SessionContextPanel"), false);
   assert.equal(metrics.includes('<ol className="mt-1">'), false);
 
+  // QA fix: Diagnostics lives in the Metrics panel, after the charts conditional.
+  assert.ok(metrics.includes('aria-labelledby="diagnostics-title"'));
+  assert.ok(metrics.includes("Diagnostics ({diagnostics.length})"));
+  assert.ok(
+    metrics.indexOf('{activeTab === "metrics" ? (') <
+      metrics.indexOf('aria-labelledby="diagnostics-title"'),
+    "Diagnostics follows the active-tab charts conditional",
+  );
+  for (const aux of ["Child sessions", "RecommendationsPanel", "GuardrailsPanel", "DigestPanel"]) {
+    assert.equal(metrics.includes(aux), false, `Metrics must not host ${aux}`);
+  }
+
   assert.ok(
     context.includes(
       "<SessionContextPanel session={session} requests={detail.requests} metrics={metrics} density={density} children={detail.children} unresolvedChildCount={detail.unresolvedChildCount} />",
@@ -1480,6 +1492,15 @@ test("card 021: each tab panel hosts only its own sections", async () => {
   assert.equal(context.includes("<SessionCharts"), false);
   assert.equal(context.includes('aria-label="Session summary"'), false);
   assert.equal(context.includes('<ol className="mt-1">'), false);
+  for (const aux of [
+    'aria-labelledby="diagnostics-title"',
+    "Child sessions",
+    "RecommendationsPanel",
+    "GuardrailsPanel",
+    "DigestPanel",
+  ]) {
+    assert.equal(context.includes(aux), false, `Context must not host ${aux}`);
+  }
 
   assert.ok(trajectory.includes('<ol className="mt-1">'));
   assert.ok(trajectory.includes("<TrajectoryItem"));
@@ -1487,6 +1508,32 @@ test("card 021: each tab panel hosts only its own sections", async () => {
   assert.equal(trajectory.includes("<SessionContextPanel"), false);
   assert.equal(trajectory.includes("<SessionCharts"), false);
   assert.equal(trajectory.includes('aria-label="Session summary"'), false);
+
+  // QA fix: Children, Recommendations, Guardrails and Review digest live in the
+  // Trajectory panel after the trajectory section.
+  for (const aux of [
+    "aria-controls={childrenPanelId}",
+    "aria-expanded={childrenOpen}",
+    "<RecommendationsPanel",
+    "<GuardrailsPanel",
+    "<DigestPanel",
+    "key={`recommendations-${session.id}-${reloadKey}`}",
+    "key={`guardrails-${session.id}-${reloadKey}`}",
+    "key={`digest-${session.id}-${reloadKey}`}",
+  ]) {
+    assert.ok(trajectory.includes(aux), `Trajectory panel missing ${aux}`);
+  }
+  assert.equal(trajectory.includes('aria-labelledby="diagnostics-title"'), false);
+  assert.ok(
+    trajectory.indexOf("</section>") < trajectory.indexOf("<RecommendationsPanel"),
+    "auxiliary panels follow the trajectory section inside the Trajectory panel",
+  );
+
+  // Badges stay outside the panels, after TabsRoot.
+  assert.ok(
+    source.indexOf("Created {formatTimestamp(session.createdAt)}") > source.indexOf("</TabsRoot>"),
+    "Created/Last activity badges stay below the tab panels",
+  );
 });
 
 /* --------------------------------------------------- card 014 Phase 3 join */
