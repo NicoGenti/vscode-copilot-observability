@@ -2472,3 +2472,80 @@ test("session detail serves Fixture A usage under cli-<session uuid> (card 014)"
     await rm(joinBase, { recursive: true, force: true });
   }
 });
+
+/**
+ * Card 026 Phase 3 (tabled pin): `ServerOptions.copilotHome` is forwarded to
+ * the boot scan. Synthetic trees only (DR-10): an empty scan root plus a
+ * fixture-built CLI store under an injected home.
+ */
+async function bootScanSessionCount(options: {
+  root: string;
+  copilotHome?: string;
+  tokenDir: string;
+}): Promise<number> {
+  const previousSecret = getRedactionRunSecret();
+  const running = await startServer({
+    host: "127.0.0.1",
+    port: 0,
+    root: options.root,
+    ...(options.copilotHome === undefined ? {} : { copilotHome: options.copilotHome }),
+    uiDir: join(dirname(options.root), "dist", "ui"),
+    tokenDir: options.tokenDir,
+    log: () => undefined,
+  });
+  try {
+    const login = await fetch(new URL("/login", running.url), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ token: running.token }),
+    });
+    const cookie = login.headers.get("set-cookie")?.split(";")[0] ?? "";
+    assert.ok(cookie.startsWith("session="), "login must set the session cookie");
+    const health = await fetch(new URL("/api/health", running.url), { headers: { cookie } });
+    const body = (await health.json()) as { sessions: number };
+    return body.sessions;
+  } finally {
+    await running.close();
+    configureRedaction({ runSecret: previousSecret, showProjectPaths: true });
+  }
+}
+
+test("boot scan forwards copilotHome to runScan when set", async () => {
+  const tempRoot = await mkdtemp(join(tmpdir(), "vscode-copilot-home-boot-"));
+  try {
+    const root = join(tempRoot, "appdata", "Code", "User");
+    const home = join(tempRoot, "home");
+    const tokenDir = join(tempRoot, "tokens");
+    await mkdir(root, { recursive: true });
+    await mkdir(tokenDir, { recursive: true });
+    await buildSqliteFixture(
+      join(home, ".copilot", "session-store.db"),
+      "copilot-cli-session-store-v10.sql",
+    );
+
+    const sessions = await bootScanSessionCount({ root, copilotHome: home, tokenDir });
+    assert.ok(sessions > 0, "the injected copilotHome surfaces must be scanned at boot");
+  } finally {
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("boot scan leaves the copilot home unset when copilotHome is undefined", async () => {
+  const tempRoot = await mkdtemp(join(tmpdir(), "vscode-copilot-home-unset-"));
+  try {
+    const root = join(tempRoot, "appdata", "Code", "User");
+    const home = join(tempRoot, "home");
+    const tokenDir = join(tempRoot, "tokens");
+    await mkdir(root, { recursive: true });
+    await mkdir(tokenDir, { recursive: true });
+    await buildSqliteFixture(
+      join(home, ".copilot", "session-store.db"),
+      "copilot-cli-session-store-v10.sql",
+    );
+
+    const sessions = await bootScanSessionCount({ root, tokenDir });
+    assert.equal(sessions, 0, "without copilotHome the home surfaces stay skipped (unchanged default)");
+  } finally {
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});

@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { copyFile, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -32,6 +33,7 @@ import {
   getRedactionRunSecret,
   normalizeScan,
   redactSession,
+  runScan,
   redactText,
   sanitizeExportPayload,
   sessionProjectKey,
@@ -2571,5 +2573,36 @@ test("Markdown export escapes Windows project paths without altering them", () =
     );
   } finally {
     configureRedaction({ runSecret: originalSecret, showProjectPaths: false });
+  }
+});
+
+test("runScan forwards copilotHome to the adapter and keeps the default without it", async () => {
+  const tempRoot = await mkdtemp(join(tmpdir(), "vscode-copilot-core-copilot-home-"));
+  try {
+    const treeRoot = join(tempRoot, "appdata", "Code", "User");
+    const homeRoot = join(tempRoot, "home");
+    await mkdir(treeRoot, { recursive: true });
+    await mkdir(join(homeRoot, ".copilot"), { recursive: true });
+    const db = new DatabaseSync(join(homeRoot, ".copilot", "session-store.db"));
+    try {
+      db.exec(await readFile(join(FIXTURES_ROOT, "copilot-cli-session-store-v10.sql"), "utf8"));
+    } finally {
+      db.close();
+    }
+
+    const withHome = await runScan({ root: treeRoot, copilotHome: homeRoot });
+    assert.ok(
+      withHome.sessions.length > 0,
+      "runScan must pass copilotHome through to the adapter's home surfaces",
+    );
+
+    const withoutHome = await runScan({ root: treeRoot });
+    assert.equal(
+      withoutHome.sessions.length,
+      0,
+      "with copilotHome undefined the adapter's fixture-scan default stays unchanged",
+    );
+  } finally {
+    await rm(tempRoot, { recursive: true, force: true });
   }
 });

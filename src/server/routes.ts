@@ -53,6 +53,7 @@ import type {
   MetricsFilter,
   NormalizedScan,
   RedactedRequest,
+  RunScanOptions,
   RedactedRequestContent,
   RedactedSession,
   StoreKey,
@@ -106,6 +107,8 @@ export interface RouteContext {
   normalized: NormalizedScan;
   /** Scan-root override used by the boot scan and every rescan. */
   scanRoot?: string;
+  /** Copilot home override used by the boot scan and every rescan. */
+  copilotHome?: string;
   /**
    * Rescan serialization flag (single-threaded event loop): `true` while a scan
    * is in flight, so a concurrent submission is rejected with 409 instead of
@@ -683,11 +686,15 @@ async function handleRescan(context: RouteContext, response: ServerResponse): Pr
   // `finally`, so a concurrent POST is rejected with 409 rather than queued.
   context.rescanInFlight = true;
   try {
-    const next = await runScan(
-      context.scanRoot === undefined || context.scanRoot.length === 0
+    const scanOptions: RunScanOptions = {
+      ...(context.scanRoot === undefined || context.scanRoot.length === 0
         ? {}
-        : { root: context.scanRoot },
-    );
+        : { root: context.scanRoot }),
+      ...(context.copilotHome === undefined || context.copilotHome.length === 0
+        ? {}
+        : { copilotHome: context.copilotHome }),
+    };
+    const next = await runScan(scanOptions);
     // Atomic replacement: no await between the scan finishing and this
     // assignment, so every request after it observes the new snapshot whole.
     context.normalized = next;

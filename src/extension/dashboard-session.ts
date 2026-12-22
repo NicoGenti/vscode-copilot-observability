@@ -26,6 +26,10 @@ export type DashboardStarter = (options: ServerOptions) => Promise<RunningServer
 export interface StartDashboardSessionOptions {
   /** Bundled UI directory (`join(context.extensionPath, "dist-ui")`). */
   uiDir: string;
+  /** VS Code storage root (Phase 3); omitted keeps the server default. */
+  root?: string;
+  /** Copilot home root (Phase 3); omitted keeps the server default. */
+  copilotHome?: string;
   /** Structural log sink forwarded to the server. */
   log?: (line: string) => void;
   /** Injectable starter; tests wrap the real `startServer` with synthetic roots. */
@@ -55,6 +59,8 @@ export async function startDashboardSession(
       host: LOOPBACK_HOST,
       port: EPHEMERAL_PORT,
       uiDir: options.uiDir,
+      ...(options.root === undefined ? {} : { root: options.root }),
+      ...(options.copilotHome === undefined ? {} : { copilotHome: options.copilotHome }),
       ...(options.log === undefined ? {} : { log: options.log }),
     });
 

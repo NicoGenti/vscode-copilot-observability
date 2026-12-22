@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -17,6 +17,10 @@ import {
   createStructuralLog,
   startDashboardSession,
 } from "../src/extension/dashboard-session.ts";
+import {
+  resolveExtensionScanOptions,
+  resolveScanRoot,
+} from "../src/extension/scan-root.ts";
 
 /**
  * Extension manifest contract (DR-10: real repository files as fixtures, no
@@ -416,4 +420,154 @@ test("the embedded server login response carries no frame-blocking headers", asy
     `the embedded server must not send frame-ancestors (got: ${csp ?? "<none>"})`,
   );
   await response.text();
+});
+
+interface ScanRootTree {
+  tempRoot: string;
+  userDir: string;
+  globalStorage: string;
+  homeDir: string;
+}
+
+async function createScanRootTree(t: TempCleanup): Promise<ScanRootTree> {
+  const tempRoot = await mkdtemp(join(tmpdir(), "vsc-obs-scan-root-"));
+  t.after(async () => {
+    await rm(tempRoot, { recursive: true, force: true });
+  });
+  const userDir = join(tempRoot, "User");
+  const globalStorage = join(userDir, "globalStorage");
+  const homeDir = join(tempRoot, "home");
+  await mkdir(globalStorage, { recursive: true });
+  await mkdir(homeDir, { recursive: true });
+  return { tempRoot, userDir, globalStorage, homeDir };
+}
+
+test("resolveScanRoot returns the User directory and normalizes trailing separators", async (t) => {
+  const { userDir, globalStorage } = await createScanRootTree(t);
+  await mkdir(join(userDir, "workspaceStorage"), { recursive: true });
+
+  const fromObject = resolveScanRoot({
+    globalStorageUri: { scheme: "file", fsPath: globalStorage },
+  });
+  assert.equal(fromObject, userDir);
+  assert.equal(
+    resolveScanRoot({ globalStorageUri: { scheme: "file", fsPath: `${globalStorage}${sep}` } }),
+    userDir,
+    "a trailing separator resolves to the same directory",
+  );
+  assert.equal(
+    resolveScanRoot({
+      globalStorageUri: {
+        scheme: "file",
+        fsPath: join(globalStorage, "publisher.extension"),
+      },
+    }),
+    userDir,
+    "the extension-scoped globalStorage path still resolves the User directory",
+  );
+});
+
+test("resolveScanRoot fails structurally without workspaceStorage and on non-file schemes", async (t) => {
+  const { tempRoot, userDir, globalStorage } = await createScanRootTree(t);
+
+  let missingMessage = "";
+  try {
+    resolveScanRoot({ globalStorageUri: { scheme: "file", fsPath: globalStorage } });
+  } catch (error) {
+    assert.ok(error instanceof Error);
+    missingMessage = error.message;
+  }
+  assert.match(missingMessage, /workspaceStorage/);
+  assert.equal(missingMessage.includes(tempRoot), false, "structural errors never echo paths");
+
+  await mkdir(join(userDir, "workspaceStorage"), { recursive: true });
+  assert.throws(
+    () =>
+      resolveScanRoot({
+        globalStorageUri: { scheme: "vscode-remote", fsPath: globalStorage },
+      }),
+    /file: URI/,
+  );
+  assert.throws(
+    () => resolveScanRoot({ globalStorageUri: "https://example.invalid/globalStorage" }),
+    /file: URI/,
+  );
+});
+
+test("extension scan environment refuses remote hosts and non-file storage", async (t) => {
+  const { tempRoot, userDir, globalStorage, homeDir } = await createScanRootTree(t);
+  await mkdir(join(userDir, "workspaceStorage"), { recursive: true });
+
+  const remote = resolveExtensionScanOptions({
+    remoteName: "ssh-remote",
+    globalStorageUri: { scheme: "file", fsPath: globalStorage },
+    home: homeDir,
+  });
+  assert.equal(remote.ok, false);
+  assert.match(remote.ok ? "" : remote.message, /remote/);
+
+  const nonFile = resolveExtensionScanOptions({
+    globalStorageUri: { scheme: "untitled", fsPath: globalStorage },
+    home: homeDir,
+  });
+  assert.equal(nonFile.ok, false);
+  assert.match(nonFile.ok ? "" : nonFile.message, /file: URI/);
+  assert.equal(
+    (nonFile.ok ? "" : nonFile.message).includes(tempRoot),
+    false,
+    "refusal messages stay structural",
+  );
+
+  const emptyHome = resolveExtensionScanOptions({
+    globalStorageUri: { scheme: "file", fsPath: globalStorage },
+    home: "",
+  });
+  assert.equal(emptyHome.ok, false);
+  assert.match(emptyHome.ok ? "" : emptyHome.message, /home/);
+
+  const accepted = resolveExtensionScanOptions({
+    globalStorageUri: { scheme: "file", fsPath: globalStorage },
+    home: homeDir,
+  });
+  assert.deepEqual(accepted, { ok: true, options: { root: userDir, copilotHome: homeDir } });
+});
+
+test("dashboard session forwards root and copilotHome to the server starter", async (t) => {
+  const { scanRoot, uiDir, tokenDir } = await createSyntheticSessionRoot(t);
+  const homeDir = join(dirname(tokenDir), "home");
+  await mkdir(homeDir, { recursive: true });
+  const captured: ServerOptions[] = [];
+
+  const session = await startDashboardSession({
+    uiDir,
+    root: scanRoot,
+    copilotHome: homeDir,
+    log: () => undefined,
+    start: async (options) => {
+      captured.push(options);
+      return startServer({ ...options, tokenDir });
+    },
+  });
+  t.after(() => session.close());
+
+  assert.equal(captured.length, 1);
+  const options = captured[0];
+  assert.ok(options !== undefined);
+  assert.deepEqual(Object.keys(options).sort(), [
+    "copilotHome",
+    "host",
+    "log",
+    "port",
+    "root",
+    "uiDir",
+  ]);
+  assert.equal(options.root, scanRoot, "the resolved VS Code storage root is forwarded");
+  assert.equal(
+    options.copilotHome,
+    homeDir,
+    "copilotHome is forwarded so the CLI home surfaces stay at feature parity",
+  );
+  assert.equal(options.host, "127.0.0.1");
+  assert.equal(options.port, 0);
+  await session.close();
 });
