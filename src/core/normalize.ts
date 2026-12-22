@@ -685,6 +685,12 @@ export const SUBAGENT_INVOCATION_CAP = 64;
  * status comes from the event type. `agentDescription` is never read (DR-2).
  * Ids go through the DR-3 structural rule; rows are capped at 64 with the true
  * event count + truncation flag.
+ *
+ * Card 022 P1: `agentId` comes from the envelope `agentId` through the same
+ * `agentIdFor` rule as request rows. `started`/`completed` pairs share
+ * `data.toolCallId`, so a row whose own event lacks the envelope id falls back
+ * to the first non-empty sibling `agentId` in stable event order (sibling
+ * disagreement resolves to that first value); absent stays absent.
  */
 export function subagentInvocations(events: readonly RawSessionStateEvent[]): {
   invocations: SubagentInvocation[];
@@ -694,6 +700,14 @@ export function subagentInvocations(events: readonly RawSessionStateEvent[]): {
   const invocations: SubagentInvocation[] = [];
   let count = 0;
   const fallbackOccurrences = new Map<string, number>();
+  const agentIdByToolCallId = new Map<string, string>();
+  for (const event of events) {
+    if (typeof event.type !== "string" || !event.type.startsWith("subagent.")) continue;
+    const agentId = nonEmpty(event.agentId);
+    const toolCallId = nonEmpty(event.subagent?.toolCallId);
+    if (agentId === null || toolCallId === null) continue;
+    if (!agentIdByToolCallId.has(toolCallId)) agentIdByToolCallId.set(toolCallId, agentId);
+  }
   for (const event of events) {
     const status: SubagentInvocationStatus | null =
       event.type === "subagent.started"
@@ -714,6 +728,10 @@ export function subagentInvocations(events: readonly RawSessionStateEvent[]): {
     const name = nonEmpty(subagent?.agentName);
     const displayName = nonEmpty(subagent?.agentDisplayName);
     const parentToolCallId = nonEmpty(subagent?.parentToolCallId);
+    const toolCallId = nonEmpty(subagent?.toolCallId);
+    const rawAgentId =
+      nonEmpty(event.agentId) ??
+      (toolCallId === null ? null : (agentIdByToolCallId.get(toolCallId) ?? null));
     invocations.push({
       id: structuralIdFor("subagent", rawId),
       name: name === null ? null : asRedactable(name),
@@ -724,6 +742,7 @@ export function subagentInvocations(events: readonly RawSessionStateEvent[]): {
       durationMs: finiteOrNull(subagent?.durationMs),
       parentToolCallId:
         parentToolCallId === null ? null : structuralIdFor("tool", parentToolCallId),
+      ...(rawAgentId === null ? {} : { agentId: agentIdFor(rawAgentId) }),
     });
   }
   return {

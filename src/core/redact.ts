@@ -319,6 +319,11 @@ export function redactSession(session: Session): RedactedSession {
               invocation.parentToolCallId === null
                 ? null
                 : safeStructuralId(invocation.parentToolCallId),
+            // Card 022 P1: structural agent id, explicit DR-3 passthrough;
+            // absent stays absent (never emits null).
+            ...(invocation.agentId === undefined || invocation.agentId === null
+              ? {}
+              : { agentId: safeStructuralId(invocation.agentId) }),
           })),
           subagentInvocationCount:
             session.subagentInvocationCount ?? session.subagentInvocations.length,

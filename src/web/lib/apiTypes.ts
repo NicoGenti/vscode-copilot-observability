@@ -183,6 +183,8 @@ export interface RedactedSubagentInvocation {
   totalToolCalls: number | null;
   durationMs: number | null;
   parentToolCallId: string | null;
+  /** Structural agent id (card 022 P1), same rule as `RedactedRequest.agentId`; absent when unknown. */
+  agentId?: string | null;
 }
 
 /** Finite-positive model limits mirrored from `selectedModel.metadata` (card 019). */

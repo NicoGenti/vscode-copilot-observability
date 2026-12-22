@@ -208,13 +208,19 @@ test("card 019 P3: core projects deterministic invocation rows and contextTokenL
     totalToolCalls: null,
     durationMs: null,
     parentToolCallId: "synthetic-parent-tool-1",
+    agentId: "synthetic-cli-agent",
   });
   assert.equal(session.subagentInvocations?.[1]?.totalTokens, 4321);
   assert.equal(session.subagentInvocations?.[1]?.totalToolCalls, 3);
   assert.equal(session.subagentInvocations?.[1]?.durationMs, 1500);
+  assert.equal(session.subagentInvocations?.[1]?.agentId, "synthetic-cli-agent");
   assert.equal(session.subagentInvocations?.[2]?.name, "synthetic-failed-agent");
   assert.equal(session.subagentInvocations?.[2]?.displayName, null);
   assert.match(session.subagentInvocations?.[2]?.parentToolCallId ?? "", /^tool-[0-9a-f]{8}$/);
+  assert.equal(session.subagentInvocations?.[2]?.agentId, "synthetic-cli-agent");
+  // Card 022 P1: the synthetic usage row's agent_id lands on requests[].agentId
+  // through the same DR-3 rule, so the modal filter join is observable.
+  assert.deepEqual(session.agentIds, ["synthetic-cli-agent"]);
 
   const second = getNormalized().sessions.find(
     (candidate) => candidate.id === `cli-${USAGE_RECORD_ID}`,
@@ -239,6 +245,111 @@ test("card 019 P3: subagent rows cap at 64 with count and truncation marker", ()
   assert.equal(session.subagentInvocations?.length, 64);
   assert.equal(session.subagentInvocationCount, 70);
   assert.equal(session.subagentInvocationsTruncated, true);
+});
+
+test("card 022 P1: missing envelope agentId falls back to a same-toolCallId sibling", () => {
+  const id = "8f8f8f8f-1111-4222-8333-444444444444";
+  const events: RawSessionStateEvent[] = [
+    {
+      id: "sibling-started",
+      type: "subagent.started",
+      subagent: { toolCallId: "synthetic-shared-tool", agentName: "explore" },
+    },
+    {
+      id: "sibling-completed",
+      type: "subagent.completed",
+      agentId: "synthetic-sibling-agent",
+      subagent: { toolCallId: "synthetic-shared-tool", agentName: "explore", totalTokens: 10 },
+    },
+  ];
+  const session = normalizeScan(handBuiltScan(id, events)).sessions[0];
+  assert.ok(session);
+  assert.equal(session.subagentInvocations?.length, 2);
+  assert.equal(session.subagentInvocations?.[0]?.agentId, "synthetic-sibling-agent");
+  assert.equal(session.subagentInvocations?.[1]?.agentId, "synthetic-sibling-agent");
+});
+
+test("card 022 P1: sibling disagreement resolves to the first agentId in event order", () => {
+  const id = "9a9a9a9a-2222-4333-8444-555555555555";
+  const events: RawSessionStateEvent[] = [
+    {
+      id: "disagree-started",
+      type: "subagent.started",
+      agentId: "first-synthetic-agent",
+      subagent: { toolCallId: "synthetic-disagree-tool" },
+    },
+    {
+      id: "disagree-completed",
+      type: "subagent.completed",
+      agentId: "second-synthetic-agent",
+      subagent: { toolCallId: "synthetic-disagree-tool" },
+    },
+  ];
+  const session = normalizeScan(handBuiltScan(id, events)).sessions[0];
+  assert.equal(session?.subagentInvocations?.[0]?.agentId, "first-synthetic-agent");
+  assert.equal(session?.subagentInvocations?.[1]?.agentId, "second-synthetic-agent");
+  // A third event without an agentId shares the toolCallId: the stable first
+  // sibling value wins.
+  const withLate: RawSessionStateEvent[] = [
+    ...events,
+    {
+      id: "disagree-failed",
+      type: "subagent.failed",
+      subagent: { toolCallId: "synthetic-disagree-tool" },
+    },
+  ];
+  const late = normalizeScan(handBuiltScan(id, withLate)).sessions[0];
+  assert.equal(late?.subagentInvocations?.[2]?.agentId, "first-synthetic-agent");
+});
+
+test("card 022 P1: events without a resolvable agentId omit the field (never null)", () => {
+  const id = "abababab-3333-4444-8555-666666666666";
+  const events: RawSessionStateEvent[] = [
+    {
+      id: "lonely-started",
+      type: "subagent.started",
+      subagent: { toolCallId: "synthetic-lonely-tool", agentName: "explore" },
+    },
+    {
+      id: "lonely-failed",
+      type: "subagent.failed",
+      subagent: { toolCallId: "synthetic-other-tool" },
+    },
+  ];
+  const session = normalizeScan(handBuiltScan(id, events)).sessions[0];
+  assert.ok(session);
+  for (const row of session.subagentInvocations ?? []) {
+    assert.equal(Object.hasOwn(row, "agentId"), false, "absent stays absent, never null");
+  }
+  const view = buildViewData(normalizeScan(handBuiltScan(id, events)), {
+    generatedAt: FIXED_GENERATED_AT,
+  });
+  const redacted = view.sessions[0]?.subagentInvocations ?? [];
+  for (const row of redacted) {
+    assert.equal(Object.hasOwn(row, "agentId"), false, "redacted mirror keeps absence");
+  }
+});
+
+test("card 022 P1: agentId (with sibling fallback) is byte-identical across rescans", () => {
+  const id = "cdcdcdcd-4444-4555-8666-777777777777";
+  const events: RawSessionStateEvent[] = [
+    {
+      id: "det-started",
+      type: "subagent.started",
+      subagent: { toolCallId: "synthetic-det-tool" },
+    },
+    {
+      id: "det-completed",
+      type: "subagent.completed",
+      agentId: "synthetic-det-agent",
+      subagent: { toolCallId: "synthetic-det-tool" },
+    },
+  ];
+  const hand = handBuiltScan(id, events);
+  const first = JSON.stringify(normalizeScan(hand).sessions);
+  const second = JSON.stringify(normalizeScan(hand).sessions);
+  assert.equal(first, second);
+  assert.ok(first.includes('"agentId":"synthetic-det-agent"'));
 });
 
 test("card 019 P3: persisted title_changed fills only a missing title", () => {
@@ -282,6 +393,15 @@ test("card 019 P3: gate-off detail payload carries CLI fields and never agentDes
   );
   assert.equal(redactedSession?.subagentInvocations?.[0]?.displayName, "Synthetic Explorer");
   assert.equal(redactedSession?.subagentInvocations?.[0]?.name, "explore");
+  assert.equal(redactedSession?.subagentInvocations?.[0]?.agentId, "synthetic-cli-agent");
+  assert.deepEqual(redactedSession?.agentIds, ["synthetic-cli-agent"]);
+  assert.deepEqual(
+    sanitized.requests
+      .filter((candidate) => candidate.sessionId === `cli-${SUBAGENTS_ID}`)
+      .map((candidate) => candidate.agentId),
+    ["synthetic-cli-agent"],
+    "request.agentId equals the invocation's agentId for the filter join",
+  );
 
   const token = "card-019-p3-gate-off-token";
   const handler = createRequestHandler({
@@ -326,6 +446,11 @@ test("card 019 P3: gate-off detail payload carries CLI fields and never agentDes
       body.session.subagentInvocations?.[0]?.displayName,
       "Synthetic Explorer",
       "short-label posture is preserved through the export sanitizer",
+    );
+    assert.equal(
+      body.session.subagentInvocations?.[0]?.agentId,
+      "synthetic-cli-agent",
+      "card 022 P1: agentId rides the detail payload",
     );
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));

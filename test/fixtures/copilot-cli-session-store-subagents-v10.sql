@@ -1,9 +1,10 @@
 -- Synthetic fixture for `%USERPROFILE%/.copilot/session-store.db` (DR-12).
 -- __schemaVersion: 10
 -- __originStore: copilot-cli
--- Card 019 Phase 3 CLI session-state enrichment. Structural columns only; the
--- assistant_usage_events table is deliberately empty (session-state events are
--- the only source under test). Every value is a synthetic placeholder.
+-- Card 019 Phase 3 CLI session-state enrichment. Structural columns only; one
+-- Card 022 Phase 1 synthetic usage row carries the subagent `agent_id` so the
+-- request.agentId join with the invocation row is observable. Every value is a
+-- synthetic placeholder.
 
 CREATE TABLE schema_version (version INTEGER NOT NULL);
 INSERT INTO schema_version (version) VALUES (10);
@@ -51,3 +52,6 @@ CREATE TABLE assistant_usage_events (
   copilot_usage_model TEXT,
   event_id TEXT
 );
+
+INSERT INTO assistant_usage_events (id, session_id, turn_index, agent_id, parent_tool_call_id, model, input_tokens, output_tokens, created_at, event_id) VALUES
+  (1, '2a2a2a2a-3333-4444-8555-666666666666', 0, 'synthetic-cli-agent', NULL, 'synthetic-model-cli', 100, 20, '2026-02-02T10:00:06.000Z', 'synthetic-usage-event-1');

@@ -1089,6 +1089,11 @@ function storeUsageRequestRow(
 
   const timestamp = parseIsoTimestamp(usage.createdAt);
   if (timestamp !== undefined) row.timestamp = timestamp;
+  // Card 022 P1: the usage row's `agent_id` is the same attribution key as the
+  // `subagent.*` envelope `agentId`; core projects it through `agentIdFor` so
+  // `requests[].agentId` joins the invocation rows client-side.
+  const usageAgentId = usage.agentId?.trim();
+  if (usageAgentId !== undefined && usageAgentId.length > 0) row.agentId = usageAgentId;
   if (usage.model !== undefined && usage.model.length > 0) row.modelId = usage.model;
   if (usage.durationMs !== undefined) row.elapsedMs = usage.durationMs;
   if (usage.timeToFirstTokenMs !== undefined) row.timeSpentWaiting = usage.timeToFirstTokenMs;

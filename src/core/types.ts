@@ -229,6 +229,11 @@ export interface SubagentInvocation {
   totalToolCalls: number | null;
   durationMs: number | null;
   parentToolCallId: string | null;
+  /**
+   * Card 022 P1: DR-3 structural agent id (`requests[].agentId` rule); absent
+   * when the event carries none — never emits `null`.
+   */
+  agentId?: string | null;
 }
 
 /** Outbound mirror of a CLI subagent invocation row. */
@@ -241,6 +246,8 @@ export interface RedactedSubagentInvocation {
   totalToolCalls: number | null;
   durationMs: number | null;
   parentToolCallId: string | null;
+  /** Card 022 P1: DR-3 structural agent id; absent stays absent. */
+  agentId?: string | null;
 }
 
 /** A normalized session. `title`/locations/usernames remain redactable. */
