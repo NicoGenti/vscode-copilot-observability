@@ -691,6 +691,23 @@ export const SUBAGENT_INVOCATION_CAP = 64;
  * `data.toolCallId`, so a row whose own event lacks the envelope id falls back
  * to the first non-empty sibling `agentId` in stable event order (sibling
  * disagreement resolves to that first value); absent stays absent.
+ *
+ * Join premise (card 022 review): the web filter joins this row's `agentId`
+ * with `requests[].agentId`, which for CLI usage rows is derived independently
+ * from `assistant_usage_events.agent_id`. The two raw files are expected to
+ * agree (REA-verified 2026-12-22 on sampled sessions) but the equality is NOT
+ * enforced: any shape mismatch degrades to the honest empty state, never to a
+ * wrong join.
+ *
+ * Reconciliation rule: the event envelope wins when present; the sibling
+ * fallback applies otherwise; usage rows attribute requests on their own —
+ * there is no precedence merge between the two sources.
+ *
+ * Shared-kind invariant: both sides go through `agentIdFor`, i.e.
+ * `structuralIdFor("agent", raw)`. Redaction re-hashes non-id-shaped values
+ * with the `id-` kind (`safeStructuralId`), which is latent-only today because
+ * the core output is already id-shaped; keep the raw values identical on both
+ * sides if that ever changes.
  */
 export function subagentInvocations(events: readonly RawSessionStateEvent[]): {
   invocations: SubagentInvocation[];

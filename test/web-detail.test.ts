@@ -1756,6 +1756,49 @@ test("card 022 P3: the agent filter resets when the session changes", async () =
   );
 });
 
+/* --------------------------------------------- card 022 review round */
+
+test("card 022 review: stable row key and disabled Open-in-Trajectory guard", async () => {
+  const source = await sessionTrajectorySource();
+  // MEDIUM-1: request-identity key, never the filtered position.
+  assert.ok(source.includes("key={row.id}"), "TrajectoryItem is keyed by request identity");
+  assert.equal(
+    source.includes("${row.id}-${row.index}"),
+    false,
+    "the position-dependent key is gone",
+  );
+  // 020 render-once pins stay inside TrajectoryItem.
+  const itemStart = source.indexOf("function TrajectoryItem");
+  const itemEnd = source.indexOf("function ChildSessionSummary");
+  const item = source.slice(itemStart, itemEnd);
+  assert.ok(item.includes("everOpened"));
+  assert.equal((item.match(/<RequestContentSection/g) ?? []).length, 1);
+
+  const dialog = await readFile(
+    join(WEB_ROOT, "components", "SubagentTrajectoryDialog.tsx"),
+    "utf8",
+  );
+  assert.ok(dialog.includes("hasAgentAttribution: boolean;"));
+  assert.ok(dialog.includes("disabled={!hasAgentAttribution}"));
+  assert.ok(
+    dialog.includes('title={hasAgentAttribution ? undefined : "No agent attribution recorded"}'),
+  );
+  assert.equal(dialog.includes("agentId"), false, "DR-2: the dialog never names the agent id");
+  assert.ok(
+    source.includes(
+      "hasAgentAttribution={\n          trajectoryInvocation?.agentId !== null && trajectoryInvocation?.agentId !== undefined\n        }",
+    ),
+    "the modal derives the guard from the selected row's agent attribution",
+  );
+  // The modal stays openable and keeps its honest empty state.
+  assert.ok(source.includes("open={trajectoryInvocation !== null}"));
+  assert.ok(
+    source.includes(
+      "This subagent event carries no agent attribution, so no requests can be matched.",
+    ),
+  );
+});
+
 /* --------------------------------------------------- card 014 Phase 3 join */
 
 const JOIN_SESSION_ID = "cli-a1a1a1a1-0000-4000-8000-000000000001";

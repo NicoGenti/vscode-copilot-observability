@@ -351,8 +351,10 @@ export function TrajectoryList({
     >
       <ol className="mt-1">
         {rows.map((row) => (
+          // Card 022 review: key by the request identity, never by the filtered
+          // position, so per-row render-once state survives agent filtering.
           <TrajectoryItem
-            key={`${row.id}-${row.index}`}
+            key={row.id}
             row={row}
             sessionTitle={sessionTitle}
             client={client}
@@ -1362,6 +1364,9 @@ export function SessionTrajectory({
           if (!next) setTrajectoryInvocation(null);
         }}
         label={subagentLabel(trajectoryInvocation)}
+        hasAgentAttribution={
+          trajectoryInvocation?.agentId !== null && trajectoryInvocation?.agentId !== undefined
+        }
         onOpenTrajectory={() => {
           setAgentFilter({
             agentId: trajectoryInvocation?.agentId ?? null,

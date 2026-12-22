@@ -16,6 +16,8 @@ export interface SubagentTrajectoryDialogProps {
   label: string;
   /** Card 022 P3: close the modal, open the Trajectory tab and apply the agent filter. */
   onOpenTrajectory: () => void;
+  /** False when the event carries no agent attribution: the link is disabled (card 022 review). */
+  hasAgentAttribution: boolean;
   children: ReactNode;
 }
 
@@ -32,6 +34,7 @@ export function SubagentTrajectoryDialog({
   onOpenChange,
   label,
   onOpenTrajectory,
+  hasAgentAttribution,
   children,
 }: SubagentTrajectoryDialogProps) {
   return (
@@ -52,6 +55,8 @@ export function SubagentTrajectoryDialog({
                 className="glass-button"
                 data-size="sm"
                 onClick={onOpenTrajectory}
+                disabled={!hasAgentAttribution}
+                title={hasAgentAttribution ? undefined : "No agent attribution recorded"}
               >
                 Open in Trajectory
               </button>
