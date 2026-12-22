@@ -1,3 +1,6 @@
+# Ship list for the bundled extension (card 026 Phase 4): only the manifest,
+# built bundle, built dashboard UI, docs and licence go into the .vsix.
+# Source maps, `.vscode-test/`, sources and scratch files stay excluded.
 **
 !package.json
 !README.md

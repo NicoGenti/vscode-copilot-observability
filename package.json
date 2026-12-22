@@ -34,7 +34,7 @@
     "build": "npm run build:server && npm run build:ui",
     "build:server": "vite build --config vite.server.config.ts",
     "build:ui": "vite build --config vite.ui.config.ts",
-    "build:extension": "vite build --config vite.extension.config.ts",
+    "build:extension": "node tools/extension/build.mjs",
     "package:extension": "npm run build:extension && node -e \"require('node:fs').mkdirSync('dist-extension', { recursive: true })\" && cd extension && vsce package --allow-missing-repository --skip-license --no-dependencies -o ../dist-extension/vscode-copilot-observability.vsix",
     "start": "node src/server/index.ts",
     "check": "eslint . && tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.ui.json && npm test",
