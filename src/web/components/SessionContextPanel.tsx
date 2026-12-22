@@ -13,6 +13,7 @@ import {
 import type {
   RedactedRequest,
   RedactedSession,
+  RedactedSubagentInvocation,
   SessionMetrics,
 } from "../lib/apiTypes.ts";
 import {
@@ -67,6 +68,8 @@ export interface SessionContextPanelProps {
   children: readonly RedactedSession[];
   /** Unresolved child reference count from the detail payload. */
   unresolvedChildCount: number;
+  /** Card 022 P2: open the subagent trajectory modal for one CLI event row. */
+  onOpenSubagent?: (invocation: RedactedSubagentInvocation) => void;
 }
 
 export function SessionContextPanel(props: SessionContextPanelProps) {
@@ -79,6 +82,7 @@ export function SessionContextPanel(props: SessionContextPanelProps) {
         density={props.density}
         children={props.children}
         unresolvedChildCount={props.unresolvedChildCount}
+        onOpenSubagent={props.onOpenSubagent}
       />
     </section>
   );
@@ -91,6 +95,7 @@ function ContextUsageBody({
   density,
   children,
   unresolvedChildCount,
+  onOpenSubagent,
 }: SessionContextPanelProps) {
   const usage = useMemo(() => hasUsage(requests), [requests]);
   const summary = useMemo(() => buildContextUsageSummary(requests), [requests]);
@@ -209,6 +214,7 @@ function ContextUsageBody({
         advanced={density !== "basic"}
         ratioLabel={ratioLabel}
         ring={ring}
+        onOpenSubagent={onOpenSubagent}
       />
 
       {usage && summary !== null ? (
@@ -455,6 +461,7 @@ function SessionSubagents({
   advanced,
   ratioLabel,
   ring,
+  onOpenSubagent,
 }: {
   session: RedactedSession;
   requests: readonly RedactedRequest[];
@@ -464,6 +471,7 @@ function SessionSubagents({
   advanced: boolean;
   ratioLabel: string;
   ring: ContextRing;
+  onOpenSubagent?: (invocation: RedactedSubagentInvocation) => void;
 }) {
   const prefix = useId();
   const [expanded, setExpanded] = useState(false);
@@ -707,6 +715,16 @@ function SessionSubagents({
                             <span>{formatDuration(invocation.durationMs)}</span>
                           ) : null}
                         </span>
+                        {onOpenSubagent !== undefined ? (
+                          <button
+                            type="button"
+                            className="glass-button"
+                            data-size="sm"
+                            onClick={() => onOpenSubagent(invocation)}
+                          >
+                            View trajectory
+                          </button>
+                        ) : null}
                       </li>
                     ))}
                   </ul>

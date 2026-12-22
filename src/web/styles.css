@@ -350,6 +350,16 @@ body {
   transform: translate(-50%, -50%);
 }
 
+/*
+ * Card 022 P2: viewport-sized dialog variant (subagent trajectory modal).
+ * Extends the base shell with the existing tokens only; the internal scroll
+ * stays on `.dialog-content`.
+ */
+.dialog-content-wide {
+  width: min(92vw, 1100px);
+  max-height: min(90vh, calc(100vh - 2rem));
+}
+
 /* Radix Tabs triggers. */
 .tabs-trigger {
   display: inline-flex;

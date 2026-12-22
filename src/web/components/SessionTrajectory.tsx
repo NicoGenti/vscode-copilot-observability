@@ -15,6 +15,7 @@ import type {
   GuardrailsResponse,
   RecommendationRow,
   RedactedSession,
+  RedactedSubagentInvocation,
   SessionDetail,
 } from "../lib/apiTypes.ts";
 import { storeLabel } from "../lib/apiTypes.ts";
@@ -34,6 +35,7 @@ import {
 } from "../lib/sessions.ts";
 import {
   buildTrajectory,
+  filterRequestsByAgent,
   formatRequestCache,
   formatThroughput,
   requestCacheRatio,
@@ -50,6 +52,7 @@ import { ExportBar } from "./ExportBar.tsx";
 import { RequestContentSection } from "./RequestContent.tsx";
 import { SessionCharts } from "./SessionCharts.tsx";
 import { SessionContextPanel } from "./SessionContextPanel.tsx";
+import { SubagentTrajectoryDialog } from "./SubagentTrajectoryDialog.tsx";
 import { Toast } from "./Toast.tsx";
 
 interface DetailState {
@@ -304,6 +307,73 @@ function ChildSessionSummary({
       </button>
     </li>
   );
+}
+
+export interface TrajectoryListProps {
+  rows: readonly TrajectoryRow[];
+  sessionTitle: string;
+  client: ApiClient;
+  contentByRequest: ReadonlyMap<string, ContentPreviewWithSteps | null>;
+  showContent: boolean;
+  toolCountByRequest: ReadonlyMap<string, number>;
+  mcpServerCountByRequest: ReadonlyMap<string, number>;
+  /** Empty-list sentence; the Trajectory tab keeps the default copy. */
+  emptyCopy?: string;
+}
+
+/**
+ * Card 022 P2: reusable trajectory list shared by the in-tab Trajectory view
+ * and the subagent modal. Callers hand over already-built rows plus the loaded
+ * detail's per-request maps (nothing here fetches); the R9 cap (>6 rows scroll)
+ * and the 020 render-once disclosure inside each `TrajectoryItem` are kept
+ * untouched.
+ */
+export function TrajectoryList({
+  rows,
+  sessionTitle,
+  client,
+  contentByRequest,
+  showContent,
+  toolCountByRequest,
+  mcpServerCountByRequest,
+  emptyCopy = "No requests recorded for this session.",
+}: TrajectoryListProps) {
+  const trajectoryScrollable = trajectoryIsScrollable(rows.length);
+  if (rows.length === 0) {
+    return <p className="text-sm text-ink-muted">{emptyCopy}</p>;
+  }
+  return (
+    <div
+      className={trajectoryScrollable ? "trajectory-region" : undefined}
+      role={trajectoryScrollable ? "region" : undefined}
+      aria-label={trajectoryScrollable ? "Session trajectory" : undefined}
+      tabIndex={trajectoryScrollable ? 0 : undefined}
+    >
+      <ol className="mt-1">
+        {rows.map((row) => (
+          <TrajectoryItem
+            key={`${row.id}-${row.index}`}
+            row={row}
+            sessionTitle={sessionTitle}
+            client={client}
+            content={contentByRequest.get(row.id) ?? null}
+            showContent={showContent}
+            toolCallCount={toolCountByRequest.get(row.id) ?? 0}
+            mcpServerCount={mcpServerCountByRequest.get(row.id) ?? 0}
+          />
+        ))}
+      </ol>
+    </div>
+  );
+}
+
+/** Display label for one subagent event row: never a structural id (DR-2). */
+function subagentLabel(invocation: RedactedSubagentInvocation | null): string {
+  if (invocation === null) return "subagent";
+  const display = invocation.displayName?.trim() ?? "";
+  if (display.length > 0) return display;
+  const name = invocation.name?.trim() ?? "";
+  return name.length > 0 ? name : "subagent";
 }
 
 /* ------------------------------------------------------------ recommendations */
@@ -842,6 +912,9 @@ export function SessionTrajectory({
   const [reloadKey, setReloadKey] = useState(0);
   const [childrenOpen, setChildrenOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<string>("metrics");
+  // Card 022 P2: the CLI subagent row whose trajectory modal is open, if any.
+  const [trajectoryInvocation, setTrajectoryInvocation] =
+    useState<RedactedSubagentInvocation | null>(null);
   const [state, setState] = useState<DetailState>({
     status: "loading",
     detail: null,
@@ -866,6 +939,13 @@ export function SessionTrajectory({
 
   const detail = state.detail;
   const rows = useMemo(() => buildTrajectory(detail?.requests ?? []), [detail]);
+  // Card 022 P2: the modal reuses the loaded detail — only requests whose
+  // `agentId` equals the event's structural agent id; no fetch, no refetch.
+  const modalRequests = useMemo(
+    () => filterRequestsByAgent(detail?.requests ?? [], trajectoryInvocation?.agentId ?? null),
+    [detail, trajectoryInvocation],
+  );
+  const modalRows = useMemo(() => buildTrajectory(modalRequests), [modalRequests]);
   const contentByRequest = useMemo(() => {
     const map = new Map<string, ContentPreviewWithSteps | null>();
     for (const request of detail?.requests ?? []) {
@@ -946,7 +1026,6 @@ export function SessionTrajectory({
   const childrenPanelId = `${childrenPrefix}-children-panel`;
   const childrenTitleId = `${childrenPrefix}-children-title`;
   const advanced = density === "advanced";
-  const trajectoryScrollable = trajectoryIsScrollable(rows.length);
 
   function changeDensity(next: DetailDensity): void {
     setDensity(next);
@@ -1130,7 +1209,7 @@ export function SessionTrajectory({
           hidden={activeTab !== "context"}
           className="focus-visible:outline-none"
         >
-          <SessionContextPanel session={session} requests={detail.requests} metrics={metrics} density={density} children={detail.children} unresolvedChildCount={detail.unresolvedChildCount} />
+          <SessionContextPanel session={session} requests={detail.requests} metrics={metrics} density={density} children={detail.children} unresolvedChildCount={detail.unresolvedChildCount} onOpenSubagent={setTrajectoryInvocation} />
         </TabsContent>
 
         <TabsContent
@@ -1147,31 +1226,15 @@ export function SessionTrajectory({
               </h3>
               <span className="text-xs text-ink-muted">{rows.length} requests · chronological</span>
             </div>
-            {rows.length === 0 ? (
-              <p className="text-sm text-ink-muted">No requests recorded for this session.</p>
-            ) : (
-              <div
-                className={trajectoryScrollable ? "trajectory-region" : undefined}
-                role={trajectoryScrollable ? "region" : undefined}
-                aria-label={trajectoryScrollable ? "Session trajectory" : undefined}
-                tabIndex={trajectoryScrollable ? 0 : undefined}
-              >
-                <ol className="mt-1">
-                  {rows.map((row) => (
-                    <TrajectoryItem
-                      key={`${row.id}-${row.index}`}
-                      row={row}
-                      sessionTitle={session.title}
-                      client={client}
-                      content={contentByRequest.get(row.id) ?? null}
-                      showContent={showContent}
-                      toolCallCount={toolCountByRequest.get(row.id) ?? 0}
-                      mcpServerCount={mcpServerCountByRequest.get(row.id) ?? 0}
-                    />
-                  ))}
-                </ol>
-              </div>
-            )}
+            <TrajectoryList
+              rows={rows}
+              sessionTitle={session.title}
+              client={client}
+              contentByRequest={contentByRequest}
+              showContent={showContent}
+              toolCountByRequest={toolCountByRequest}
+              mcpServerCountByRequest={mcpServerCountByRequest}
+            />
           </section>
 
           {hasChildren ? (
@@ -1247,6 +1310,33 @@ export function SessionTrajectory({
         <span className="badge">Created {formatTimestamp(session.createdAt)}</span>
         <span className="badge">Last activity {formatTimestamp(session.lastActivityAt)}</span>
       </div>
+
+      <SubagentTrajectoryDialog
+        open={trajectoryInvocation !== null}
+        onOpenChange={(next) => {
+          if (!next) setTrajectoryInvocation(null);
+        }}
+        label={subagentLabel(trajectoryInvocation)}
+      >
+        {modalRows.length > 0 ? (
+          <TrajectoryList
+            rows={modalRows}
+            sessionTitle={session.title}
+            client={client}
+            contentByRequest={contentByRequest}
+            showContent={showContent}
+            toolCountByRequest={toolCountByRequest}
+            mcpServerCountByRequest={mcpServerCountByRequest}
+            emptyCopy="No requests recorded for this subagent."
+          />
+        ) : (
+          <p className="text-sm text-ink-muted">
+            {trajectoryInvocation?.agentId === null || trajectoryInvocation?.agentId === undefined
+              ? "This subagent event carries no agent attribution, so no requests can be matched."
+              : "No recorded requests match this subagent."}
+          </p>
+        )}
+      </SubagentTrajectoryDialog>
     </article>
   );
 }

@@ -1548,6 +1548,16 @@ function virtualTurnRequest(
   const elapsed = sumPresent(bucket.rows.map((row) => finiteOrNull(row.durationMs)));
   const wait = maxPresent(bucket.rows.map((row) => finiteOrNull(row.timeToFirstTokenMs)));
   const usageByModel = modelUsageVector(bucket.rows);
+  // Card 022 P2: attribute the turn only when every agent-bearing usage row
+  // agrees on one raw agent id (same `agentIdFor` rule as request rows).
+  // Mixed-agent turns stay `null` so the subagent filter never over-claims.
+  const turnAgentIds = new Set<string>();
+  for (const row of bucket.rows) {
+    const rowAgentId = nonEmpty(row.agentId);
+    if (rowAgentId !== null) turnAgentIds.add(rowAgentId);
+  }
+  const turnAgentId =
+    turnAgentIds.size === 1 ? agentIdFor([...turnAgentIds][0]) : null;
   const content: RequestContent | null =
     bucket.steps.length === 0
       ? null
@@ -1569,8 +1579,9 @@ function virtualTurnRequest(
     waitMs: wait,
     usage,
     vote: null,
-    // Store-derived virtual turns carry no workbench agent identity or chat tools.
-    agentId: null,
+    // Store-derived virtual turns carry no workbench chat tools; the agent id
+    // is attributed only when the whole turn belongs to one agent (card 022 P2).
+    agentId: turnAgentId,
     toolCallRoundCount: 0,
     toolCallCount: 0,
     toolInvocationCount: 0,

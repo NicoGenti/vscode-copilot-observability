@@ -15,6 +15,7 @@ import {
 } from "../src/web/lib/sessions.ts";
 import {
   buildTrajectory,
+  filterRequestsByAgent,
   TRAJECTORY_VISIBLE_ITEMS,
   trajectoryIsScrollable,
 } from "../src/web/lib/trajectory.ts";
@@ -607,7 +608,7 @@ test("SessionTrajectory hosts the context-usage panel and charts in tab order (0
   assert.ok(chartsStart < hostStart, "Metrics charts must precede the Context panel");
   assert.ok(
     trajectory.includes(
-      "<SessionContextPanel session={session} requests={detail.requests} metrics={metrics} density={density} children={detail.children} unresolvedChildCount={detail.unresolvedChildCount} />",
+      "<SessionContextPanel session={session} requests={detail.requests} metrics={metrics} density={density} children={detail.children} unresolvedChildCount={detail.unresolvedChildCount} onOpenSubagent={setTrajectoryInvocation} />",
     ),
     "host line must pass the loaded payload",
   );
@@ -1486,7 +1487,7 @@ test("card 021: each tab panel hosts only its own sections", async () => {
 
   assert.ok(
     context.includes(
-      "<SessionContextPanel session={session} requests={detail.requests} metrics={metrics} density={density} children={detail.children} unresolvedChildCount={detail.unresolvedChildCount} />",
+      "<SessionContextPanel session={session} requests={detail.requests} metrics={metrics} density={density} children={detail.children} unresolvedChildCount={detail.unresolvedChildCount} onOpenSubagent={setTrajectoryInvocation} />",
     ),
   );
   assert.equal(context.includes("<SessionCharts"), false);
@@ -1502,9 +1503,15 @@ test("card 021: each tab panel hosts only its own sections", async () => {
     assert.equal(context.includes(aux), false, `Context must not host ${aux}`);
   }
 
-  assert.ok(trajectory.includes('<ol className="mt-1">'));
-  assert.ok(trajectory.includes("<TrajectoryItem"));
-  assert.ok(trajectory.includes("No requests recorded for this session."));
+  // Card 022 P2 tabled amendment: the list render moved into TrajectoryList;
+  // the Trajectory panel hosts it and the list keeps the frozen anchors.
+  assert.ok(trajectory.includes("<TrajectoryList"));
+  const listStart = source.indexOf("export function TrajectoryList");
+  assert.notEqual(listStart, -1, "TrajectoryList component missing");
+  const listRegion = source.slice(listStart);
+  assert.ok(listRegion.includes('<ol className="mt-1">'));
+  assert.ok(listRegion.includes("<TrajectoryItem"));
+  assert.ok(listRegion.includes("No requests recorded for this session."));
   assert.equal(trajectory.includes("<SessionContextPanel"), false);
   assert.equal(trajectory.includes("<SessionCharts"), false);
   assert.equal(trajectory.includes('aria-label="Session summary"'), false);
@@ -1534,6 +1541,145 @@ test("card 021: each tab panel hosts only its own sections", async () => {
     source.indexOf("Created {formatTimestamp(session.createdAt)}") > source.indexOf("</TabsRoot>"),
     "Created/Last activity badges stay below the tab panels",
   );
+});
+
+/* --------------------------------------------- card 022 P2 subagent modal */
+
+test("card 022 P2: TrajectoryList hosts the shared trajectory render", async () => {
+  const source = await sessionTrajectorySource();
+  const listStart = source.indexOf("export function TrajectoryList");
+  assert.notEqual(listStart, -1, "TrajectoryList component missing");
+  const list = source.slice(listStart);
+  assert.ok(list.includes('<ol className="mt-1">'));
+  assert.ok(list.includes("<TrajectoryItem"));
+  assert.ok(list.includes('className={trajectoryScrollable ? "trajectory-region" : undefined}'));
+  assert.ok(list.includes('role={trajectoryScrollable ? "region" : undefined}'));
+  assert.ok(list.includes('aria-label={trajectoryScrollable ? "Session trajectory" : undefined}'));
+  assert.ok(list.includes("tabIndex={trajectoryScrollable ? 0 : undefined}"));
+  assert.ok(list.includes("No requests recorded for this session."));
+  assert.ok(source.includes("<TrajectoryList"), "the Trajectory tab hosts TrajectoryList");
+  // 020 render-once stays inside TrajectoryItem.
+  const itemStart = source.indexOf("function TrajectoryItem");
+  const itemEnd = source.indexOf("function ChildSessionSummary");
+  const item = source.slice(itemStart, itemEnd);
+  assert.ok(item.includes("everOpened"));
+  assert.equal((item.match(/<RequestContentSection/g) ?? []).length, 1);
+});
+
+test("card 022 P2: SubagentTrajectoryDialog is a viewport-sized Radix dialog without fetches", async () => {
+  const dialog = await readFile(
+    join(WEB_ROOT, "components", "SubagentTrajectoryDialog.tsx"),
+    "utf8",
+  );
+  assert.ok(dialog.includes('from "@radix-ui/react-dialog"'));
+  for (const primitive of [
+    "Root as DialogRoot",
+    "Portal as DialogPortal",
+    "Overlay as DialogOverlay",
+    "Content as DialogContent",
+    "Title as DialogTitle",
+    "Description as DialogDescription",
+    "Close as DialogClose",
+  ]) {
+    assert.ok(dialog.includes(primitive), `missing Radix dialog primitive ${primitive}`);
+  }
+  assert.ok(dialog.includes("open={open}"));
+  assert.ok(dialog.includes("onOpenChange={onOpenChange}"));
+  assert.ok(dialog.includes('className="dialog-overlay"'));
+  assert.ok(dialog.includes('className="dialog-content dialog-content-wide glass-panel"'));
+  assert.ok(dialog.includes("{label}"));
+  assert.equal(/client\.|fetch\(|\.session\(/.test(dialog), false, "dialog never fetches");
+  assert.equal(dialog.includes("agentId"), false, "dialog never renders structural ids (DR-2)");
+  assert.equal(dialog.includes("RawContextDialog"), false);
+  assert.equal(dialog.includes("rawContextOpen"), false);
+  const css = await readFile(join(WEB_ROOT, "styles.css"), "utf8");
+  assert.ok(css.includes(".dialog-content-wide"));
+  assert.ok(css.includes("width: min(92vw, 1100px);"));
+});
+
+test("card 022 P2: filterRequestsByAgent selects one agent id and degrades to empty", () => {
+  const requests = [
+    request({ id: "a1", agentId: "agent-a", timestamp: 5 }),
+    request({ id: "a2", agentId: "agent-b", timestamp: 6 }),
+    request({ id: "a3", agentId: "agent-a", timestamp: 10 }),
+    request({ id: "a4", agentId: null, timestamp: 11 }),
+  ];
+  assert.deepEqual(
+    filterRequestsByAgent(requests, "agent-a").map((candidate) => candidate.id),
+    ["a1", "a3"],
+  );
+  assert.deepEqual(
+    filterRequestsByAgent(requests, "agent-b").map((candidate) => candidate.id),
+    ["a2"],
+  );
+  assert.deepEqual(filterRequestsByAgent(requests, "agent-missing"), []);
+  assert.deepEqual(filterRequestsByAgent(requests, null), []);
+  assert.deepEqual(filterRequestsByAgent(requests, undefined), []);
+  assert.deepEqual(filterRequestsByAgent(requests, ""), []);
+  const rows = buildTrajectory(filterRequestsByAgent(requests, "agent-a"));
+  assert.deepEqual(
+    rows.map((row) => row.id),
+    ["a1", "a3"],
+  );
+});
+
+test("card 022 P2: SessionTrajectory wires the modal from loaded detail without refetch", async () => {
+  const source = await sessionTrajectorySource();
+  assert.ok(source.includes("useState<RedactedSubagentInvocation | null>(null)"));
+  assert.ok(
+    source.includes(
+      "filterRequestsByAgent(detail?.requests ?? [], trajectoryInvocation?.agentId ?? null)",
+    ),
+  );
+  assert.ok(
+    source.includes("const modalRows = useMemo(() => buildTrajectory(modalRequests), [modalRequests]);"),
+  );
+  assert.ok(source.includes('from "./SubagentTrajectoryDialog.tsx"'));
+  assert.ok(source.includes("<SubagentTrajectoryDialog"));
+  assert.ok(source.includes("open={trajectoryInvocation !== null}"));
+  assert.ok(source.includes("onOpenChange={(next) => {"));
+  assert.ok(source.includes("onOpenSubagent={setTrajectoryInvocation}"));
+  assert.ok(
+    source.includes(
+      "This subagent event carries no agent attribution, so no requests can be matched.",
+    ),
+  );
+  assert.ok(source.includes("No recorded requests match this subagent."));
+  assert.ok(source.includes('emptyCopy="No requests recorded for this subagent."'));
+  assert.equal(
+    (source.match(/client\.session\(/g) ?? []).length,
+    1,
+    "only the mount fetch calls client.session",
+  );
+  assert.equal(
+    source.includes("{trajectoryInvocation.agentId}"),
+    false,
+    "DR-2: the agent id is never rendered",
+  );
+  assert.ok(
+    source.includes("function subagentLabel(invocation: RedactedSubagentInvocation | null): string"),
+  );
+});
+
+test("card 022 P2: CLI subagent rows carry the modal button after the status spans", async () => {
+  const panel = await readFile(
+    join(WEB_ROOT, "components", "SessionContextPanel.tsx"),
+    "utf8",
+  );
+  assert.ok(panel.includes("onOpenSubagent?: (invocation: RedactedSubagentInvocation) => void;"));
+  const marker = 'aria-label="Session subagents"';
+  const region = panel.slice(panel.indexOf(marker));
+  const statusIndex = region.indexOf("invocation.status");
+  const durationIndex = region.indexOf("formatDuration(invocation.durationMs)");
+  const closeSpan = region.indexOf("</span>", durationIndex);
+  const buttonIndex = region.indexOf("View trajectory");
+  assert.ok(statusIndex !== -1 && durationIndex !== -1 && buttonIndex !== -1);
+  assert.ok(
+    statusIndex < durationIndex && durationIndex < closeSpan && closeSpan < buttonIndex,
+    "button follows the existing status spans",
+  );
+  assert.ok(region.includes("onOpenSubagent !== undefined"));
+  assert.ok(region.includes("onOpenSubagent(invocation)"));
 });
 
 /* --------------------------------------------------- card 014 Phase 3 join */

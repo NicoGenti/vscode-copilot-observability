@@ -39,6 +39,19 @@ export function trajectoryIsScrollable(rowCount: number): boolean {
   return Number.isFinite(rowCount) && rowCount > TRAJECTORY_VISIBLE_ITEMS;
 }
 
+/**
+ * Card 022 P2: keep only the requests attributed to one structural agent id.
+ * A missing or empty agent id matches nothing, so the subagent modal degrades
+ * to its honest empty state instead of listing the parent's other requests.
+ */
+export function filterRequestsByAgent(
+  requests: readonly RedactedRequest[],
+  agentId: string | null | undefined,
+): RedactedRequest[] {
+  if (agentId === null || agentId === undefined || agentId.length === 0) return [];
+  return requests.filter((request) => request.agentId === agentId);
+}
+
 /** Total tokens for one request, degrading to prompt + output, else null. */
 export function requestTokenTotal(request: Pick<RedactedRequest, "usage">): number | null {
   const usage = request.usage;

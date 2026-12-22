@@ -395,6 +395,22 @@ test("(v) 8 usage rows over 3 turn_index groups become 3 virtual requests with S
   assert.equal(stats.fallbackSessions, 0);
 });
 
+test("card 022 P2: virtual turn agentId is attributed only when the turn is single-agent", () => {
+  const normalized = normalizeScan(getTurnScan());
+  const requests = virtualRequests(normalized);
+  // Turn 0 and turn 1 mix main + sub agents in the fixture; turn 2 is main-only.
+  assert.deepEqual(
+    requests.map((request) => request.agentId),
+    [null, null, "synthetic-agent-main"],
+  );
+  const again = normalizeScan(getTurnScan());
+  assert.deepEqual(
+    virtualRequests(again).map((request) => request.agentId),
+    [null, null, "synthetic-agent-main"],
+    "single-agent attribution is deterministic across scans",
+  );
+});
+
 test("(P1-1) waitMs is the turn MAX row wait and cannot fabricate a guardrail breach", () => {
   const source = getTurnScan();
   const normalized = normalizeScan(source);
