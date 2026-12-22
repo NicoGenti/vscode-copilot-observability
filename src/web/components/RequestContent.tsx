@@ -122,7 +122,7 @@ export function TextBlock({
         part: pagePart,
         index: pageIndex,
         offset: 0,
-        ...(pageFull ? { full: true } : {}),
+        full: pageFull,
       })
       .then((next) => {
         if (cancelled) return;
@@ -147,7 +147,7 @@ export function TextBlock({
         part: page.part,
         index: page.index,
         offset: cursor,
-        ...(page.full === true ? { full: true } : {}),
+        full: page.full === true,
       });
       setText((current) => appendContentPage(current, next));
       setTotalChars(next.totalChars);

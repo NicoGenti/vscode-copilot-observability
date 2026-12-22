@@ -41,7 +41,6 @@ import {
   type TrajectoryRow,
 } from "../lib/trajectory.ts";
 import { ExportBar } from "./ExportBar.tsx";
-import { RawContextDialog } from "./RawContextDialog.tsx";
 import { RequestContentSection } from "./RequestContent.tsx";
 import { SessionCharts } from "./SessionCharts.tsx";
 import { SessionContextPanel } from "./SessionContextPanel.tsx";
@@ -834,7 +833,6 @@ export function SessionTrajectory({
   // applies on Save. OFF also makes `client.session()` omit `?content=1`.
   const showContent = useMemo(() => getSettings().showContent, []);
   const [density, setDensity] = useState<DetailDensity>(() => densityStore.read());
-  const [rawContextOpen, setRawContextOpen] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
   const [childrenOpen, setChildrenOpen] = useState(false);
   const [state, setState] = useState<DetailState>({
@@ -1002,14 +1000,6 @@ export function SessionTrajectory({
               Advanced
             </button>
           </div>
-          <button
-            type="button"
-            className="glass-button"
-            data-size="sm"
-            onClick={() => setRawContextOpen(true)}
-          >
-            Raw context
-          </button>
           <ExportBar client={client} sessionId={session.id} onError={onError} />
         </div>
       </div>
@@ -1188,15 +1178,6 @@ export function SessionTrajectory({
           </div>
         )}
       </section>
-
-      <RawContextDialog
-        client={client}
-        sessionId={session.id}
-        requests={detail.requests}
-        showContent={showContent}
-        open={rawContextOpen}
-        onOpenChange={setRawContextOpen}
-      />
     </article>
   );
 }

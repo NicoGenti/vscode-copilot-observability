@@ -68,7 +68,6 @@ test("post-consolidation detail contract stays frozen (018)", async () => {
     "utf8",
   );
   const charts = await readFile(join(COMPONENTS_ROOT, "SessionCharts.tsx"), "utf8");
-  const dialog = await readFile(join(COMPONENTS_ROOT, "RawContextDialog.tsx"), "utf8");
   const webChartData = await readFile(
     join(REPO_ROOT, "test", "web-chart-data.test.ts"),
     "utf8",
@@ -81,10 +80,6 @@ test("post-consolidation detail contract stays frozen (018)", async () => {
   ]) {
     assert.ok(panel.includes(anchor), `panel anchor missing: ${anchor}`);
   }
-  assert.ok(
-    dialog.includes('aria-label="Raw context"'),
-    "dialog anchor missing: aria-label=\"Raw context\"",
-  );
   for (const anchor of [
     'aria-label="Session summary"',
     'aria-label="Detail density"',

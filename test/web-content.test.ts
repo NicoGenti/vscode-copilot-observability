@@ -736,85 +736,7 @@ test("card 019 P4: requestContentPath/requestContent pass full=1 only when reque
   );
 });
 
-test("card 019 P4: RawContextDialog renders exactly the pinned filters and full-vs-preview semantics", async () => {
-  const source = await readFile(join(WEB_ROOT, "components", "RawContextDialog.tsx"), "utf8");
-
-  // Exact filter set (each label exactly once, in the pinned order).
-  assert.ok(
-    source.includes('const FILTERS = ["All", "System", "User", "Assistant", "Tools"] as const;'),
-  );
-  for (const label of ["All", "System", "User", "Assistant", "Tools"]) {
-    const matches = source.match(new RegExp(`"${label}"`, "g")) ?? [];
-    assert.equal(matches.length, 1, label + " label must appear exactly once");
-  }
-
-  // Message carriers request full=1; tool/result carriers stay on preview.
-  assert.ok(source.includes("...(part.isMessage ? { full: true } : {})"));
-  assert.equal((source.match(/full: true/g) ?? []).length, 1);
-  assert.ok(source.includes("autoFull={part.isMessage}"));
-  assert.ok(source.includes("pageFromStart"));
-  assert.ok(source.includes('isMessage: role !== "tool"'));
-  assert.ok(source.includes("isMessage: true"));
-  assert.equal((source.match(/isMessage: false/g) ?? []).length, 3);
-  assert.ok(source.includes('role === "system"'));
-  assert.ok(source.includes("FILTER_SYSTEM"));
-  assert.ok(source.includes('${entry.fromSubAgent ? " · sub-agent" : ""}'));
-  assert.ok(source.includes('? "Full message"'));
-  assert.ok(source.includes('"Full step"'));
-
-  // Radix dialog supplies Escape/backdrop close and focus management; focus
-  // lands on the first filter and returns to the trigger on close.
-  assert.ok(source.includes('from "@radix-ui/react-dialog"'));
-  assert.ok(source.includes("<DialogRoot open={open} onOpenChange={onOpenChange}>"));
-  assert.ok(source.includes('className="dialog-overlay"'));
-  assert.ok(source.includes('aria-label="Raw context"'));
-  assert.ok(source.includes("onOpenAutoFocus"));
-  assert.ok(source.includes("filterRef.current?.querySelector"));
-  assert.equal(source.includes('role="tab"'), false);
-  assert.ok(source.includes("aria-pressed={filter === item}"));
-
-  // Disabled state is exact and renders no viewer, so no fetch can issue.
-  assert.ok(
-    source.includes(
-      "Content display is off. Enable it in Settings to inspect raw context.",
-    ),
-  );
-  assert.ok(source.includes("!showContent ?"));
-  assert.ok(source.indexOf("!showContent ?") < source.indexOf("<RawContextViewer"));
-  assert.equal(/\bfetch\s*\(/.test(source), false, "the dialog uses the API client only");
-
-  // DR-2: bodies render only in the viewer; list rows carry structural labels.
-  assert.ok(source.includes("<TextBlock"));
-  assert.equal(source.includes("dangerouslySetInnerHTML"), false);
-  assert.equal(source.includes("{part.preview.text}"), false);
-  assert.equal(source.includes("{part.preview?.text}"), false);
-});
-
-test("card 019 P4: SessionTrajectory adds the Raw context trigger and dialog additively", async () => {
-  const source = await readFile(
-    join(WEB_ROOT, "components", "SessionTrajectory.tsx"),
-    "utf8",
-  );
-  assert.ok(source.includes('import { RawContextDialog } from "./RawContextDialog.tsx";'));
-  assert.ok(source.includes("Raw context"));
-  assert.ok(source.includes("setRawContextOpen(true)"));
-  assert.ok(source.includes("<RawContextDialog"));
-  assert.ok(source.includes("requests={detail.requests}"));
-  assert.ok(source.includes("showContent={showContent}"));
-  assert.ok(source.includes("onOpenChange={setRawContextOpen}"));
-});
-
-test("card 019 P4: the step role union includes system on both wire mirrors", async () => {
-  const server = await readFile(SERVER_ROUTES_PATH, "utf8");
-  const web = await readFile(WEB_API_TYPES_PATH, "utf8");
-  const roleLine = 'role: "user" | "assistant" | "tool" | "system";';
-  assert.ok(server.includes(roleLine));
-  assert.ok(web.includes(roleLine));
-});
-
-/* --------------------------------------- card 020 Phase 1 — part viewer */
-
-test("card 020 Phase 1: RequestContentSection renders the in-trajectory part viewer in payload order", async () => {
+test("card 020: RequestContentSection renders the in-trajectory part viewer", async () => {
   const source = await readFile(join(WEB_ROOT, "components", "RequestContent.tsx"), "utf8");
   const start = source.indexOf("function RequestContentSection");
   assert.notEqual(start, -1, "RequestContentSection marker missing");
@@ -865,4 +787,60 @@ test("card 020 Phase 1: RequestContentSection renders the in-trajectory part vie
   assert.equal(region.includes("dangerouslySetInnerHTML"), false);
   assert.equal(region.includes("{part.preview.text}"), false);
   assert.equal(region.includes("{part.preview?.text}"), false);
+});
+
+test("card 020: SessionTrajectory hosts no dialog and keeps one per-request content section", async () => {
+  const source = await readFile(
+    join(WEB_ROOT, "components", "SessionTrajectory.tsx"),
+    "utf8",
+  );
+  for (const forbidden of [
+    'import { RawContextDialog } from "./RawContextDialog.tsx";',
+    "Raw context",
+    "setRawContextOpen(true)",
+    "<RawContextDialog",
+    "rawContextOpen",
+    "onOpenChange={setRawContextOpen}",
+  ]) {
+    assert.equal(source.includes(forbidden), false, `dialog residue found: ${forbidden}`);
+  }
+  const itemStart = source.indexOf("function TrajectoryItem");
+  const itemEnd = source.indexOf("function ChildSessionSummary");
+  assert.notEqual(itemStart, -1, "TrajectoryItem marker missing");
+  assert.notEqual(itemEnd, -1, "ChildSessionSummary marker missing");
+  const item = source.slice(itemStart, itemEnd);
+  assert.equal((item.match(/<RequestContentSection/g) ?? []).length, 1);
+
+  // Anti-residue scan: button-shaped tokens only (a bare case-insensitive
+  // phrase scan would false-positive on the honest off sentence and comments),
+  // so a reintroduced UI trigger is caught without exempt lists.
+  const srcRoot = join(WEB_ROOT, "..");
+  const srcEntries = await readdir(srcRoot, { recursive: true });
+  for (const relative of srcEntries) {
+    if (!/\.(ts|tsx)$/.test(relative)) continue;
+    const text = await readFile(join(srcRoot, relative), "utf8");
+    assert.equal(text.includes("RawContextDialog"), false, `${relative} still names RawContextDialog`);
+    assert.equal(text.includes("rawContextOpen"), false, `${relative} still has rawContextOpen state`);
+    assert.equal(
+      />\s*Raw context\s*</.test(text),
+      false,
+      `${relative} still has a Raw context button-shaped trigger`,
+    );
+  }
+  const componentEntries = await readdir(join(WEB_ROOT, "components"));
+  let fullIssuerCount = 0;
+  for (const file of componentEntries) {
+    if (!file.endsWith(".tsx")) continue;
+    const text = await readFile(join(WEB_ROOT, "components", file), "utf8");
+    fullIssuerCount += (text.match(/full: true/g) ?? []).length;
+  }
+  assert.equal(fullIssuerCount, 1, "RequestContent is the sole full: true issuer");
+});
+
+test("card 019 P4: the step role union includes system on both wire mirrors", async () => {
+  const server = await readFile(SERVER_ROUTES_PATH, "utf8");
+  const web = await readFile(WEB_API_TYPES_PATH, "utf8");
+  const roleLine = 'role: "user" | "assistant" | "tool" | "system";';
+  assert.ok(server.includes(roleLine));
+  assert.ok(web.includes(roleLine));
 });
