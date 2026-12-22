@@ -85,6 +85,8 @@ export const CONTENT_PREVIEW_CHARS = 4_000;
 export const CONTENT_MAX_RESPONSE_ENTRIES = 50;
 export const CONTENT_PAGE_CHARS = 16_000;
 export const CONTENT_PAGE_CHARS_MAX = 64_000;
+/** Card 019 Phase 4: bounded full-body ceiling for message carriers (`full=1`). */
+export const FULL_MESSAGE_CHARS = 2_000_000;
 const UI_MOUNT = "/ui/";
 const DAY_MS = 86_400_000;
 
@@ -790,7 +792,7 @@ export interface ContentPreview {
  */
 export interface ContentStepPreview {
   id: string | null;
-  role: "user" | "assistant" | "tool";
+  role: "user" | "assistant" | "tool" | "system";
   timestamp: number | null;
   text: ContentTextPreview | null;
   reasoningText: ContentTextPreview | null;
@@ -1156,12 +1158,23 @@ function handleRequestContent(
     clampInteger(url.searchParams.get("offset"), 0, 0, Number.MAX_SAFE_INTEGER),
     totalChars,
   );
-  const limit = clampInteger(
-    url.searchParams.get("limit"),
-    CONTENT_PAGE_CHARS,
-    1,
-    CONTENT_PAGE_CHARS_MAX,
-  );
+  // Card 019 Phase 4: `full=1` is honoured ONLY for message carriers
+  // (`prompt`, or a `step` whose role is user/assistant/system); every
+  // tool/result carrier keeps the existing bounded paging clamp. The flag is
+  // strict: any value other than the literal "1" is ignored.
+  const fullRequested = url.searchParams.get("full") === "1";
+  const step = part === "step" ? target.content.steps?.[index] : undefined;
+  const isMessageCarrier =
+    part === "prompt" || (part === "step" && step !== undefined && step.role !== "tool");
+  const limit =
+    fullRequested && isMessageCarrier
+      ? FULL_MESSAGE_CHARS
+      : clampInteger(
+          url.searchParams.get("limit"),
+          CONTENT_PAGE_CHARS,
+          1,
+          CONTENT_PAGE_CHARS_MAX,
+        );
   const text = source.slice(offset, offset + limit);
   const hasMore = offset + text.length < totalChars;
 

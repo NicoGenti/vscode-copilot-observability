@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import type { ApiClient } from "../lib/api.ts";
 import type {
@@ -53,9 +53,21 @@ interface TextBlockProps extends ContentRequestProps {
   /** Mono styling for tool/technical payloads; body text stays prose. */
   mono?: boolean;
   /** Sub-route carrier when the block may page; `null` keeps it preview-only. */
-  page?: { part: ContentPagingPart; index: number } | null;
+  page?: { part: ContentPagingPart; index: number; full?: boolean } | null;
   /** Placeholder when the carrier holds no text (technical rows keep "(empty)"). */
   emptyLabel?: string;
+  /**
+   * Card 019 Phase 4: when true, fetch the full body from offset 0 with
+   * `full=1` as soon as the block mounts (message carriers only; raw context
+   * dialog). Reuses the same cursor/paging path for bodies above the ceiling.
+   */
+  autoFull?: boolean;
+  /**
+   * Card 019 Phase 4: flattened carriers (`step` tool rows, `round`) restart
+   * their paging cursor at 0 because a per-field preview length is not an
+   * offset into the flattened source.
+   */
+  pageFromStart?: boolean;
 }
 
 /**
@@ -64,7 +76,7 @@ interface TextBlockProps extends ContentRequestProps {
  * click appends only the unseen tail; a loading guard and the server cursor make
  * a re-entrant fetch idempotent (`appendContentPage`).
  */
-function TextBlock({
+export function TextBlock({
   client,
   sessionId,
   requestId,
@@ -73,13 +85,59 @@ function TextBlock({
   mono = false,
   page = null,
   emptyLabel = "(no text)",
+  autoFull = false,
+  pageFromStart = false,
 }: TextBlockProps) {
   const [text, setText] = useState(preview?.text ?? "");
   const [cursor, setCursor] = useState<number | null>(
-    page !== null && preview !== null && preview.truncated ? preview.text.length : null,
+    autoFull
+      ? null
+      : page !== null && preview !== null && preview.truncated
+        ? pageFromStart
+          ? 0
+          : preview.text.length
+        : null,
   );
   const [totalChars, setTotalChars] = useState(preview?.totalChars ?? 0);
   const [status, setStatus] = useState<"idle" | "loading" | "error">("idle");
+
+  const pagePart = page?.part;
+  const pageIndex = page?.index;
+  const pageFull = page?.full === true;
+
+  useEffect(() => {
+    if (
+      !autoFull ||
+      pagePart === undefined ||
+      pageIndex === undefined ||
+      preview === null ||
+      !preview.truncated
+    ) {
+      return;
+    }
+    let cancelled = false;
+    setStatus("loading");
+    client
+      .requestContent(sessionId, requestId, {
+        part: pagePart,
+        index: pageIndex,
+        offset: 0,
+        ...(pageFull ? { full: true } : {}),
+      })
+      .then((next) => {
+        if (cancelled) return;
+        setText(next.text);
+        setTotalChars(next.totalChars);
+        setCursor(next.hasMore ? next.nextOffset : null);
+        setStatus("idle");
+      })
+      .catch(() => {
+        if (!cancelled) setStatus("error");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [autoFull, client, sessionId, requestId, pagePart, pageIndex, pageFull, preview]);
 
   async function loadMore(): Promise<void> {
     if (page === null || cursor === null || status === "loading") return;
@@ -89,6 +147,7 @@ function TextBlock({
         part: page.part,
         index: page.index,
         offset: cursor,
+        ...(page.full === true ? { full: true } : {}),
       });
       setText((current) => appendContentPage(current, next));
       setTotalChars(next.totalChars);

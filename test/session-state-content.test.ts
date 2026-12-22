@@ -975,3 +975,116 @@ test("(vi) the sessions list stays flat with parentId/childIds (B tree deferred 
   });
   assert.deepEqual(view.sessions, reference.sessions);
 });
+
+/* ------------------- card 019 Phase 4 — system.message carrier */
+
+const SYSTEM_SESSION_ID = "8d8d8d8d-1111-4222-8333-444444444444";
+const SYSTEM_VIRTUAL_SESSION_ID = `cli-${SYSTEM_SESSION_ID}`;
+
+test("card 019 P4: system.message becomes a role system step with no token counts and deterministic scans", async () => {
+  const root = await mkdtemp(join(tmpdir(), "vscode-copilot-system-message-"));
+  try {
+    const treeRoot = join(root, "user");
+    const homeRoot = join(root, "home");
+    const stateDir = join(homeRoot, ".copilot", "session-state", SYSTEM_SESSION_ID);
+    await mkdir(treeRoot, { recursive: true });
+    await mkdir(stateDir, { recursive: true });
+    const fixtureDir = join(
+      FIXTURES_ROOT,
+      "session-state-system-message-v1",
+      SYSTEM_SESSION_ID,
+    );
+    await copyFile(join(fixtureDir, "events.jsonl"), join(stateDir, "events.jsonl"));
+    await copyFile(join(fixtureDir, "workspace.yaml"), join(stateDir, "workspace.yaml"));
+    const dbPath = join(homeRoot, ".copilot", "session-store.db");
+    await mkdir(dirname(dbPath), { recursive: true });
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec(
+        await readFile(
+          join(FIXTURES_ROOT, "copilot-cli-session-store-system-message-v10.sql"),
+          "utf8",
+        ),
+      );
+    } finally {
+      db.close();
+    }
+
+    const firstScan = await scanVsCodeStorage({ root: treeRoot, copilotHome: homeRoot });
+    const secondScan = await scanVsCodeStorage({ root: treeRoot, copilotHome: homeRoot });
+    assert.deepEqual(firstScan.diagnostics, []);
+    assert.equal(JSON.stringify(firstScan), JSON.stringify(secondScan));
+
+    const state = firstScan.sessionState?.find((item) => item.sessionId === SYSTEM_SESSION_ID);
+    assert.ok(state, "the system fixture session-state directory must be walked");
+    assert.equal(state.eventCount, 7);
+    const systemEvent = state.events.find(
+      (event) => event.id === eventId(2),
+    );
+    assert.ok(systemEvent);
+    assert.equal(systemEvent.type, "system.message");
+    assert.deepEqual(systemEvent.systemMessage, {
+      content: "<synthetic system prompt>",
+      messageId: "synthetic-system-message-1",
+      turnId: "synthetic-system-turn-1",
+    });
+    assert.deepEqual(Object.keys(systemEvent.systemMessage ?? {}).sort(), [
+      "content",
+      "messageId",
+      "turnId",
+    ]);
+    assert.equal(systemEvent.data?.promptTokens, 999, "the raw data record stays wholesale");
+    assert.equal(systemEvent.data?.totalTokens, 999);
+    const tolerant = state.events.find((event) => event.id === eventId(7));
+    assert.equal(tolerant?.type, "system.message");
+    assert.deepEqual(
+      tolerant?.systemMessage,
+      { turnId: "synthetic-system-turn-1" },
+      "non-string content yields a typed partial without a fabricated body",
+    );
+    assert.equal("content" in (tolerant?.systemMessage ?? {}), false);
+
+    const firstNormalized = normalizeScan(firstScan);
+    const secondNormalized = normalizeScan(secondScan);
+    assert.equal(JSON.stringify(firstNormalized), JSON.stringify(secondNormalized));
+
+    const requests = firstNormalized.requests.filter(
+      (request) => request.sessionId === SYSTEM_VIRTUAL_SESSION_ID,
+    );
+    assert.equal(requests.length, 1, "one virtual turn request owns the system turn");
+    const request = requests[0];
+    assert.ok(request?.content);
+    assert.deepEqual(
+      request.content.steps?.map((step) => step.role),
+      ["system", "user", "assistant"],
+    );
+    const systemStep = request.content.steps?.[0];
+    assert.equal(systemStep?.id, eventId(2));
+    assert.equal(systemStep?.text, "<synthetic system prompt>");
+    assert.equal(systemStep?.timestamp, Date.parse("2026-02-02T10:00:05.000Z"));
+    assert.equal(systemStep?.reasoningText, null);
+    assert.equal(systemStep?.toolName, null);
+    assert.equal(systemStep?.toolArguments, null);
+
+    // Token counters come only from the usage row, never from system.message.
+    assert.deepEqual(request.usage, {
+      promptTokens: 10,
+      outputTokens: 2,
+      totalTokens: 12,
+      cachedTokens: 0,
+      reasoningTokens: 0,
+    });
+    const session = firstNormalized.sessions.find(
+      (candidate) => candidate.id === SYSTEM_VIRTUAL_SESSION_ID,
+    );
+    assert.ok(session);
+    assert.equal(session.tokenTotal, 12);
+
+    const fixedGeneratedAt = "2026-12-21T00:00:00.000Z";
+    const firstView = buildViewData(firstNormalized, { generatedAt: fixedGeneratedAt });
+    const secondView = buildViewData(secondNormalized, { generatedAt: fixedGeneratedAt });
+    assert.equal(JSON.stringify(firstView), JSON.stringify(secondView));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

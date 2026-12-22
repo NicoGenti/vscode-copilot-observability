@@ -303,7 +303,7 @@ export interface ContentPreview {
  */
 export interface ContentStepPreview {
   id: string | null;
-  role: "user" | "assistant" | "tool";
+  role: "user" | "assistant" | "tool" | "system";
   timestamp: number | null;
   text: ContentTextPreview | null;
   reasoningText: ContentTextPreview | null;

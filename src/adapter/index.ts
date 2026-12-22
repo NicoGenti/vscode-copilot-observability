@@ -50,6 +50,7 @@ import type {
   RawSessionStateSession,
   RawSessionStateShellExecution,
   RawSessionStateSubagent,
+  RawSessionStateSystemMessage,
   RawSessionStateTitleChanged,
   RawSessionStateToolError,
   RawSessionStateToolExecution,
@@ -1408,6 +1409,14 @@ function extractSessionStateCarriers(
       event.titleChanged = carrier;
       return;
     }
+    case "system.message": {
+      const carrier: RawSessionStateSystemMessage = {};
+      assignString(carrier, "content", data, "content");
+      assignString(carrier, "messageId", data, "messageId");
+      assignString(carrier, "turnId", data, "turnId");
+      event.systemMessage = carrier;
+      return;
+    }
     default:
       return;
   }
@@ -2391,6 +2400,7 @@ export type {
   RawSessionStateSession,
   RawSessionStateShellExecution,
   RawSessionStateSubagent,
+  RawSessionStateSystemMessage,
   RawSessionStateTitleChanged,
   RawSessionStateToolError,
   RawSessionStateToolExecution,

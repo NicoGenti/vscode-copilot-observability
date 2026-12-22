@@ -88,6 +88,7 @@ stays unmodeled and is never displayed (DR-11).
 | Source | Verified shape | Retained as |
 | --- | --- | --- |
 | Envelope | `id` (36), `type`, `agentId` (36), `parentId` (36), `timestamp`/`occurredAt` ISO, `data` | structural header; `data` kept wholesale, never displayed |
+| `system.message` | `content`, `messageId`, `turnId` | system step (`role: "system"`): body text; no token counts are derived |
 | `user.message` | `content`, `attachments[{type,path,displayName,assetId,mimeType,byteLength}]`, `messageId`, `turnId`, `interactionId`, `parentAgentTaskId` | user step: body text; attachments as metadata only (never asset content) |
 | `assistant.message` | `content` (empty is legal), `reasoningText`, `toolRequests[{toolCallId,name,arguments,…}]`, `messageId`, `model` | assistant step: body text, reasoning text and tool requests |
 | `tool.execution_start` / `tool.execution_complete` | `toolCallId`, `toolName`, `arguments`, `success`, `result{content,detailedContent,structuredContent}`, `error`, `fileEdits`, `shellExecution` | tool step: name, JSON arguments, result/error text, success flag |
@@ -109,7 +110,7 @@ Join and honesty rules (unchanged by display):
   the per-model token breakdown of a mixed-model turn (fix P1-2).
 
 Display treatment (through the existing gates only, § 3): each virtual turn
-renders a step list with a role badge (`user`/`assistant`/`tool`), the
+renders a step list with a role badge (`user`/`assistant`/`system`/`tool`), the
 `events.jsonl` id, the timestamp, expandable inert text (native
 `details`/`summary`, `TextBlock` + `Load full step text`) and, where present,
 reasoning text and tool rows (name, parsed + pretty-printed JSON arguments,

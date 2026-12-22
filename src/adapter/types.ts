@@ -751,6 +751,13 @@ export interface RawSessionStateTitleChanged {
   title?: string;
 }
 
+/** `system.message` payload (card 019 Phase 4): persisted system prompt text. */
+export interface RawSessionStateSystemMessage {
+  content?: string;
+  messageId?: string;
+  turnId?: string;
+}
+
 /**
  * One line of `~/.copilot/session-state/<uuid>/events.jsonl`.
  *
@@ -786,6 +793,8 @@ export interface RawSessionStateEvent {
   usageRecord?: RawSessionStateUsageRecord;
   /** `session.title_changed` carrier. */
   titleChanged?: RawSessionStateTitleChanged;
+  /** `system.message` carrier (card 019 Phase 4). */
+  systemMessage?: RawSessionStateSystemMessage;
 }
 
 /** A CLI session-state directory: `workspace.yaml` + `events.jsonl`. */

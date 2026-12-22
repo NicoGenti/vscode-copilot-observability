@@ -213,6 +213,8 @@ export interface RequestContentQuery {
   offset?: number;
   /** Char limit; the server clamps to `CONTENT_PAGE_CHARS_MAX`. */
   limit?: number;
+  /** Card 019 Phase 4: request the FULL body for message carriers (`full=1`). */
+  full?: boolean;
 }
 
 /**
@@ -236,6 +238,7 @@ export function requestContentPath(
   if (query.limit !== undefined && Number.isFinite(query.limit) && query.limit >= 1) {
     params.push(`limit=${Math.trunc(query.limit)}`);
   }
+  if (query.full === true) params.push("full=1");
   const base = `${sessionPath(sessionId)}/requests/${encodeURIComponent(requestId)}/content`;
   return params.length === 0 ? base : `${base}?${params.join("&")}`;
 }

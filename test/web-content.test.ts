@@ -687,3 +687,121 @@ test("ExportBar carries no fixed DOM id: it mounts in the header and per session
   assert.equal(/\sid=/.test(source), false, "no literal id may mount twice");
   assert.match(source, /<label[^>]*>[\s\S]*<input[\s\S]*name="includeContent"/u);
 });
+
+/* --------------------------------------- card 019 Phase 4 — raw context dialog */
+
+test("card 019 P4: requestContentPath/requestContent pass full=1 only when requested", async () => {
+  assert.equal(
+    requestContentPath("s1", "r1", { part: "prompt", full: true }),
+    "/api/sessions/s1/requests/r1/content?part=prompt&full=1",
+  );
+  assert.equal(
+    requestContentPath("s1", "r1", { part: "step", index: 0, offset: 0, full: true }),
+    "/api/sessions/s1/requests/r1/content?part=step&index=0&offset=0&full=1",
+  );
+  assert.equal(
+    requestContentPath("s1", "r1", { part: "prompt", full: false }),
+    "/api/sessions/s1/requests/r1/content?part=prompt",
+  );
+
+  const page: RequestContentPageWithStep = {
+    sessionId: "s1",
+    requestId: "r1",
+    part: "step",
+    index: 0,
+    offset: 0,
+    limit: 2_000_000,
+    text: "body",
+    totalChars: 4,
+    hasMore: false,
+    nextOffset: null,
+  };
+  const testHarness = harness(() => json(page));
+  const client = createApiClient({ fetch: testHarness.fetch, navigate: () => undefined });
+  await client.requestContent("s1", "r1", { part: "step", index: 0, full: true });
+  await client.requestContent("s1", "r1", { part: "step", index: 1 });
+  assert.equal(
+    testHarness.calls[0]?.input,
+    "/api/sessions/s1/requests/r1/content?part=step&index=0&full=1",
+  );
+  assert.equal(
+    testHarness.calls[1]?.input,
+    "/api/sessions/s1/requests/r1/content?part=step&index=1",
+  );
+});
+
+test("card 019 P4: RawContextDialog renders exactly the pinned filters and full-vs-preview semantics", async () => {
+  const source = await readFile(join(WEB_ROOT, "components", "RawContextDialog.tsx"), "utf8");
+
+  // Exact filter set (each label exactly once, in the pinned order).
+  assert.ok(
+    source.includes('const FILTERS = ["All", "System", "User", "Assistant", "Tools"] as const;'),
+  );
+  for (const label of ["All", "System", "User", "Assistant", "Tools"]) {
+    const matches = source.match(new RegExp(`"${label}"`, "g")) ?? [];
+    assert.equal(matches.length, 1, label + " label must appear exactly once");
+  }
+
+  // Message carriers request full=1; tool/result carriers stay on preview.
+  assert.ok(source.includes("...(part.isMessage ? { full: true } : {})"));
+  assert.equal((source.match(/full: true/g) ?? []).length, 1);
+  assert.ok(source.includes("autoFull={part.isMessage}"));
+  assert.ok(source.includes("pageFromStart"));
+  assert.ok(source.includes('isMessage: role !== "tool"'));
+  assert.ok(source.includes("isMessage: true"));
+  assert.equal((source.match(/isMessage: false/g) ?? []).length, 3);
+  assert.ok(source.includes('role === "system"'));
+  assert.ok(source.includes("FILTER_SYSTEM"));
+  assert.ok(source.includes('${entry.fromSubAgent ? " · sub-agent" : ""}'));
+  assert.ok(source.includes('? "Full message"'));
+  assert.ok(source.includes('"Full step"'));
+
+  // Radix dialog supplies Escape/backdrop close and focus management; focus
+  // lands on the first filter and returns to the trigger on close.
+  assert.ok(source.includes('from "@radix-ui/react-dialog"'));
+  assert.ok(source.includes("<DialogRoot open={open} onOpenChange={onOpenChange}>"));
+  assert.ok(source.includes('className="dialog-overlay"'));
+  assert.ok(source.includes('aria-label="Raw context"'));
+  assert.ok(source.includes("onOpenAutoFocus"));
+  assert.ok(source.includes("filterRef.current?.querySelector"));
+  assert.equal(source.includes('role="tab"'), false);
+  assert.ok(source.includes("aria-pressed={filter === item}"));
+
+  // Disabled state is exact and renders no viewer, so no fetch can issue.
+  assert.ok(
+    source.includes(
+      "Content display is off. Enable it in Settings to inspect raw context.",
+    ),
+  );
+  assert.ok(source.includes("!showContent ?"));
+  assert.ok(source.indexOf("!showContent ?") < source.indexOf("<RawContextViewer"));
+  assert.equal(/\bfetch\s*\(/.test(source), false, "the dialog uses the API client only");
+
+  // DR-2: bodies render only in the viewer; list rows carry structural labels.
+  assert.ok(source.includes("<TextBlock"));
+  assert.equal(source.includes("dangerouslySetInnerHTML"), false);
+  assert.equal(source.includes("{part.preview.text}"), false);
+  assert.equal(source.includes("{part.preview?.text}"), false);
+});
+
+test("card 019 P4: SessionTrajectory adds the Raw context trigger and dialog additively", async () => {
+  const source = await readFile(
+    join(WEB_ROOT, "components", "SessionTrajectory.tsx"),
+    "utf8",
+  );
+  assert.ok(source.includes('import { RawContextDialog } from "./RawContextDialog.tsx";'));
+  assert.ok(source.includes("Raw context"));
+  assert.ok(source.includes("setRawContextOpen(true)"));
+  assert.ok(source.includes("<RawContextDialog"));
+  assert.ok(source.includes("requests={detail.requests}"));
+  assert.ok(source.includes("showContent={showContent}"));
+  assert.ok(source.includes("onOpenChange={setRawContextOpen}"));
+});
+
+test("card 019 P4: the step role union includes system on both wire mirrors", async () => {
+  const server = await readFile(SERVER_ROUTES_PATH, "utf8");
+  const web = await readFile(WEB_API_TYPES_PATH, "utf8");
+  const roleLine = 'role: "user" | "assistant" | "tool" | "system";';
+  assert.ok(server.includes(roleLine));
+  assert.ok(web.includes(roleLine));
+});

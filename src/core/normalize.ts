@@ -1533,6 +1533,9 @@ function eventTurnsFrom(events: readonly RawSessionStateEvent[]): EventTurn[] {
 
   for (const event of events) {
     switch (event.type) {
+      case "system.message":
+        open(event.systemMessage?.turnId).events.push(event);
+        break;
       case "user.message":
         open(event.userMessage?.turnId).events.push(event);
         break;
@@ -1580,6 +1583,15 @@ function stepsFromEventTurn(
   for (const event of events) {
     const timestamp = eventTimestamp(event);
     switch (event.type) {
+      case "system.message": {
+        const text = nonEmpty(event.systemMessage?.content);
+        if (text === null) break;
+        steps.push(
+          contentStep(event, "system", timestamp, asRedactable(text), null, null, null, null),
+        );
+        if (timestamp !== null) anchors.push(timestamp);
+        break;
+      }
       case "user.message": {
         const text = nonEmpty(event.userMessage?.content);
         if (text === null) break;

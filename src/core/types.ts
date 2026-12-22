@@ -129,7 +129,7 @@ export interface RequestContentStep {
   /** `events.jsonl.id` of the contributing event, when the line carried one. */
   id: string | null;
   /** Derived from the event type only (never from content). */
-  role: "user" | "assistant" | "tool";
+  role: "user" | "assistant" | "tool" | "system";
   /** Envelope timestamp (epoch ms), when the event carried a parseable one. */
   timestamp: number | null;
   /** Prompt / assistant body / tool outcome text. */
