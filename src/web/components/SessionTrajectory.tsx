@@ -376,6 +376,12 @@ function subagentLabel(invocation: RedactedSubagentInvocation | null): string {
   return name.length > 0 ? name : "subagent";
 }
 
+/** Card 022 P3: in-tab per-agent filter state; the label is display-only (DR-2). */
+interface TrajectoryAgentFilter {
+  agentId: string | null;
+  label: string;
+}
+
 /* ------------------------------------------------------------ recommendations */
 
 interface RecommendationsState {
@@ -915,6 +921,15 @@ export function SessionTrajectory({
   // Card 022 P2: the CLI subagent row whose trajectory modal is open, if any.
   const [trajectoryInvocation, setTrajectoryInvocation] =
     useState<RedactedSubagentInvocation | null>(null);
+  // Card 022 P3: in-tab per-agent filter (Trajectory tab only).
+  const [agentFilter, setAgentFilter] = useState<TrajectoryAgentFilter | null>(null);
+
+  // A session switch must never leak the previous session's agent filter (or
+  // its open modal) into the next session.
+  useEffect(() => {
+    setAgentFilter(null);
+    setTrajectoryInvocation(null);
+  }, [sessionId]);
   const [state, setState] = useState<DetailState>({
     status: "loading",
     detail: null,
@@ -946,6 +961,15 @@ export function SessionTrajectory({
     [detail, trajectoryInvocation],
   );
   const modalRows = useMemo(() => buildTrajectory(modalRequests), [modalRequests]);
+  // Card 022 P3: the in-tab list reuses the same agent join as the modal; with
+  // no filter it is the unfiltered `rows` unchanged.
+  const displayedRows = useMemo(
+    () =>
+      agentFilter === null
+        ? rows
+        : buildTrajectory(filterRequestsByAgent(detail?.requests ?? [], agentFilter.agentId)),
+    [agentFilter, rows, detail],
+  );
   const contentByRequest = useMemo(() => {
     const map = new Map<string, ContentPreviewWithSteps | null>();
     for (const request of detail?.requests ?? []) {
@@ -1224,16 +1248,37 @@ export function SessionTrajectory({
               <h3 id="timeline-title" className="text-sm font-semibold text-ink">
                 Trajectory
               </h3>
-              <span className="text-xs text-ink-muted">{rows.length} requests · chronological</span>
+              <span className="text-xs text-ink-muted">
+                {displayedRows.length} requests · chronological
+              </span>
             </div>
+            {agentFilter !== null ? (
+              <div className="mb-3 flex flex-wrap items-center gap-2 text-xs text-ink-muted">
+                <span className="badge" data-tone="accent">
+                  Agent filter: {agentFilter.label}
+                </span>
+                <button
+                  type="button"
+                  className="glass-button"
+                  data-size="sm"
+                  aria-label="Clear agent filter"
+                  onClick={() => setAgentFilter(null)}
+                >
+                  Clear
+                </button>
+              </div>
+            ) : null}
             <TrajectoryList
-              rows={rows}
+              rows={displayedRows}
               sessionTitle={session.title}
               client={client}
               contentByRequest={contentByRequest}
               showContent={showContent}
               toolCountByRequest={toolCountByRequest}
               mcpServerCountByRequest={mcpServerCountByRequest}
+              emptyCopy={
+                agentFilter === null ? undefined : "No recorded requests match this subagent."
+              }
             />
           </section>
 
@@ -1317,6 +1362,14 @@ export function SessionTrajectory({
           if (!next) setTrajectoryInvocation(null);
         }}
         label={subagentLabel(trajectoryInvocation)}
+        onOpenTrajectory={() => {
+          setAgentFilter({
+            agentId: trajectoryInvocation?.agentId ?? null,
+            label: subagentLabel(trajectoryInvocation),
+          });
+          setActiveTab("trajectory");
+          setTrajectoryInvocation(null);
+        }}
       >
         {modalRows.length > 0 ? (
           <TrajectoryList

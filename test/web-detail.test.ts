@@ -1682,6 +1682,80 @@ test("card 022 P2: CLI subagent rows carry the modal button after the status spa
   assert.ok(region.includes("onOpenSubagent(invocation)"));
 });
 
+/* --------------------------------------------- card 022 P3 agent filter */
+
+test("card 022 P3: Open in Trajectory closes the modal, switches tab and applies the filter", async () => {
+  const source = await sessionTrajectorySource();
+  const dialog = await readFile(
+    join(WEB_ROOT, "components", "SubagentTrajectoryDialog.tsx"),
+    "utf8",
+  );
+  assert.ok(dialog.includes("onOpenTrajectory: () => void;"));
+  assert.ok(dialog.includes("onClick={onOpenTrajectory}"));
+  assert.ok(dialog.includes("Open in Trajectory"));
+
+  assert.ok(source.includes("onOpenTrajectory={() => {"));
+  assert.ok(source.includes("agentId: trajectoryInvocation?.agentId ?? null,"));
+  assert.ok(source.includes("label: subagentLabel(trajectoryInvocation),"));
+  const handlerStart = source.indexOf("onOpenTrajectory={() => {");
+  assert.notEqual(handlerStart, -1, "modal link callback missing");
+  const handlerRegion = source.slice(handlerStart, handlerStart + 400);
+  const filterIndex = handlerRegion.indexOf("setAgentFilter({");
+  const tabIndex = handlerRegion.indexOf('setActiveTab("trajectory")');
+  const closeIndex = handlerRegion.indexOf("setTrajectoryInvocation(null);");
+  assert.ok(filterIndex !== -1 && filterIndex < tabIndex && tabIndex < closeIndex);
+  // Same join as the modal: the shared pure helper over the loaded detail.
+  assert.ok(
+    source.includes(
+      "buildTrajectory(filterRequestsByAgent(detail?.requests ?? [], agentFilter.agentId))",
+    ),
+  );
+});
+
+test("card 022 P3: the filter chip shows the label only inside the Trajectory panel", async () => {
+  const source = await sessionTrajectorySource();
+  const panels = tabPanels(source);
+  const trajectory = panels.get("trajectory") ?? "";
+  assert.ok(trajectory.includes("Agent filter: {agentFilter.label}"));
+  assert.ok(trajectory.includes('aria-label="Clear agent filter"'));
+  assert.ok(trajectory.includes("agentFilter !== null ? ("));
+  assert.ok(
+    trajectory.indexOf("agentFilter !== null ? (") < trajectory.indexOf("<TrajectoryList"),
+    "the chip renders above the list",
+  );
+  assert.equal(source.includes("agentFilter.agentId}"), false, "DR-2: the agent id is never rendered");
+  assert.equal((source.match(/Agent filter:/g) ?? []).length, 1);
+  assert.equal((source.match(/aria-label="Clear agent filter"/g) ?? []).length, 1);
+  assert.equal((panels.get("metrics") ?? "").includes("Agent filter:"), false);
+  assert.equal((panels.get("context") ?? "").includes("Agent filter:"), false);
+});
+
+test("card 022 P3: dismissing the chip restores the full list and the filtered empty copy is honest", async () => {
+  const source = await sessionTrajectorySource();
+  assert.ok(source.includes("onClick={() => setAgentFilter(null)}"));
+  assert.ok(source.includes("rows={displayedRows}"));
+  assert.ok(source.includes("{displayedRows.length} requests · chronological"));
+  assert.ok(
+    source.includes('agentFilter === null ? undefined : "No recorded requests match this subagent."'),
+  );
+  assert.ok(
+    source.includes(
+      "agentFilter === null\n        ? rows\n        : buildTrajectory(filterRequestsByAgent(",
+    ),
+    "no filter keeps the unfiltered rows list",
+  );
+});
+
+test("card 022 P3: the agent filter resets when the session changes", async () => {
+  const source = await sessionTrajectorySource();
+  assert.ok(
+    source.includes(
+      "useEffect(() => {\n    setAgentFilter(null);\n    setTrajectoryInvocation(null);\n  }, [sessionId]);",
+    ),
+    "session switch clears the previous session's filter and modal",
+  );
+});
+
 /* --------------------------------------------------- card 014 Phase 3 join */
 
 const JOIN_SESSION_ID = "cli-a1a1a1a1-0000-4000-8000-000000000001";

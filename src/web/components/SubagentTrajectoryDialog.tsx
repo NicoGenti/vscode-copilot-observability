@@ -14,6 +14,8 @@ export interface SubagentTrajectoryDialogProps {
   onOpenChange: (open: boolean) => void;
   /** Display label only (`displayName ?? name ?? "subagent"`); never a structural id (DR-2). */
   label: string;
+  /** Card 022 P3: close the modal, open the Trajectory tab and apply the agent filter. */
+  onOpenTrajectory: () => void;
   children: ReactNode;
 }
 
@@ -29,6 +31,7 @@ export function SubagentTrajectoryDialog({
   open,
   onOpenChange,
   label,
+  onOpenTrajectory,
   children,
 }: SubagentTrajectoryDialogProps) {
   return (
@@ -43,11 +46,21 @@ export function SubagentTrajectoryDialog({
                 Requests attributed to this subagent in the parent session.
               </DialogDescription>
             </div>
-            <DialogClose asChild>
-              <button type="button" className="glass-button" data-size="sm">
-                Close
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                className="glass-button"
+                data-size="sm"
+                onClick={onOpenTrajectory}
+              >
+                Open in Trajectory
               </button>
-            </DialogClose>
+              <DialogClose asChild>
+                <button type="button" className="glass-button" data-size="sm">
+                  Close
+                </button>
+              </DialogClose>
+            </div>
           </div>
           <div className="mt-4">{children}</div>
         </DialogContent>
