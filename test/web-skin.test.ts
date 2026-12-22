@@ -29,7 +29,9 @@ const BASELINE_DEV_DEPENDENCIES = {
   "@types/node": "26.6.11",
   "@types/react": "19.3.3",
   "@types/react-dom": "19.3.0",
+  "@types/vscode": "~1.105.0",
   "@vitejs/plugin-react": "6.3.0",
+  "@vscode/vsce": "4.1.1",
   eslint: "10.16.0",
   globals: "17.14.0",
   prettier: "3.10.1",
@@ -54,7 +56,7 @@ test("package.json dependency list equals the Phase-5 baseline snapshot (018)", 
   assert.deepEqual(
     pkg.devDependencies,
     BASELINE_DEV_DEPENDENCIES,
-    "dependency list drifted; card 018 adds no dependency",
+    "dependency list drifted; frozen card 018 baseline plus the tabled card 026 Phase 1 pin",
   );
 });
 

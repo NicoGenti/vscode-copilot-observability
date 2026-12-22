@@ -11,13 +11,15 @@
     "verbatimModuleSyntax": true,
     "forceConsistentCasingInFileNames": true,
     "resolveJsonModule": true,
-    "types": ["node"]
+    "types": ["node", "vscode"]
   },
   "include": [
     "src/adapter/**/*.ts",
     "src/core/**/*.ts",
+    "src/extension/**/*.ts",
     "src/server/**/*.ts",
     "test/**/*.ts",
+    "vite.extension.config.ts",
     "vite.server.config.ts",
     "vite.ui.config.ts"
   ],
