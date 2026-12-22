@@ -3,6 +3,22 @@
 Local-first, read-only statistics and trajectory views for VS Code Copilot chat
 sessions.
 
+## Install
+
+### Install from the VS Code Marketplace
+
+Marketplace publishing is pending the owner publisher-ID decision; the
+Marketplace listing link will be added once the publisher ID is recorded. No
+Marketplace URL is published yet.
+
+### Install from VSIX
+
+Download the `vscode-copilot-observability.vsix` artifact produced by the
+Extension workflow, or build and package it locally in the repository with
+`npm run package:extension` (`dist-extension/vscode-copilot-observability.vsix`).
+Then install it from the VS Code Extensions view with "Install from VSIX…" and
+run "Copilot Observability: Open Dashboard" from the command palette.
+
 ## Commands
 
 - **Copilot Observability: Open Dashboard** (`vscode-copilot-observability.openDashboard`) —
@@ -10,6 +26,11 @@ sessions.
 
 ## Privacy and safety
 
-The extension reads local Copilot chat session storage in read-only mode, serves
-the dashboard from a loopback-only listener on an ephemeral port, and makes no
-outbound requests. No telemetry is collected or transmitted.
+The extension reads local VS Code Copilot chat storage in read-only mode, serves
+the dashboard from a loopback-only listener on an ephemeral port authenticated by
+a one-time token, and makes no outbound requests. No telemetry is collected or
+transmitted. Chat content stays local and is redacted according to the content
+display policy.
+
+The fate of the npm distribution (coexist or deprecate) is a pending owner
+decision and is not settled by the extension.

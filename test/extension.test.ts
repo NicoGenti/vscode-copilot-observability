@@ -571,3 +571,38 @@ test("dashboard session forwards root and copilotHome to the server starter", as
   assert.equal(options.port, 0);
   await session.close();
 });
+
+test("READMEs carry the VS Code extension install section and honest pending decisions", () => {
+  const rootReadme = readFileSync(join(REPO_ROOT, "README.md"), "utf8");
+  const extensionReadme = readFileSync(join(EXTENSION_DIR, "README.md"), "utf8");
+
+  assert.match(rootReadme, /^## VS Code extension\s*$/m);
+  assert.match(rootReadme, /^### Install from the VS Code Marketplace\s*$/m);
+  assert.match(rootReadme, /^### Install from VSIX\s*$/m);
+  for (const readme of [rootReadme, extensionReadme]) {
+    assert.ok(readme.includes(COMMAND_ID), "the command id must be documented");
+    assert.ok(
+      readme.includes("Copilot Observability: Open Dashboard"),
+      "the command title must be documented",
+    );
+    assert.match(readme, /^### Install from the VS Code Marketplace\s*$/m);
+    assert.match(readme, /^### Install from VSIX\s*$/m);
+    assert.match(readme, /read-only/i);
+    assert.match(readme, /loopback-only/i);
+    assert.match(readme, /one-time token/i);
+    assert.match(readme, /no telemetry/i);
+    assert.match(readme, /redacted/i);
+    assert.match(readme, /pending/i);
+    assert.match(readme, /publisher/i);
+    assert.equal(
+      /marketplace\.visualstudio\.com/i.test(readme),
+      false,
+      "no Marketplace URL may be fabricated before the publisher decision",
+    );
+  }
+  assert.match(rootReadme, /dist-extension\/vscode-copilot-observability\.vsix/);
+  assert.match(rootReadme, /npm run package:extension/);
+  assert.match(rootReadme, /npm distribution/i);
+  assert.match(rootReadme, /coexist/i);
+  assert.match(rootReadme, /deprecate/i);
+});
