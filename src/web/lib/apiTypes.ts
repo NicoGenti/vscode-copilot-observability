@@ -115,6 +115,8 @@ export interface RedactedSession {
   /** Verbatim project folder path (redaction posture ON) or a placeholder/null. */
   projectPath: string | null;
   title: string;
+  /** Agent-host metadata-title provenance (card 021); absent for other carriers. */
+  titleSource?: "class-a" | "class-b" | "store" | "session-state" | "agent-host";
   createdAt: number | null;
   lastActivityAt: number | null;
   initialLocation: string | null;

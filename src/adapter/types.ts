@@ -571,6 +571,11 @@ export interface RawStoreChatLink {
   chatOrder?: number;
   isRead?: boolean;
   archived?: boolean;
+  /** Persisted `chats_v2.metadata.data.summary` title candidate (card 021). */
+  chatTitle?: string;
+  /** Persisted `metadata.data.titleSource` when one of the known literals. */
+  chatTitleSource?: "user" | "agent" | "auto";
+  tombstoned?: boolean;
 }
 
 /** Project state aggregated per agent-host session from the project tables. */

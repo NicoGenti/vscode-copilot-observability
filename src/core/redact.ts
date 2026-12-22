@@ -240,6 +240,7 @@ export function redactSession(session: Session): RedactedSession {
           ? session.projectPath
           : redactText(session.projectPath, "location"),
     title: redactTitle(session.title, session.id),
+    ...(session.titleSource === undefined ? {} : { titleSource: session.titleSource }),
     createdAt: session.createdAt,
     lastActivityAt: session.lastActivityAt,
     initialLocation:

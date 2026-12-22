@@ -27,6 +27,7 @@ import type {
   RawSessionStateEvent,
   RawSessionStateSession,
   RawSessionStateToolExecution,
+  RawStoreChatLink,
   RawStoreSession,
   RawStoreUsageEvent,
   RawSummaryUsage,
@@ -100,7 +101,7 @@ interface SessionAccumulator {
    */
   sdkSessionIds: Set<string>;
   title: Redactable | null;
-  titleSource: StorageClass | "session-state" | null;
+  titleSource: StorageClass | "session-state" | "agent-host" | null;
   originStore: StoreKey | null;
   /** CLI subagent invocation rows (card 019 Phase 3); null until supplied. */
   subagentInvocations: SubagentInvocation[] | null;
@@ -286,6 +287,15 @@ export function normalizeScan(
   // Card 019 Phase 3: attach session-state CLI enrichment (native context
   // limit, subagent invocation rows, persisted title when no title exists).
   applySessionStateEnrichment(result.sessionState ?? [], sessions, sessionIds);
+  // Card 021 Phase 1: fill ONLY still-empty titles from the persisted
+  // agent-host chat metadata; existing carriers (custom title, workspace.yaml,
+  // session.title_changed) always win.
+  applyStoreChatTitles(
+    result.stores?.chatLinks ?? [],
+    result.stores?.sessions ?? [],
+    sessions,
+    sessionIds,
+  );
 
   const projectPaths = resolveProjectPaths(sessions, result.projectMappings ?? []);
   const links = computeSessionLinks(result, sessions, sessionIds);
@@ -557,6 +567,112 @@ function userNamedSessionTitles(
     }
   }
   return titles;
+}
+
+/** Chat-title metadata precedence rank: user > agent > auto (card 021). */
+function storeChatTitleSourceRank(source: RawStoreChatLink["chatTitleSource"]): number {
+  switch (source) {
+    case "user":
+      return 3;
+    case "agent":
+      return 2;
+    case "auto":
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+interface StoreChatTitleCandidate {
+  title: string;
+  sourceRank: number;
+  chatOrder: number;
+  chatUri: string;
+}
+
+/**
+ * Deterministic chat-title selection keyed by the FULL `owner_session_uri`
+ * (the same value the adapter validates; NEVER `provider_data.sdkSessionId`).
+ *
+ * Tombstoned chats never contribute. Precedence is titleSource
+ * `user > agent > auto`; ties resolve by `chat_order` ASC then the smallest
+ * `chat_uri`, mirroring the default-chat rule. Non-default namespaces and
+ * `parent_chat`-bearing rows participate.
+ */
+export function storeChatTitles(
+  chatLinks: readonly RawStoreChatLink[],
+): Map<string, string> {
+  const selected = new Map<string, StoreChatTitleCandidate>();
+  for (const link of chatLinks) {
+    if (link.tombstoned === true) continue;
+    const title = nonEmpty(link.chatTitle);
+    if (title === null) continue;
+    const ownerUri = nonEmpty(link.ownerSessionUri);
+    if (ownerUri === null) continue;
+    const candidate: StoreChatTitleCandidate = {
+      title,
+      sourceRank: storeChatTitleSourceRank(link.chatTitleSource),
+      chatOrder: link.chatOrder ?? Number.POSITIVE_INFINITY,
+      chatUri: link.chatUri ?? "\uffff",
+    };
+    const existing = selected.get(ownerUri);
+    if (
+      existing === undefined ||
+      candidate.sourceRank > existing.sourceRank ||
+      (candidate.sourceRank === existing.sourceRank &&
+        (candidate.chatOrder < existing.chatOrder ||
+          (candidate.chatOrder === existing.chatOrder &&
+            candidate.chatUri < existing.chatUri)))
+    ) {
+      selected.set(ownerUri, candidate);
+    }
+  }
+  return new Map([...selected.entries()].map(([ownerUri, candidate]) => [ownerUri, candidate.title]));
+}
+
+/** Fill-only application of the selected store chat titles (card 021 Phase 1). */
+function applyStoreChatTitles(
+  chatLinks: readonly RawStoreChatLink[],
+  storeSessions: readonly RawStoreSession[],
+  sessions: ReadonlyMap<string, SessionAccumulator>,
+  sessionIds: ReadonlyMap<string, string>,
+): void {
+  const titlesByOwnerUri = storeChatTitles(chatLinks);
+  if (titlesByOwnerUri.size === 0) return;
+  // Bridge full validated owner URIs to the emitted `cli-<tail>` session id
+  // (tail collisions between different owner URIs cannot cross-apply titles).
+  const ownerUrisBySessionId = new Map<string, string[]>();
+  for (const storeSession of storeSessions) {
+    if (storeSession.store !== "agent-host") continue;
+    const ownerUri = nonEmpty(storeSession.sessionId);
+    if (ownerUri === null) continue;
+    const tail = storeRawSessionId(ownerUri);
+    if (tail === undefined || tail.length === 0) continue;
+    const sessionId = tail.startsWith(STORE_SESSION_PREFIX)
+      ? tail
+      : `${STORE_SESSION_PREFIX}${tail}`;
+    const bucket = ownerUrisBySessionId.get(sessionId);
+    if (bucket === undefined) ownerUrisBySessionId.set(sessionId, [ownerUri]);
+    else if (!bucket.includes(ownerUri)) bucket.push(ownerUri);
+  }
+  for (const [key, accumulator] of sessions) {
+    if (accumulator.title !== null) continue;
+    const sessionId = sessionIds.get(key);
+    if (sessionId === undefined) continue;
+    const ownerUris = ownerUrisBySessionId.get(sessionId);
+    if (ownerUris === undefined) continue;
+    let selectedTitle: string | undefined;
+    for (const ownerUri of ownerUris) {
+      const title = titlesByOwnerUri.get(ownerUri);
+      if (title !== undefined) {
+        selectedTitle = title;
+        break;
+      }
+    }
+    if (selectedTitle === undefined) continue;
+    accumulator.title = asRedactable(selectedTitle);
+    accumulator.titleSource = "agent-host";
+  }
 }
 
 /** Cap for the CLI subagent invocation rows (card 017 honesty-marker rule). */
@@ -1843,6 +1959,7 @@ function materializeSession(
     workspaceHash: accumulator.workspaceHash,
     projectPath,
     title: accumulator.title,
+    ...(accumulator.titleSource === "agent-host" ? { titleSource: "agent-host" } : {}),
     createdAt:
       accumulator.creationDate === null
         ? minNullable(...requestTimestamps)

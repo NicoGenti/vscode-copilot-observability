@@ -253,6 +253,11 @@ export interface Session {
    */
   projectPath: string | null;
   title: Redactable | null;
+  /**
+   * Provenance for an agent-host chat-metadata title (card 021 Phase 1). Absent
+   * for every pre-existing carrier so their serialized shape stays identical.
+   */
+  titleSource?: "class-a" | "class-b" | "store" | "session-state" | "agent-host";
   createdAt: number | null;
   lastActivityAt: number | null;
   initialLocation: Redactable | null;
@@ -456,6 +461,8 @@ export interface RedactedSession {
   /** Verbatim when `showProjectPaths` is enabled; a `location` placeholder otherwise. */
   projectPath: string | null;
   title: string;
+  /** Additive agent-host metadata-title provenance (card 021); absent otherwise. */
+  titleSource?: "class-a" | "class-b" | "store" | "session-state" | "agent-host";
   createdAt: number | null;
   lastActivityAt: number | null;
   initialLocation: string | null;

@@ -615,10 +615,11 @@ function sqliteRows(
 /**
  * `chats_v2` projection for the agent-host scan (card 014 Phase 1).
  *
- * The live store carries `provider_data` (dossier-verified), but an older
- * agent-host schema may predate the column. The optional projection is retried
- * without it so a legacy store degrades to the pre-fix chat links instead of
- * losing the whole table — the join is optional by contract (DR-11).
+ * The live store carries `provider_data` (dossier-verified) plus card 021's
+ * `metadata`/`tombstoned` columns, but an older agent-host schema may predate
+ * them. The fallback is the PRE-021 projection (`provider_data`/`metadata`/
+ * `tombstoned` omitted): a legacy store still surfaces its chat links and the
+ * parent/child surface without titles, and emits no diagnostic (DR-11).
  */
 function selectAgentHostChatRows(
   db: DatabaseSync,
@@ -628,7 +629,7 @@ function selectAgentHostChatRows(
   try {
     const rows = db
       .prepare(
-        "SELECT chat_uri, owner_session_uri, parent_chat, chat_order, is_read, archived, provider_data FROM chats_v2",
+        "SELECT chat_uri, owner_session_uri, parent_chat, chat_order, is_read, archived, provider_data, metadata, tombstoned FROM chats_v2",
       )
       .all();
     stats.sqliteRows = (stats.sqliteRows ?? 0) + rows.length;
@@ -710,6 +711,49 @@ function sdkSessionIdFromProviderData(providerData: string | undefined): string 
   return STRUCTURAL_ID_PATTERN.test(sdkSessionId) ? sdkSessionId : undefined;
 }
 
+/**
+ * Extract ONLY `data.summary` / `data.titleSource` from `chats_v2.metadata`
+ * (card 021 Phase 1, DR-2). `metadata` is the JSON envelope
+ * `{"data":…,"metadataVersion":…}`; `data` may be an object or a JSON-encoded
+ * string. NULL/missing/malformed/non-object/empty values yield `undefined`
+ * without a throw or diagnostic (DR-11); no other metadata key is read.
+ */
+function chatTitleFromMetadata(
+  metadata: string | undefined,
+): { title: string; source?: "user" | "agent" | "auto" } | undefined {
+  if (metadata === undefined) return undefined;
+  const trimmed = metadata.trim();
+  if (trimmed.length === 0) return undefined;
+  let envelope: unknown;
+  try {
+    envelope = JSON.parse(trimmed);
+  } catch {
+    return undefined;
+  }
+  const envelopeRecord = asRecord(envelope);
+  if (envelopeRecord === undefined) return undefined;
+  let rawData: unknown = envelopeRecord.data;
+  if (typeof rawData === "string") {
+    const dataText = rawData.trim();
+    if (dataText.length === 0) return undefined;
+    try {
+      rawData = JSON.parse(dataText);
+    } catch {
+      return undefined;
+    }
+  }
+  const data = asRecord(rawData);
+  if (data === undefined) return undefined;
+  const summary = data.summary;
+  if (typeof summary !== "string" || summary.trim().length === 0) return undefined;
+  const rawSource = data.titleSource;
+  const source =
+    rawSource === "user" || rawSource === "agent" || rawSource === "auto"
+      ? rawSource
+      : undefined;
+  return source === undefined ? { title: summary } : { title: summary, source };
+}
+
 function scanAgentHostStore(
   db: DatabaseSync,
   diagnostics: AdapterDiagnostic[],
@@ -782,6 +826,13 @@ function scanAgentHostStore(
     if (isRead !== undefined) chatLink.isRead = isRead;
     const archived = sqliteBooleanField(row, "archived");
     if (archived !== undefined) chatLink.archived = archived;
+    const tombstoned = sqliteBooleanField(row, "tombstoned");
+    if (tombstoned !== undefined) chatLink.tombstoned = tombstoned;
+    const title = chatTitleFromMetadata(stringField(row, "metadata"));
+    if (title !== undefined) {
+      chatLink.chatTitle = title.title;
+      if (title.source !== undefined) chatLink.chatTitleSource = title.source;
+    }
     stores.chatLinks.push(chatLink);
 
     // The default chat is the session-owned row WITHOUT `parent_chat` (live
@@ -1098,6 +1149,11 @@ function sqliteBooleanField(record: Record<string, unknown>, key: string): boole
   const value = record[key];
   if (typeof value === "boolean") return value;
   if (typeof value === "number") return value !== 0;
+  if (typeof value === "string") {
+    const normalized = value.trim().toLowerCase();
+    if (normalized === "1" || normalized === "true") return true;
+    if (normalized === "0" || normalized === "false") return false;
+  }
   return undefined;
 }
 

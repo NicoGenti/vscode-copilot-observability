@@ -10,6 +10,7 @@ export * from "./types.ts";
 export {
   contextSplitFromEvents,
   normalizeScan,
+  storeChatTitles,
   SUBAGENT_INVOCATION_CAP,
   subagentInvocations,
 } from "./normalize.ts";
