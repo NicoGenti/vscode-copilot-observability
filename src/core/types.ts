@@ -332,7 +332,18 @@ export interface Session {
   subagentInvocationsTruncated?: boolean;
   /** Native CLI input-context limit from `usage_info`/`usage_record` (card 019). */
   contextTokenLimit?: number;
+  /** CLI context split from the last `session.shutdown` snapshot (card 019 Phase 6). */
+  contextSplit?: ContextSplit;
+  /** Count of `session.compaction_complete` events (card 019 Phase 6). */
+  compactionCount?: number;
   diagnostics: CoreDiagnostic[];
+}
+
+/** CLI context split snapshot (card 019 Phase 6): numbers only, `null` per absent field. */
+export interface ContextSplit {
+  systemTokens: number | null;
+  conversationTokens: number | null;
+  toolDefinitionsTokens: number | null;
 }
 
 /** Finite-positive model limits carried from the stored model metadata (card 019). */
@@ -486,6 +497,10 @@ export interface RedactedSession {
   subagentInvocationsTruncated?: boolean;
   /** Native CLI input-context limit (card 019 Phase 3); absent when not recorded. */
   contextTokenLimit?: number;
+  /** CLI context split snapshot (card 019 Phase 6); absent for chat/store sessions. */
+  contextSplit?: ContextSplit;
+  /** Count of CLI `session.compaction_complete` events (card 019 Phase 6). */
+  compactionCount?: number;
   diagnostics: CoreDiagnostic[];
 }
 

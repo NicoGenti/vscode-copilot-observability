@@ -111,6 +111,7 @@ test("post-consolidation detail contract stays frozen (018)", async () => {
     "Total",
     "Cache hit ratio",
     "Context limit",
+    "Context split",
     "Tool calls",
     "MCP engagement",
   ]) {

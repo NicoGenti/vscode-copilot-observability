@@ -1144,6 +1144,7 @@ test("SessionContextPanel is the only session-level aggregate surface (018)", as
     "Total",
     "Cache hit ratio",
     "Context limit",
+    "Context split",
     "Tool calls",
     "MCP engagement",
   ]) {
@@ -1228,6 +1229,55 @@ test("card 019 P5: Basic/Advanced hierarchy, group headings and honest OpenCode 
   assert.ok(
     advancedSubagentsIndex !== -1 && advancedSubagentsIndex < cliEventsIndex,
     "CLI events must sit inside the Advanced Subagents group",
+  );
+});
+
+/* ------------------------------------------- card 019 Phase 6: CLI split */
+
+test("card 019 P6: Advanced Context split row shows CLI split and compaction marker only when present", async () => {
+  const source = await readFile(
+    join(WEB_ROOT, "components", "SessionContextPanel.tsx"),
+    "utf8",
+  );
+  assert.equal((source.match(/label="Context split"/g) ?? []).length, 1);
+  const sessionGroupStart = source.indexOf("function SessionSubagents");
+  assert.notEqual(sessionGroupStart, -1, "SessionSubagents component missing");
+  const region = source.slice(sessionGroupStart);
+  assert.ok(region.includes("session.contextSplit"));
+  assert.ok(region.includes("contextSplit === undefined"));
+  assert.ok(region.includes("contextSplit.systemTokens"));
+  assert.ok(region.includes("contextSplit.conversationTokens"));
+  assert.ok(region.includes("contextSplit.toolDefinitionsTokens"));
+  assert.ok(region.includes("session.compactionCount"));
+  assert.ok(region.includes("· compacted"));
+  assert.ok(region.includes(" time"));
+  assert.ok(region.includes(" times"));
+  assert.ok(region.includes("advanced && (summary !== null || effectiveContextLimit !== null) ? ("));
+  assert.ok(
+    region.includes("effectiveContextLimit !== null || contextSplitText !== null"),
+    "the split card can open the token grid with only itself when summary/limit are absent",
+  );
+  assert.ok(region.includes("advanced && contextSplitText !== null ? ("));
+  assert.ok(
+    region.includes("text={contextSplitText}"),
+    "first split value fills the compact value slot",
+  );
+  assert.ok(
+    region.includes("hint={contextSplitHint ?? undefined}"),
+    "three labelled counter lines + compaction marker live in the hint slot",
+  );
+  assert.ok(region.includes("system ${formatTokens(contextSplit.systemTokens)}"));
+  assert.ok(region.includes("conversation ${formatTokens(contextSplit.conversationTokens)}"));
+  assert.ok(region.includes("tools ${formatTokens(contextSplit.toolDefinitionsTokens)}"));
+  assert.ok(region.includes("whitespace-pre-line"));
+  assert.equal(
+    (region.match(/grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4/g) ?? []).length,
+    1,
+    "Context split joins the existing token grid (no second single-card grid)",
+  );
+  assert.ok(
+    region.indexOf('label="Context split"') > region.indexOf('label="Context limit"'),
+    "Context split sits below Context limit in the Session group",
   );
 });
 

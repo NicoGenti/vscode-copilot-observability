@@ -157,6 +157,14 @@ export interface RedactedSession {
   subagentInvocationsTruncated?: boolean;
   /** Native CLI input-context limit (card 019 Phase 3); absent when unreported. */
   contextTokenLimit?: number;
+  /** CLI context split from the last session.shutdown snapshot (card 019 Phase 6). */
+  contextSplit?: {
+    systemTokens: number | null;
+    conversationTokens: number | null;
+    toolDefinitionsTokens: number | null;
+  };
+  /** Count of CLI session.compaction_complete events (card 019 Phase 6). */
+  compactionCount?: number;
   diagnostics: CoreDiagnostic[];
 }
 

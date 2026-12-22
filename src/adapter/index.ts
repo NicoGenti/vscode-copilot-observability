@@ -45,10 +45,12 @@ import type {
   RawSession,
   RawSessionStateAssistantMessage,
   RawSessionStateAttachment,
+  RawSessionStateCompaction,
   RawSessionStateEvent,
   RawSessionStateFileEdit,
   RawSessionStateSession,
   RawSessionStateShellExecution,
+  RawSessionStateShutdown,
   RawSessionStateSubagent,
   RawSessionStateSystemMessage,
   RawSessionStateTitleChanged,
@@ -1409,6 +1411,32 @@ function extractSessionStateCarriers(
       event.titleChanged = carrier;
       return;
     }
+    case "session.shutdown": {
+      const carrier: RawSessionStateShutdown = {};
+      assignNumber(carrier, "currentTokens", data, "currentTokens");
+      assignNumber(carrier, "systemTokens", data, "systemTokens");
+      assignNumber(carrier, "conversationTokens", data, "conversationTokens");
+      assignNumber(carrier, "toolDefinitionsTokens", data, "toolDefinitionsTokens");
+      event.shutdown = carrier;
+      return;
+    }
+    case "session.compaction_start":
+    case "session.compaction_complete": {
+      const carrier: RawSessionStateCompaction = {};
+      assignNumber(carrier, "systemTokens", data, "systemTokens");
+      assignNumber(carrier, "conversationTokens", data, "conversationTokens");
+      assignNumber(carrier, "toolDefinitionsTokens", data, "toolDefinitionsTokens");
+      assignNumber(carrier, "currentTokens", data, "currentTokens");
+      assignNumber(carrier, "tokenLimit", data, "tokenLimit");
+      assignNumber(carrier, "targetPromptTokenLimit", data, "targetPromptTokenLimit");
+      if (event.type === "session.compaction_complete") {
+        assignNumber(carrier, "preCompactionTokens", data, "preCompactionTokens");
+        assignNumber(carrier, "postCompactionTokens", data, "postCompactionTokens");
+        assignNumber(carrier, "tokensRemoved", data, "tokensRemoved");
+      }
+      event.compaction = carrier;
+      return;
+    }
     case "system.message": {
       const carrier: RawSessionStateSystemMessage = {};
       assignString(carrier, "content", data, "content");
@@ -2395,10 +2423,12 @@ export type {
   RawSession,
   RawSessionStateAssistantMessage,
   RawSessionStateAttachment,
+  RawSessionStateCompaction,
   RawSessionStateEvent,
   RawSessionStateFileEdit,
   RawSessionStateSession,
   RawSessionStateShellExecution,
+  RawSessionStateShutdown,
   RawSessionStateSubagent,
   RawSessionStateSystemMessage,
   RawSessionStateTitleChanged,

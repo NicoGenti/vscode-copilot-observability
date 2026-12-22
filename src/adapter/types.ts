@@ -751,6 +751,31 @@ export interface RawSessionStateTitleChanged {
   title?: string;
 }
 
+/** `session.shutdown` payload (card 019 Phase 6): context split snapshot. */
+export interface RawSessionStateShutdown {
+  currentTokens?: number;
+  systemTokens?: number;
+  conversationTokens?: number;
+  toolDefinitionsTokens?: number;
+}
+
+/**
+ * `session.compaction_start` / `session.compaction_complete` payload (card 019
+ * Phase 6). `preCompactionTokens`/`postCompactionTokens`/`tokensRemoved` are
+ * complete-only fields; every field is finite-number tolerant (DR-11).
+ */
+export interface RawSessionStateCompaction {
+  systemTokens?: number;
+  conversationTokens?: number;
+  toolDefinitionsTokens?: number;
+  currentTokens?: number;
+  tokenLimit?: number;
+  targetPromptTokenLimit?: number;
+  preCompactionTokens?: number;
+  postCompactionTokens?: number;
+  tokensRemoved?: number;
+}
+
 /** `system.message` payload (card 019 Phase 4): persisted system prompt text. */
 export interface RawSessionStateSystemMessage {
   content?: string;
@@ -793,6 +818,10 @@ export interface RawSessionStateEvent {
   usageRecord?: RawSessionStateUsageRecord;
   /** `session.title_changed` carrier. */
   titleChanged?: RawSessionStateTitleChanged;
+  /** `session.shutdown` carrier (card 019 Phase 6). */
+  shutdown?: RawSessionStateShutdown;
+  /** `session.compaction_start` / `session.compaction_complete` carrier. */
+  compaction?: RawSessionStateCompaction;
   /** `system.message` carrier (card 019 Phase 4). */
   systemMessage?: RawSessionStateSystemMessage;
 }

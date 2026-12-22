@@ -514,6 +514,25 @@ function SessionSubagents({
     subagents.unresolvedCount > 0
       ? `Showing largest ${formatCount(subagents.rows.length)} of ${formatCount(subagents.linkedCount)} linked · ${formatCount(subagents.unresolvedCount)} unresolved`
       : `Showing largest ${formatCount(subagents.rows.length)} of ${formatCount(subagents.linkedCount)} linked`;
+  const contextSplit = session.contextSplit;
+  const compactionCount = session.compactionCount ?? 0;
+  const contextSplitText =
+    contextSplit === undefined ? null : formatTokens(contextSplit.systemTokens);
+  const compactionMarker =
+    compactionCount > 0
+      ? compactionCount === 1
+        ? `· compacted ${formatCount(compactionCount)} time`
+        : `· compacted ${formatCount(compactionCount)} times`
+      : null;
+  const contextSplitHint =
+    contextSplit === undefined
+      ? null
+      : [
+          `system ${formatTokens(contextSplit.systemTokens)}`,
+          `conversation ${formatTokens(contextSplit.conversationTokens)}`,
+          `tools ${formatTokens(contextSplit.toolDefinitionsTokens)}`,
+          ...(compactionMarker === null ? [] : [compactionMarker]),
+        ].join("\n");
 
   return (
     <section className="metric-card space-y-2" aria-labelledby={titleId}>
@@ -531,42 +550,54 @@ function SessionSubagents({
         {formatTokens(summary?.lastPromptTokens ?? null)} ·{" "}
         {summary?.requestCountWithUsage ?? 0} requests with usage
       </p>
-      {advanced && (summary !== null || effectiveContextLimit !== null) ? (
+      {advanced &&
+      (summary !== null || effectiveContextLimit !== null || contextSplitText !== null) ? (
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
-          {summary !== null ? (
+          {advanced && (summary !== null || effectiveContextLimit !== null) ? (
             <>
-              <BreakdownCard label="Prompt" value={summary.promptTokens} hint="all input" />
+              {summary !== null ? (
+                <>
+                  <BreakdownCard label="Prompt" value={summary.promptTokens} hint="all input" />
+                  <BreakdownCard
+                    label="Cached prompt"
+                    value={summary.cachedPromptTokens}
+                    bar={cachedShare}
+                    barTone="cached"
+                  />
+                  <BreakdownCard
+                    label="Fresh prompt"
+                    value={summary.freshPromptTokens}
+                    bar={freshShare}
+                    barTone="fresh"
+                  />
+                  <BreakdownCard label="Output" value={summary.outputTokens} />
+                  <BreakdownCard
+                    label="Reasoning (output)"
+                    value={summary.reasoningTokens}
+                    hint="output-side counter, not part of the prompt"
+                  />
+                  <BreakdownCard label="Total" value={summary.totalTokens} />
+                  <BreakdownCard label="Cache hit ratio" text={ratioLabel} />
+                </>
+              ) : null}
               <BreakdownCard
-                label="Cached prompt"
-                value={summary.cachedPromptTokens}
-                bar={cachedShare}
-                barTone="cached"
+                label="Context limit"
+                text={contextLimitValue === null ? "—" : formatTokens(contextLimitValue)}
+                hint={
+                  contextLimitValue === null
+                    ? (ring.reason ?? NO_CONTEXT_LIMIT_REASON)
+                    : undefined
+                }
               />
-              <BreakdownCard
-                label="Fresh prompt"
-                value={summary.freshPromptTokens}
-                bar={freshShare}
-                barTone="fresh"
-              />
-              <BreakdownCard label="Output" value={summary.outputTokens} />
-              <BreakdownCard
-                label="Reasoning (output)"
-                value={summary.reasoningTokens}
-                hint="output-side counter, not part of the prompt"
-              />
-              <BreakdownCard label="Total" value={summary.totalTokens} />
-              <BreakdownCard label="Cache hit ratio" text={ratioLabel} />
             </>
           ) : null}
-          <BreakdownCard
-            label="Context limit"
-            text={contextLimitValue === null ? "—" : formatTokens(contextLimitValue)}
-            hint={
-              contextLimitValue === null
-                ? (ring.reason ?? NO_CONTEXT_LIMIT_REASON)
-                : undefined
-            }
-          />
+          {advanced && contextSplitText !== null ? (
+            <BreakdownCard
+              label="Context split"
+              text={contextSplitText}
+              hint={contextSplitHint ?? undefined}
+            />
+          ) : null}
         </div>
       ) : null}
       {advanced ? (
@@ -722,7 +753,9 @@ function BreakdownCard({
     <div className="metric-card">
       <p className="text-xs uppercase tracking-wide text-ink-muted">{label}</p>
       <p className="mt-1 text-xl font-semibold text-ink">{text ?? formatTokens(value)}</p>
-      {hint !== undefined ? <p className="mt-1 text-xs text-ink-muted">{hint}</p> : null}
+      {hint !== undefined ? (
+        <p className="mt-1 whitespace-pre-line text-xs text-ink-muted">{hint}</p>
+      ) : null}
       {bar !== undefined ? <RelativeBar fraction={bar} tone={barTone ?? "fresh"} /> : null}
     </div>
   );

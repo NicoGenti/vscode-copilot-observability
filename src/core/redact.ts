@@ -284,6 +284,19 @@ export function redactSession(session: Session): RedactedSession {
     ...(session.contextTokenLimit === undefined
       ? {}
       : { contextTokenLimit: session.contextTokenLimit }),
+    // Card 019 Phase 6: numeric context-split snapshot + compaction count.
+    ...(session.contextSplit === undefined
+      ? {}
+      : {
+          contextSplit: {
+            systemTokens: session.contextSplit.systemTokens,
+            conversationTokens: session.contextSplit.conversationTokens,
+            toolDefinitionsTokens: session.contextSplit.toolDefinitionsTokens,
+          },
+        }),
+    ...(session.compactionCount === undefined
+      ? {}
+      : { compactionCount: session.compactionCount }),
     ...(session.subagentInvocations === undefined
       ? {}
       : {

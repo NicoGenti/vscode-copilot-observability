@@ -8,6 +8,7 @@
 
 export * from "./types.ts";
 export {
+  contextSplitFromEvents,
   normalizeScan,
   SUBAGENT_INVOCATION_CAP,
   subagentInvocations,

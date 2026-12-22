@@ -350,3 +350,291 @@ test("card 019 P3: two scans of the fixture tree are byte-identical", async () =
   );
   assert.equal(session?.subagentInvocationCount, 3);
 });
+
+/* ------------------------------------------- card 019 Phase 6 — CLI split */
+
+const SPLIT_ID = "7c7c7c7c-1111-4222-8333-444444444444";
+const NO_SPLIT_ID = "9f9f9f9f-2222-4333-8444-555555555555";
+const SPLIT_FIXTURE = "session-state-context-split-v1";
+
+async function loadSplitFixture(): Promise<{
+  splitRoot: string;
+  splitHome: string;
+  tempRoot: string;
+  scan: AdapterScanResult;
+}> {
+  const splitTempRoot = await mkdtemp(join(tmpdir(), "vscode-copilot-context-split-"));
+  const splitRoot = join(splitTempRoot, "user");
+  const splitHome = join(splitTempRoot, "home");
+  await mkdir(splitRoot, { recursive: true });
+  for (const id of [SPLIT_ID, NO_SPLIT_ID]) {
+    const destination = join(splitHome, ".copilot", "session-state", id);
+    await mkdir(destination, { recursive: true });
+    for (const file of ["events.jsonl", "workspace.yaml"]) {
+      await copyFile(
+        join(FIXTURES_ROOT, SPLIT_FIXTURE, id, file),
+        join(destination, file),
+      );
+    }
+  }
+  const dbPath = join(splitHome, ".copilot", "session-store.db");
+  await mkdir(dirname(dbPath), { recursive: true });
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec(
+      await readFile(
+        join(FIXTURES_ROOT, "copilot-cli-session-store-context-split-v10.sql"),
+        "utf8",
+      ),
+    );
+  } finally {
+    db.close();
+  }
+  const splitScan = await scanVsCodeStorage({ root: splitRoot, copilotHome: splitHome });
+  return { splitRoot, splitHome, tempRoot: splitTempRoot, scan: splitScan };
+}
+
+test("card 019 P6: adapter extracts last shutdown snapshot and finite compaction fields", async () => {
+  const fixture = await loadSplitFixture();
+  try {
+    assert.deepEqual(fixture.scan.diagnostics, []);
+    const state = fixture.scan.sessionState?.find((item) => item.sessionId === SPLIT_ID);
+    assert.ok(state);
+    assert.equal(state.eventCount, 6);
+    const events = state.events;
+    const shutdownOld = events.find(
+      (event) => event.type === "session.shutdown" && event.id === "e0000000-0000-4000-8000-000000000002",
+    );
+    assert.deepEqual(shutdownOld?.shutdown, {
+      currentTokens: 1000,
+      systemTokens: 100,
+      conversationTokens: 800,
+      toolDefinitionsTokens: 100,
+    });
+    assert.equal(
+      shutdownOld?.shutdown !== undefined && "content" in shutdownOld.shutdown,
+      false,
+    );
+    assert.equal(shutdownOld?.data?.content, "<synthetic shutdown body decoy>");
+
+    const shutdownLast = events.find(
+      (event) => event.type === "session.shutdown" && event.id === "e0000000-0000-4000-8000-000000000006",
+    );
+    assert.deepEqual(shutdownLast?.shutdown, {
+      currentTokens: 1250,
+      systemTokens: 200,
+      conversationTokens: 950,
+    });
+    assert.equal(
+      Object.hasOwn(shutdownLast?.shutdown ?? {}, "toolDefinitionsTokens"),
+      false,
+      "the non-finite toolDefinitionsTokens value is ignored per field",
+    );
+
+    const compactionStart = events.find((event) => event.type === "session.compaction_start");
+    assert.deepEqual(compactionStart?.compaction, {
+      systemTokens: 200,
+      conversationTokens: 900,
+      toolDefinitionsTokens: 100,
+      currentTokens: 1200,
+      tokenLimit: 200000,
+      targetPromptTokenLimit: 180000,
+    });
+    assert.equal(
+      Object.hasOwn(compactionStart?.compaction ?? {}, "preCompactionTokens"),
+      false,
+      "compaction_start does not extract complete-only fields",
+    );
+
+    const completeness = events.filter((event) => event.type === "session.compaction_complete");
+    assert.equal(completeness.length, 2);
+    assert.deepEqual(completeness[0]?.compaction, {
+      systemTokens: 200,
+      conversationTokens: 400,
+      toolDefinitionsTokens: 100,
+      currentTokens: 700,
+      tokenLimit: 200000,
+      targetPromptTokenLimit: 180000,
+      preCompactionTokens: 1200,
+      postCompactionTokens: 700,
+      tokensRemoved: 500,
+    });
+    assert.deepEqual(completeness[1]?.compaction, {
+      systemTokens: 200,
+      conversationTokens: 500,
+      toolDefinitionsTokens: 100,
+      currentTokens: 800,
+      tokenLimit: 200000,
+      targetPromptTokenLimit: 180000,
+      postCompactionTokens: 800,
+      tokensRemoved: 300,
+    });
+    assert.equal(
+      Object.hasOwn(completeness[1]?.compaction ?? {}, "preCompactionTokens"),
+      false,
+      "the non-finite preCompactionTokens value is ignored per field",
+    );
+
+    const noSplit = fixture.scan.sessionState?.find((item) => item.sessionId === NO_SPLIT_ID);
+    assert.ok(noSplit);
+    assert.equal(noSplit.events[0]?.type, "session.start");
+    assert.equal(noSplit.events.some((event) => event.shutdown !== undefined), false);
+    assert.equal(noSplit.events.some((event) => event.compaction !== undefined), false);
+  } finally {
+    await rm(fixture.tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("card 019 P6: core materializes last-wins split, complete count, redaction passthrough and omission", async () => {
+  const fixture = await loadSplitFixture();
+  try {
+    const normalized = normalizeScan(fixture.scan);
+    const main = normalized.sessions.find((session) => session.id === `cli-${SPLIT_ID}`);
+    assert.ok(main);
+    assert.deepEqual(main.contextSplit, {
+      systemTokens: 200,
+      conversationTokens: 950,
+      toolDefinitionsTokens: null,
+    });
+    assert.equal(main.compactionCount, 2, "counts compaction_complete only");
+    const noSplit = normalized.sessions.find((session) => session.id === `cli-${NO_SPLIT_ID}`);
+    assert.ok(noSplit);
+    assert.equal(noSplit.contextSplit, undefined);
+    assert.equal(noSplit.compactionCount, undefined);
+
+    // Non-finite values are null per field; compaction_start never counts.
+    const handId = "8e8e8e8e-3333-4444-8555-666666666666";
+    const hand = normalizeScan(
+      handBuiltScan(handId, [
+        {
+          id: "hand-shutdown",
+          type: "session.shutdown",
+          shutdown: {
+            systemTokens: 10,
+            conversationTokens: Number.POSITIVE_INFINITY,
+            toolDefinitionsTokens: 20,
+          },
+        },
+        { id: "hand-start", type: "session.compaction_start", compaction: { tokensRemoved: 1 } },
+        { id: "hand-complete-1", type: "session.compaction_complete", compaction: {} },
+        { id: "hand-complete-2", type: "session.compaction_complete", compaction: {} },
+      ]),
+    );
+    const handSession = hand.sessions[0];
+    assert.ok(handSession);
+    assert.deepEqual(handSession.contextSplit, {
+      systemTokens: 10,
+      conversationTokens: null,
+      toolDefinitionsTokens: 20,
+    });
+    assert.equal(handSession.compactionCount, 2);
+
+    const view = buildViewData(normalized, { generatedAt: FIXED_GENERATED_AT });
+    const redacted = view.sessions.find((session) => session.id === `cli-${SPLIT_ID}`);
+    assert.deepEqual(redacted?.contextSplit, main.contextSplit);
+    assert.equal(redacted?.compactionCount, 2);
+    const redactedNoSplit = view.sessions.find((session) => session.id === `cli-${NO_SPLIT_ID}`);
+    assert.equal(Object.hasOwn(redactedNoSplit ?? {}, "contextSplit"), false);
+    assert.equal(Object.hasOwn(redactedNoSplit ?? {}, "compactionCount"), false);
+
+    const sanitized = sanitizeExportPayload(view);
+    const sanitizedMain = sanitized.sessions.find((session) => session.id === `cli-${SPLIT_ID}`);
+    assert.deepEqual(sanitizedMain?.contextSplit, main.contextSplit);
+    assert.equal(sanitizedMain?.compactionCount, 2);
+
+    // Chat sessions omit both fields entirely (absent-equivalent).
+    const chatId = "6e6e6e6e-7777-4888-8999-aaaaaaaaaaaa";
+    const chat = buildViewData(
+      normalizeScan({
+        sessions: [rawSession(chatId, "Chat session")],
+        requests: [],
+        diagnostics: [],
+        stats: { filesScanned: 1, jsonlLines: 0, skipped: 0 },
+      }),
+      { generatedAt: FIXED_GENERATED_AT },
+    );
+    const chatSession = chat.sessions[0];
+    assert.equal(Object.hasOwn(chatSession ?? {}, "contextSplit"), false);
+    assert.equal(Object.hasOwn(chatSession ?? {}, "compactionCount"), false);
+
+    // Gate-off detail payload carries the fields when present and omits them otherwise.
+    const token = "card-019-p6-gate-off-token";
+    const handler = createRequestHandler({
+      token,
+      sessionSignature: signSessionToken(token),
+      uiDir: join(tmpdir(), "vscode-copilot-019-p6-ui-does-not-exist"),
+      normalized,
+    });
+    const server = createHttpServer(handler);
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", () => resolve());
+    });
+    try {
+      const address = server.address();
+      assert.ok(typeof address === "object" && address !== null);
+      const base = `http://127.0.0.1:${address.port}`;
+      const headers = { cookie: `${SESSION_COOKIE_NAME}=${signSessionToken(token)}` };
+      const mainResponse = await fetch(
+        new URL(`/api/sessions/cli-${SPLIT_ID}`, base),
+        { headers },
+      );
+      assert.equal(mainResponse.status, 200);
+      const mainBody = (await mainResponse.json()) as {
+        session: {
+          contextSplit?: Record<string, number | null>;
+          compactionCount?: number;
+        };
+      };
+      assert.deepEqual(mainBody.session.contextSplit, main.contextSplit);
+      assert.equal(mainBody.session.compactionCount, 2);
+      const absentResponse = await fetch(
+        new URL(`/api/sessions/cli-${NO_SPLIT_ID}`, base),
+        { headers },
+      );
+      assert.equal(absentResponse.status, 200);
+      const absentBody = (await absentResponse.json()) as {
+        session: Record<string, unknown>;
+      };
+      assert.equal(Object.hasOwn(absentBody.session, "contextSplit"), false);
+      assert.equal(Object.hasOwn(absentBody.session, "compactionCount"), false);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  } finally {
+    await rm(fixture.tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("card 019 P6: two scans of the context-split fixture tree are byte-identical", async () => {
+  const fixture = await loadSplitFixture();
+  try {
+    const first = await scanVsCodeStorage({
+      root: fixture.splitRoot,
+      copilotHome: fixture.splitHome,
+    });
+    const second = await scanVsCodeStorage({
+      root: fixture.splitRoot,
+      copilotHome: fixture.splitHome,
+    });
+    assert.equal(JSON.stringify(first), JSON.stringify(second));
+    const firstView = buildViewData(normalizeScan(first), {
+      generatedAt: FIXED_GENERATED_AT,
+    });
+    const secondView = buildViewData(normalizeScan(second), {
+      generatedAt: FIXED_GENERATED_AT,
+    });
+    assert.equal(JSON.stringify(firstView), JSON.stringify(secondView));
+    const session = firstView.sessions.find(
+      (candidate) => candidate.id === `cli-${SPLIT_ID}`,
+    );
+    assert.deepEqual(session?.contextSplit, {
+      systemTokens: 200,
+      conversationTokens: 950,
+      toolDefinitionsTokens: null,
+    });
+    assert.equal(session?.compactionCount, 2);
+  } finally {
+    await rm(fixture.tempRoot, { recursive: true, force: true });
+  }
+});

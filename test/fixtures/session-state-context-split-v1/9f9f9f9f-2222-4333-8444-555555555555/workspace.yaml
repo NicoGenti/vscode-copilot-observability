@@ -1,0 +1,9 @@
+__schemaVersion: 1
+id: 9f9f9f9f-2222-4333-8444-555555555555
+cwd: C:/work/synthetic-cli-no-split-project
+git_root: C:/work/synthetic-cli-no-split-project
+branch: synthetic-no-split-branch
+repository: synthetic-org/synthetic-no-split-repo
+client_name: synthetic-client
+created_at: 2026-02-03T11:00:00.000Z
+updated_at: 2026-02-03T11:00:05.000Z

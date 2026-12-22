@@ -37,6 +37,7 @@ import type {
 import { hash8, structuralIdFor, structuralIdPattern } from "./ids.ts";
 import { asRedactable, asRequestContent } from "./types.ts";
 import type {
+  ContextSplit,
   CoreDiagnostic,
   ModelLimits,
   NormalizedScan,
@@ -107,6 +108,10 @@ interface SessionAccumulator {
   subagentInvocationsTruncated: boolean;
   /** Native CLI context limit (card 019 Phase 3); null when absent. */
   contextTokenLimit: number | null;
+  /** CLI context split snapshot (card 019 Phase 6); null when absent. */
+  contextSplit: ContextSplit | null;
+  /** Count of compaction_complete events (card 019 Phase 6); null when absent. */
+  compactionCount: number | null;
   /**
    * Session-type inputs (card 017 Phase 4). No persisted carrier was verified
    * by the 2026-12-21 structure-only probe, so `storedSessionType` is only
@@ -680,9 +685,44 @@ function contextLimitFromState(state: RawSessionStateSession): number | null {
 }
 
 /**
+ * CLI context-split / compaction projection (card 019 Phase 6).
+ *
+ * Policy choice: the LAST `session.shutdown` event wins because shutdown
+ * events are progressive snapshots of the same session's context split and the
+ * most recent snapshot is authoritative. This is deliberately DIFFERENT from
+ * the P3 first-wins rule for `contextTokenLimit`: limits are immutable
+ * model/config facts first observed in `usage_info`/`usage_record`, whereas
+ * shutdown splits evolve over a session. `compactionCount` counts
+ * `session.compaction_complete` events only (a started-but-never-completed
+ * compaction did not compact the prompt). Each split field is a finite number
+ * or `null` when absent/non-finite (DR-11); no body content is read (DR-2).
+ */
+export function contextSplitFromEvents(events: readonly RawSessionStateEvent[]): {
+  contextSplit: ContextSplit | null;
+  compactionCount: number;
+} {
+  let contextSplit: ContextSplit | null = null;
+  let compactionCount = 0;
+  for (const event of events) {
+    if (event.type === "session.shutdown") {
+      const shutdown = event.shutdown ?? {};
+      contextSplit = {
+        systemTokens: finiteOrNull(shutdown.systemTokens),
+        conversationTokens: finiteOrNull(shutdown.conversationTokens),
+        toolDefinitionsTokens: finiteOrNull(shutdown.toolDefinitionsTokens),
+      };
+    } else if (event.type === "session.compaction_complete") {
+      compactionCount += 1;
+    }
+  }
+  return { contextSplit, compactionCount };
+}
+
+/**
  * Apply session-state CLI enrichment to the matching session accumulators
  * (card 019 Phase 3): native context limit, subagent invocations, and the
  * persisted `session.title_changed` title only when no title was recorded.
+ * Card 019 Phase 6 adds the last shutdown context split + compaction count.
  */
 function applySessionStateEnrichment(
   sessionState: readonly RawSessionStateSession[],
@@ -726,6 +766,13 @@ function applySessionStateEnrichment(
       accumulator.subagentInvocations = projected.invocations;
       accumulator.subagentInvocationCount = projected.count;
       accumulator.subagentInvocationsTruncated = projected.truncated;
+    }
+    const projectedSplit = contextSplitFromEvents(events);
+    if (projectedSplit.contextSplit !== null) {
+      accumulator.contextSplit = projectedSplit.contextSplit;
+    }
+    if (projectedSplit.contextSplit !== null || projectedSplit.compactionCount > 0) {
+      accumulator.compactionCount = projectedSplit.compactionCount;
     }
   }
 }
@@ -812,6 +859,8 @@ function createSessionAccumulator(key: string, raw: RawSession): SessionAccumula
     subagentInvocationCount: 0,
     subagentInvocationsTruncated: false,
     contextTokenLimit: null,
+    contextSplit: null,
+    compactionCount: null,
     storedSessionType: rawSessionTypeHint(raw),
     provider: null,
     hostType: null,
@@ -1851,6 +1900,10 @@ function materializeSession(
     ...(accumulator.contextTokenLimit === null
       ? {}
       : { contextTokenLimit: accumulator.contextTokenLimit }),
+    ...(accumulator.contextSplit === null ? {} : { contextSplit: accumulator.contextSplit }),
+    ...(accumulator.compactionCount === null
+      ? {}
+      : { compactionCount: accumulator.compactionCount }),
     ...(accumulator.subagentInvocations === null
       ? {}
       : {
