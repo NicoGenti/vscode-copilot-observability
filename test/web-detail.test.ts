@@ -535,7 +535,7 @@ test("storeLabel mirrors canonical labels and omits unknown keys", () => {
 
 /* ------------------------------------------- context-usage panel host (018 P1) */
 
-test("SessionTrajectory hosts the context-usage panel before the charts (018)", async () => {
+test("SessionTrajectory hosts the context-usage panel and charts in tab order (018)", async () => {
   const source = await readFile(
     join(WEB_ROOT, "components", "SessionContextPanel.tsx"),
     "utf8",
@@ -600,7 +600,11 @@ test("SessionTrajectory hosts the context-usage panel before the charts (018)", 
   const chartsStart = trajectory.indexOf("<SessionCharts requests={detail.requests} />");
   assert.notEqual(hostStart, -1, "SessionContextPanel host line missing");
   assert.notEqual(chartsStart, -1, "SessionCharts line missing");
-  assert.ok(hostStart < chartsStart, "panel must precede the charts");
+  // Card 021 P2 re-anchor: forceMount keeps all three panels in the DOM in
+  // visual/tab order Metrics → Context → Trajectory, so the Metrics charts
+  // host now precedes the Context panel host in source (the pre-tab
+  // single-scroll "panel before charts" order is superseded by tab order).
+  assert.ok(chartsStart < hostStart, "Metrics charts must precede the Context panel");
   assert.ok(
     trajectory.includes(
       "<SessionContextPanel session={session} requests={detail.requests} metrics={metrics} density={density} children={detail.children} unresolvedChildCount={detail.unresolvedChildCount} />",
@@ -1343,6 +1347,146 @@ test("card 020 Phase 1: TrajectoryItem lazily mounts the part viewer on first ex
       "Content display is off. Enable it in Settings to inspect raw context.",
     ),
   );
+});
+
+/* --------------------------------------------- card 021 P2 tabbed detail */
+
+const TAB_PANEL_PATTERN =
+  /<TabsContent\b[^>]*value="([a-z]+)"[^>]*>([\s\S]*?)<\/TabsContent>/g;
+
+function tabPanels(source: string): Map<string, string> {
+  const panels = new Map<string, string>();
+  for (const match of source.matchAll(TAB_PANEL_PATTERN)) {
+    panels.set(match[1] ?? "", match[2] ?? "");
+  }
+  return panels;
+}
+
+async function sessionTrajectorySource(): Promise<string> {
+  return readFile(join(WEB_ROOT, "components", "SessionTrajectory.tsx"), "utf8");
+}
+
+test("card 021: session detail renders Metrics/Context/Trajectory tabs under the header", async () => {
+  const source = await sessionTrajectorySource();
+
+  assert.ok(source.includes('role="tablist"'), "tablist anchor missing");
+  assert.equal((source.match(/<TabsTrigger\b/g) ?? []).length, 3);
+  const labels = [
+    ...source.matchAll(/<TabsTrigger\b[^>]*>\s*([^<]+?)\s*<\/TabsTrigger>/g),
+  ].map((match) => (match[1] ?? "").trim());
+  assert.deepEqual(labels, ["Metrics", "Context", "Trajectory"]);
+
+  // Default tab Metrics; all three panels stay mounted via forceMount and are
+  // hidden by the active-tab value, tracked in memory only (no deep-link).
+  assert.ok(source.includes("<TabsRoot"));
+  assert.ok(source.includes('defaultValue="metrics"'));
+  assert.ok(source.includes("onValueChange={setActiveTab}"));
+  assert.ok(source.includes('useState<string>("metrics")'));
+  assert.equal((source.match(/^\s+forceMount$/gm) ?? []).length, 3);
+  assert.equal((source.match(/hidden=\{activeTab !== "/g) ?? []).length, 3);
+  assert.equal((source.match(/<TabsContent\b/g) ?? []).length, 3);
+  assert.equal((source.match(/role="tabpanel"/g) ?? []).length, 3);
+  assert.equal(source.includes("URLSearchParams"), false);
+  assert.equal(source.includes("window.location"), false);
+
+  // The header block (title + density chip + Export bar) sits above the tab bar.
+  const headerStart = source.indexOf('id="trajectory-title"');
+  const densityStart = source.indexOf('aria-label="Detail density"');
+  const tablistStart = source.indexOf('role="tablist"');
+  assert.notEqual(headerStart, -1, "title header missing");
+  assert.notEqual(densityStart, -1, "density chip missing");
+  assert.notEqual(tablistStart, -1, "tablist missing");
+  assert.ok(headerStart < tablistStart, "header must precede the tab bar");
+  assert.ok(densityStart < tablistStart, "density chip must precede the tab bar");
+});
+
+test("card 021: Basic/Advanced chip stays outside the panels and Basic gating is unchanged", async () => {
+  const source = await sessionTrajectorySource();
+  const panels = tabPanels(source);
+  assert.deepEqual([...panels.keys()], ["metrics", "context", "trajectory"]);
+
+  const densityStart = source.indexOf('aria-label="Detail density"');
+  const firstPanelStart = source.indexOf("<TabsContent");
+  assert.notEqual(densityStart, -1, "density chip missing");
+  assert.notEqual(firstPanelStart, -1, "tab panels missing");
+  assert.ok(densityStart < firstPanelStart, "density chip must sit outside the tab panels");
+
+  assert.equal(
+    source.match(/\{advanced \? \(/g)?.length,
+    1,
+    "the existing Advanced gate stays a single block",
+  );
+  const metrics = panels.get("metrics") ?? "";
+  assert.ok(metrics.includes("{advanced ? ("), "Advanced gate belongs to the Metrics panel");
+  assert.ok(
+    metrics.includes('aria-label="Session summary"'),
+    "summary cards stay inside the Metrics panel",
+  );
+  for (const [name, region] of panels) {
+    if (name === "metrics") continue;
+    assert.equal(
+      region.includes("{advanced ? ("),
+      false,
+      `${name} panel must not duplicate the Advanced gate`,
+    );
+  }
+});
+
+test("card 021: tabs use Radix keyboard navigation with aria-selected kept in sync", async () => {
+  const source = await sessionTrajectorySource();
+
+  assert.ok(source.includes('from "@radix-ui/react-tabs"'), "Radix tabs dependency reuse");
+  for (const primitive of [
+    "Content as TabsContent",
+    "List as TabsList",
+    "Root as TabsRoot",
+    "Trigger as TabsTrigger",
+  ]) {
+    assert.ok(source.includes(primitive), `missing Radix tabs primitive ${primitive}`);
+  }
+  // Radix TabsTrigger owns role="tab", arrow-key roving focus and aria-selected;
+  // the component adds no competing key handler or manual selection state.
+  assert.equal(source.includes("onKeyDown"), false, "no manual key handler overrides Radix");
+  assert.equal(source.includes("aria-selected"), false, "aria-selected stays Radix-owned");
+  assert.equal(source.includes("activationMode"), false, "default automatic activation stays");
+});
+
+test("card 021: each tab panel hosts only its own sections", async () => {
+  const source = await sessionTrajectorySource();
+  const panels = tabPanels(source);
+  const metrics = panels.get("metrics") ?? "";
+  const context = panels.get("context") ?? "";
+  const trajectory = panels.get("trajectory") ?? "";
+
+  assert.ok(metrics.includes('aria-label="Session summary"'));
+  assert.ok(metrics.includes("<SessionCharts requests={detail.requests} />"));
+  assert.ok(
+    metrics.includes('{activeTab === "metrics" ? ('),
+    "charts mount only while the Metrics tab is active",
+  );
+  assert.equal(
+    (source.match(/\{activeTab === "metrics" \? \(/g) ?? []).length,
+    1,
+    "no other panel holds the active-tab charts conditional",
+  );
+  assert.equal(metrics.includes("<SessionContextPanel"), false);
+  assert.equal(metrics.includes('<ol className="mt-1">'), false);
+
+  assert.ok(
+    context.includes(
+      "<SessionContextPanel session={session} requests={detail.requests} metrics={metrics} density={density} children={detail.children} unresolvedChildCount={detail.unresolvedChildCount} />",
+    ),
+  );
+  assert.equal(context.includes("<SessionCharts"), false);
+  assert.equal(context.includes('aria-label="Session summary"'), false);
+  assert.equal(context.includes('<ol className="mt-1">'), false);
+
+  assert.ok(trajectory.includes('<ol className="mt-1">'));
+  assert.ok(trajectory.includes("<TrajectoryItem"));
+  assert.ok(trajectory.includes("No requests recorded for this session."));
+  assert.equal(trajectory.includes("<SessionContextPanel"), false);
+  assert.equal(trajectory.includes("<SessionCharts"), false);
+  assert.equal(trajectory.includes('aria-label="Session summary"'), false);
 });
 
 /* --------------------------------------------------- card 014 Phase 3 join */

@@ -84,14 +84,31 @@ test("post-consolidation detail contract stays frozen (018)", async () => {
     'aria-label="Session summary"',
     'aria-label="Detail density"',
     "<SessionCharts requests={detail.requests} />",
+    // Card 021 P2 amendments (LOW-1/LOW-2): structural tablist label plus
+    // explicit role attributes kept independent of Radix internals.
+    'role="tablist"',
+    'aria-label="Session sections"',
   ]) {
     assert.ok(trajectory.includes(anchor), `trajectory anchor missing: ${anchor}`);
   }
+  assert.equal(
+    trajectory.match(/role="tabpanel"/g)?.length,
+    3,
+    "SessionTrajectory carries three tabpanel anchors",
+  );
   assert.equal(
     trajectory.match(/\{advanced \? \(/g)?.length,
     1,
     "SessionTrajectory carries exactly one Advanced block",
   );
+
+  // Card 021 P2 amendment: three tab labels, each exactly once as a tab label
+  // (they are not `label="…"` card attributes, so the panel list above stays
+  // unchanged).
+  const tabLabels = [
+    ...trajectory.matchAll(/<TabsTrigger\b[^>]*>\s*([^<]+?)\s*<\/TabsTrigger>/g),
+  ].map((match) => (match[1] ?? "").trim());
+  assert.deepEqual(tabLabels, ["Metrics", "Context", "Trajectory"]);
 
   for (const label of [
     "Session",

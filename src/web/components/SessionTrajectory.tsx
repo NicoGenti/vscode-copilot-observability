@@ -1,4 +1,10 @@
 import { useEffect, useId, useMemo, useState, type FormEvent } from "react";
+import {
+  Content as TabsContent,
+  List as TabsList,
+  Root as TabsRoot,
+  Trigger as TabsTrigger,
+} from "@radix-ui/react-tabs";
 
 import type { ApiClient } from "../lib/api.ts";
 import type {
@@ -835,6 +841,7 @@ export function SessionTrajectory({
   const [density, setDensity] = useState<DetailDensity>(() => densityStore.read());
   const [reloadKey, setReloadKey] = useState(0);
   const [childrenOpen, setChildrenOpen] = useState(false);
+  const [activeTab, setActiveTab] = useState<string>("metrics");
   const [state, setState] = useState<DetailState>({
     status: "loading",
     detail: null,
@@ -1004,49 +1011,146 @@ export function SessionTrajectory({
         </div>
       </div>
 
-      {advanced ? (
-        <section
-          aria-label="Session summary"
-          className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4"
+      {/*
+       * Card 021 P2: the detail view is split into three in-memory tabs under
+       * the always-rendered header (Back, title, project/session line, density
+       * chip, Export bar). All three panels use forceMount so the 020
+       * render-once state and cached bodies survive tab switches; `hidden`
+       * keeps the inactive panels hidden while their state stays mounted.
+       * Panels sit in visual/tab order Metrics → Context → Trajectory; the
+       * Metrics charts mount only while Metrics is active so Recharts never
+       * measures a hidden 0x0 container. Explicit role attributes keep the
+       * skin pins independent of Radix internals (card 021 P2 LOW-2).
+       */}
+      <TabsRoot
+        defaultValue="metrics"
+        onValueChange={setActiveTab}
+        className="space-y-4"
+      >
+        <TabsList
+          role="tablist"
+          aria-label="Session sections"
+          className="glass-panel inline-flex max-w-full flex-wrap gap-1 p-1"
         >
-          <div className="metric-card">
-            <p className="text-xs uppercase tracking-wide text-ink-muted">Requests</p>
-            <p className="mt-1 text-xl font-semibold text-ink">{formatCount(session.requestCount)}</p>
-          </div>
-          <div className="metric-card">
-            <p className="text-xs uppercase tracking-wide text-ink-muted">Active days</p>
-            <p className="mt-1 text-xl font-semibold text-ink">{formatCount(metrics?.activeDays ?? 0)}</p>
-          </div>
-          <div className="metric-card">
-            <p className="text-xs uppercase tracking-wide text-ink-muted">Median</p>
-            <p className="mt-1 text-xl font-semibold text-ink">
-              {formatDuration(metrics?.timing.totalElapsed.medianMs)}
-            </p>
-          </div>
-          <div className="metric-card">
-            <p className="text-xs uppercase tracking-wide text-ink-muted">Votes</p>
-            <p className="mt-1 text-xl font-semibold text-ink">
-              {votes.up}↑ {votes.down}↓
-            </p>
-          </div>
-          <div className="metric-card">
-            <p className="text-xs uppercase tracking-wide text-ink-muted">First request</p>
-            <p className="mt-1 text-xl font-semibold text-ink">{formatTimestamp(firstAt)}</p>
-          </div>
-          <div className="metric-card">
-            <p className="text-xs uppercase tracking-wide text-ink-muted">Last request</p>
-            <p className="mt-1 text-xl font-semibold text-ink">{formatTimestamp(lastAt)}</p>
-          </div>
-          <div className="metric-card">
-            <p className="text-xs uppercase tracking-wide text-ink-muted">p90 elapsed</p>
-            <p className="mt-1 text-xl font-semibold text-ink">{formatDuration(p90Elapsed)}</p>
-          </div>
-          <div className="metric-card">
-            <p className="text-xs uppercase tracking-wide text-ink-muted">p90 wait</p>
-            <p className="mt-1 text-xl font-semibold text-ink">{formatDuration(p90Wait)}</p>
-          </div>
-        </section>
-      ) : null}
+          <TabsTrigger value="metrics" className="tabs-trigger">
+            Metrics
+          </TabsTrigger>
+          <TabsTrigger value="context" className="tabs-trigger">
+            Context
+          </TabsTrigger>
+          <TabsTrigger value="trajectory" className="tabs-trigger">
+            Trajectory
+          </TabsTrigger>
+        </TabsList>
+
+        <TabsContent
+          value="metrics"
+          role="tabpanel"
+          forceMount
+          hidden={activeTab !== "metrics"}
+          className="space-y-4 focus-visible:outline-none"
+        >
+          {advanced ? (
+            <section
+              aria-label="Session summary"
+              className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4"
+            >
+              <div className="metric-card">
+                <p className="text-xs uppercase tracking-wide text-ink-muted">Requests</p>
+                <p className="mt-1 text-xl font-semibold text-ink">{formatCount(session.requestCount)}</p>
+              </div>
+              <div className="metric-card">
+                <p className="text-xs uppercase tracking-wide text-ink-muted">Active days</p>
+                <p className="mt-1 text-xl font-semibold text-ink">{formatCount(metrics?.activeDays ?? 0)}</p>
+              </div>
+              <div className="metric-card">
+                <p className="text-xs uppercase tracking-wide text-ink-muted">Median</p>
+                <p className="mt-1 text-xl font-semibold text-ink">
+                  {formatDuration(metrics?.timing.totalElapsed.medianMs)}
+                </p>
+              </div>
+              <div className="metric-card">
+                <p className="text-xs uppercase tracking-wide text-ink-muted">Votes</p>
+                <p className="mt-1 text-xl font-semibold text-ink">
+                  {votes.up}↑ {votes.down}↓
+                </p>
+              </div>
+              <div className="metric-card">
+                <p className="text-xs uppercase tracking-wide text-ink-muted">First request</p>
+                <p className="mt-1 text-xl font-semibold text-ink">{formatTimestamp(firstAt)}</p>
+              </div>
+              <div className="metric-card">
+                <p className="text-xs uppercase tracking-wide text-ink-muted">Last request</p>
+                <p className="mt-1 text-xl font-semibold text-ink">{formatTimestamp(lastAt)}</p>
+              </div>
+              <div className="metric-card">
+                <p className="text-xs uppercase tracking-wide text-ink-muted">p90 elapsed</p>
+                <p className="mt-1 text-xl font-semibold text-ink">{formatDuration(p90Elapsed)}</p>
+              </div>
+              <div className="metric-card">
+                <p className="text-xs uppercase tracking-wide text-ink-muted">p90 wait</p>
+                <p className="mt-1 text-xl font-semibold text-ink">{formatDuration(p90Wait)}</p>
+              </div>
+            </section>
+          ) : null}
+
+          {activeTab === "metrics" ? (
+            <SessionCharts requests={detail.requests} />
+          ) : null}
+        </TabsContent>
+
+        <TabsContent
+          value="context"
+          role="tabpanel"
+          forceMount
+          hidden={activeTab !== "context"}
+          className="focus-visible:outline-none"
+        >
+          <SessionContextPanel session={session} requests={detail.requests} metrics={metrics} density={density} children={detail.children} unresolvedChildCount={detail.unresolvedChildCount} />
+        </TabsContent>
+
+        <TabsContent
+          value="trajectory"
+          role="tabpanel"
+          forceMount
+          hidden={activeTab !== "trajectory"}
+          className="focus-visible:outline-none"
+        >
+          <section className="glass-panel p-4" aria-labelledby="timeline-title">
+            <div className="mb-3 flex items-baseline justify-between gap-2">
+              <h3 id="timeline-title" className="text-sm font-semibold text-ink">
+                Trajectory
+              </h3>
+              <span className="text-xs text-ink-muted">{rows.length} requests · chronological</span>
+            </div>
+            {rows.length === 0 ? (
+              <p className="text-sm text-ink-muted">No requests recorded for this session.</p>
+            ) : (
+              <div
+                className={trajectoryScrollable ? "trajectory-region" : undefined}
+                role={trajectoryScrollable ? "region" : undefined}
+                aria-label={trajectoryScrollable ? "Session trajectory" : undefined}
+                tabIndex={trajectoryScrollable ? 0 : undefined}
+              >
+                <ol className="mt-1">
+                  {rows.map((row) => (
+                    <TrajectoryItem
+                      key={`${row.id}-${row.index}`}
+                      row={row}
+                      sessionTitle={session.title}
+                      client={client}
+                      content={contentByRequest.get(row.id) ?? null}
+                      showContent={showContent}
+                      toolCallCount={toolCountByRequest.get(row.id) ?? 0}
+                      mcpServerCount={mcpServerCountByRequest.get(row.id) ?? 0}
+                    />
+                  ))}
+                </ol>
+              </div>
+            )}
+          </section>
+        </TabsContent>
+      </TabsRoot>
 
       <div className="flex flex-wrap gap-2 text-xs text-ink-muted">
         <span className="badge">Created {formatTimestamp(session.createdAt)}</span>
@@ -1102,9 +1206,6 @@ export function SessionTrajectory({
         </section>
       ) : null}
 
-      <SessionContextPanel session={session} requests={detail.requests} metrics={metrics} density={density} children={detail.children} unresolvedChildCount={detail.unresolvedChildCount} />
-      <SessionCharts requests={detail.requests} />
-
       <RecommendationsPanel
         key={`recommendations-${session.id}-${reloadKey}`}
         client={client}
@@ -1144,40 +1245,6 @@ export function SessionTrajectory({
           </ul>
         </section>
       ) : null}
-
-      <section className="glass-panel p-4" aria-labelledby="timeline-title">
-        <div className="mb-3 flex items-baseline justify-between gap-2">
-          <h3 id="timeline-title" className="text-sm font-semibold text-ink">
-            Trajectory
-          </h3>
-          <span className="text-xs text-ink-muted">{rows.length} requests · chronological</span>
-        </div>
-        {rows.length === 0 ? (
-          <p className="text-sm text-ink-muted">No requests recorded for this session.</p>
-        ) : (
-          <div
-            className={trajectoryScrollable ? "trajectory-region" : undefined}
-            role={trajectoryScrollable ? "region" : undefined}
-            aria-label={trajectoryScrollable ? "Session trajectory" : undefined}
-            tabIndex={trajectoryScrollable ? 0 : undefined}
-          >
-            <ol className="mt-1">
-              {rows.map((row) => (
-                <TrajectoryItem
-                  key={`${row.id}-${row.index}`}
-                  row={row}
-                  sessionTitle={session.title}
-                  client={client}
-                  content={contentByRequest.get(row.id) ?? null}
-                  showContent={showContent}
-                  toolCallCount={toolCountByRequest.get(row.id) ?? 0}
-                  mcpServerCount={mcpServerCountByRequest.get(row.id) ?? 0}
-                />
-              ))}
-            </ol>
-          </div>
-        )}
-      </section>
     </article>
   );
 }
