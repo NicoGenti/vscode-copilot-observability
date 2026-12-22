@@ -68,6 +68,7 @@ test("post-consolidation detail contract stays frozen (018)", async () => {
     "utf8",
   );
   const charts = await readFile(join(COMPONENTS_ROOT, "SessionCharts.tsx"), "utf8");
+  const dialog = await readFile(join(COMPONENTS_ROOT, "RawContextDialog.tsx"), "utf8");
   const webChartData = await readFile(
     join(REPO_ROOT, "test", "web-chart-data.test.ts"),
     "utf8",
@@ -76,9 +77,14 @@ test("post-consolidation detail contract stays frozen (018)", async () => {
   for (const anchor of [
     'aria-label="Context usage"',
     'aria-label="Context breakdown"',
+    'aria-label="Session subagents"',
   ]) {
     assert.ok(panel.includes(anchor), `panel anchor missing: ${anchor}`);
   }
+  assert.ok(
+    dialog.includes('aria-label="Raw context"'),
+    "dialog anchor missing: aria-label=\"Raw context\"",
+  );
   for (const anchor of [
     'aria-label="Session summary"',
     'aria-label="Detail density"',
@@ -93,6 +99,10 @@ test("post-consolidation detail contract stays frozen (018)", async () => {
   );
 
   for (const label of [
+    "Session",
+    "Subagents",
+    "Models",
+    "Tools & MCP",
     "Prompt",
     "Cached prompt",
     "Fresh prompt",
@@ -100,12 +110,21 @@ test("post-consolidation detail contract stays frozen (018)", async () => {
     "Reasoning (output)",
     "Total",
     "Cache hit ratio",
+    "Context limit",
     "Tool calls",
     "MCP engagement",
   ]) {
     const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const occurrences = panel.match(new RegExp(`label="${escaped}"`, "g")) ?? [];
-    assert.equal(occurrences.length, 1, `panel label ${label} must occur exactly once`);
+    const attributeOccurrences = panel.match(new RegExp(`label="${escaped}"`, "g")) ?? [];
+    const headingOccurrences =
+      panel.match(
+        new RegExp(`<h[1-6][^>]*>\\s*${escaped}\\s*</h[1-6]>`, "g"),
+      ) ?? [];
+    assert.equal(
+      attributeOccurrences.length + headingOccurrences.length,
+      1,
+      `panel label ${label} must occur exactly once`,
+    );
   }
 
   // Absence pins: the duplicated session-level displays are gone.

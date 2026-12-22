@@ -418,27 +418,6 @@ export interface ContextRing {
   reason: string | null;
 }
 
-/**
- * `modelLimits.maxInputTokens` of the request carrying the largest recorded
- * prompt (first occurrence on ties, trajectory order). `maxContextWindowTokens`
- * is NEVER used: it is input + output, not the input-context denominator.
- */
-export function contextLimitForPeak(requests: readonly RedactedRequest[]): number | null {
-  let peakPrompt: number | null = null;
-  let peakLimit: number | null = null;
-  for (const request of orderRequestsForTrajectory(requests)) {
-    const usage = request.usage;
-    if (usage === null) continue;
-    const prompt = finiteOrNull(usage.promptTokens);
-    if (prompt === null) continue;
-    if (peakPrompt === null || prompt > peakPrompt) {
-      peakPrompt = prompt;
-      peakLimit = requestInputLimit(request);
-    }
-  }
-  return peakLimit;
-}
-
 /** Finite-positive `maxInputTokens` of one request, or `null` (card 019). */
 function requestInputLimit(request: RedactedRequest): number | null {
   const limit = finiteOrNull(request.modelLimits?.maxInputTokens);
@@ -453,12 +432,9 @@ function requestInputLimit(request: RedactedRequest): number | null {
  * `summary.peakContextLimit`; `maxContextWindowTokens` is never used.
  * No limit ⇒ `{ percent: null, limit: null, reason: NO_CONTEXT_LIMIT_REASON }`.
  * The percentage is the real ratio (unclamped); the component clamps the fill.
- * `_requests` stays in the signature for API compatibility; it is never
- * re-scanned here.
  */
 export function buildContextRing(
   summary: ContextUsageSummary | null,
-  _requests: readonly RedactedRequest[],
   sessionContextTokenLimit: number | null = null,
 ): ContextRing {
   if (summary === null || summary.peakPromptTokens === null) {

@@ -24,6 +24,8 @@ import {
   formatContextRingPercent,
   hasAnomalousCacheRatio,
   hasUsage,
+  NO_CONTEXT_LIMIT_REASON,
+  type ContextRing,
   type ContextSplitRow,
   type ContextUsageSummary,
 } from "../lib/chart-data.ts";
@@ -96,9 +98,9 @@ function ContextUsageBody({
   const ring = useMemo(
     () =>
       session.contextTokenLimit === undefined
-        ? buildContextRing(summary, requests)
-        : buildContextRing(summary, requests, session.contextTokenLimit),
-    [summary, requests, session.contextTokenLimit],
+        ? buildContextRing(summary)
+        : buildContextRing(summary, session.contextTokenLimit),
+    [summary, session.contextTokenLimit],
   );
   const ratio = sessionCacheRatio(metrics?.usage ?? null);
   const ratioAnomalous = hasAnomalousCacheRatio(requests, metrics);
@@ -110,7 +112,7 @@ function ContextUsageBody({
   const ringPercentText =
     ring.percent === null
       ? "—"
-      : `${formatContextRingPercent(ring.percent)} of ${formatTokens(ring.limit)}${
+      : `${formatContextRingPercent(ring.percent)} of ${formatTokens(ring.limit)} input context${
           ring.overLimit ? " · over limit" : ""
         }`;
   const ringSummary =
@@ -188,65 +190,6 @@ function ContextUsageBody({
               </p>
             </div>
           </div>
-
-          <figure className="context-strip">
-            <figcaption className="text-xs font-semibold uppercase tracking-wide text-ink-muted">
-              Prompt per request (added over time)
-            </figcaption>
-            {hasStripPoints ? (
-              <div className="h-56 w-full" role="img" aria-label={stripSummary}>
-                <ResponsiveContainer width="100%" height="100%">
-                  <BarChart
-                    data={series}
-                    margin={{ top: 8, right: 8, bottom: 8, left: -18 }}
-                  >
-                    <CartesianGrid stroke={GRID_STROKE} vertical={false} />
-                    <XAxis
-                      dataKey="index"
-                      tick={AXIS_TICK}
-                      tickLine={false}
-                      axisLine={{ stroke: GRID_STROKE }}
-                      minTickGap={12}
-                    />
-                    <YAxis
-                      allowDecimals={false}
-                      tick={AXIS_TICK}
-                      tickLine={false}
-                      axisLine={false}
-                      width={46}
-                    />
-                    <Tooltip
-                      contentStyle={TOOLTIP_STYLE}
-                      labelStyle={{ color: "var(--glass-text-primary)" }}
-                      itemStyle={{ color: "var(--glass-accent-text)" }}
-                      labelFormatter={(value) => `Request #${String(value)}`}
-                    />
-                    <Legend
-                      wrapperStyle={{ color: "var(--glass-text-secondary)", fontSize: 12 }}
-                    />
-                    <Bar
-                      dataKey="freshTokens"
-                      name="Fresh prompt"
-                      stackId="prompt"
-                      fill="var(--glass-chart-bar)"
-                    />
-                    <Bar
-                      dataKey="cachedTokens"
-                      name="Cached prompt"
-                      stackId="prompt"
-                      fill="var(--glass-warning)"
-                      radius={[4, 4, 0, 0]}
-                    />
-                  </BarChart>
-                </ResponsiveContainer>
-              </div>
-            ) : (
-              <p className="text-sm text-ink-muted">
-                No prompt-token counters were recorded for this session.
-              </p>
-            )}
-            <p className="sr-only">{stripSummary}</p>
-          </figure>
         </>
       ) : (
         <div className="space-y-2">
@@ -257,16 +200,80 @@ function ContextUsageBody({
         </div>
       )}
 
+      <SessionSubagents
+        session={session}
+        requests={requests}
+        summary={summary}
+        children={children}
+        unresolvedChildCount={unresolvedChildCount}
+        advanced={density !== "basic"}
+        ratioLabel={ratioLabel}
+        ring={ring}
+      />
+
+      {usage && summary !== null ? (
+        <figure className="context-strip">
+          <figcaption className="text-xs font-semibold uppercase tracking-wide text-ink-muted">
+            Prompt per request (added over time)
+          </figcaption>
+          {hasStripPoints ? (
+            <div className="h-56 w-full" role="img" aria-label={stripSummary}>
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart
+                  data={series}
+                  margin={{ top: 8, right: 8, bottom: 8, left: -18 }}
+                >
+                  <CartesianGrid stroke={GRID_STROKE} vertical={false} />
+                  <XAxis
+                    dataKey="index"
+                    tick={AXIS_TICK}
+                    tickLine={false}
+                    axisLine={{ stroke: GRID_STROKE }}
+                    minTickGap={12}
+                  />
+                  <YAxis
+                    allowDecimals={false}
+                    tick={AXIS_TICK}
+                    tickLine={false}
+                    axisLine={false}
+                    width={46}
+                  />
+                  <Tooltip
+                    contentStyle={TOOLTIP_STYLE}
+                    labelStyle={{ color: "var(--glass-text-primary)" }}
+                    itemStyle={{ color: "var(--glass-accent-text)" }}
+                    labelFormatter={(value) => `Request #${String(value)}`}
+                  />
+                  <Legend
+                    wrapperStyle={{ color: "var(--glass-text-secondary)", fontSize: 12 }}
+                  />
+                  <Bar
+                    dataKey="freshTokens"
+                    name="Fresh prompt"
+                    stackId="prompt"
+                    fill="var(--glass-chart-bar)"
+                  />
+                  <Bar
+                    dataKey="cachedTokens"
+                    name="Cached prompt"
+                    stackId="prompt"
+                    fill="var(--glass-warning)"
+                    radius={[4, 4, 0, 0]}
+                  />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          ) : (
+            <p className="text-sm text-ink-muted">
+              No prompt-token counters were recorded for this session.
+            </p>
+          )}
+          <p className="sr-only">{stripSummary}</p>
+        </figure>
+      ) : null}
+
       {density === "advanced" ? (
-        <ContextBreakdown
-          session={session}
-          requests={requests}
-          metrics={metrics}
-          summary={summary}
-          ratioLabel={ratioLabel}
-          children={children}
-          unresolvedChildCount={unresolvedChildCount}
-        />
+        <ContextBreakdown session={session} requests={requests} metrics={metrics} summary={summary} />
       ) : null}
     </div>
   );
@@ -277,17 +284,11 @@ function ContextBreakdown({
   requests,
   metrics,
   summary,
-  ratioLabel,
-  children,
-  unresolvedChildCount,
 }: {
   session: RedactedSession;
   requests: readonly RedactedRequest[];
   metrics: SessionMetrics | null;
   summary: ContextUsageSummary | null;
-  ratioLabel: string;
-  children: readonly RedactedSession[];
-  unresolvedChildCount: number;
 }) {
   return (
     <section
@@ -302,9 +303,6 @@ function ContextBreakdown({
         requests={requests}
         metrics={metrics}
         summary={summary}
-        ratioLabel={ratioLabel}
-        children={children}
-        unresolvedChildCount={unresolvedChildCount}
       />
     </section>
   );
@@ -315,23 +313,13 @@ function ContextBreakdownContent({
   requests,
   metrics,
   summary,
-  ratioLabel,
-  children,
-  unresolvedChildCount,
 }: {
   session: RedactedSession;
   requests: readonly RedactedRequest[];
   metrics: SessionMetrics | null;
   summary: ContextUsageSummary | null;
-  ratioLabel: string;
-  children: readonly RedactedSession[];
-  unresolvedChildCount: number;
 }) {
   const splits = useMemo(() => buildContextSplits(requests), [requests]);
-  const agentIds = session.agentIds ?? [];
-  // N3: cap the header list so an unbounded agentIds array cannot stretch it.
-  const shownAgentIds = agentIds.slice(0, 3);
-  const hiddenAgentCount = agentIds.length - shownAgentIds.length;
   const sessionToolCallCount = session.toolCallCount ?? 0;
   const sessionToolCallRoundCount = session.toolCallRoundCount ?? 0;
   const sessionInvocationCount = session.toolInvocationCount ?? 0;
@@ -351,151 +339,101 @@ function ContextBreakdownContent({
   const mcpServerIdsLabel = session.mcpServerIdsTruncated
     ? `from ${formatCount(sessionMcpServerCount)} servers`
     : `${formatCount(sessionMcpServerCount)} servers`;
-  const cachedShare =
-    summary === null
-      ? null
-      : shareOfPrompt(summary.cachedPromptTokens, summary.promptTokens);
-  const freshShare =
-    summary === null ? null : shareOfPrompt(summary.freshPromptTokens, summary.promptTokens);
   const toolUsage = metrics?.toolUsage;
   const mcpServerUsage = metrics?.mcpServerUsage;
-  const agentBadges =
-    agentIds.length > 0 ? (
-      <div className="flex flex-wrap gap-2">
-        {shownAgentIds.map((agentId) => (
-          <span key={agentId} className="badge" data-tone="accent">
-            {agentId}
-          </span>
-        ))}
-        {hiddenAgentCount > 0 ? (
-          <span className="badge">{`+${hiddenAgentCount}`}</span>
-        ) : null}
-      </div>
-    ) : null;
 
   return (
     <>
-      <SessionSubagents
-        session={session}
-        summary={summary}
-        children={children}
-        unresolvedChildCount={unresolvedChildCount}
-      />
-
-      {summary !== null ? (
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
-          <BreakdownCard label="Prompt" value={summary.promptTokens} hint="all input" />
-          <BreakdownCard
-            label="Cached prompt"
-            value={summary.cachedPromptTokens}
-            bar={cachedShare}
-            barTone="cached"
-          />
-          <BreakdownCard
-            label="Fresh prompt"
-            value={summary.freshPromptTokens}
-            bar={freshShare}
-            barTone="fresh"
-          />
-          <BreakdownCard label="Output" value={summary.outputTokens} />
-          <BreakdownCard
-            label="Reasoning (output)"
-            value={summary.reasoningTokens}
-            hint="output-side counter, not part of the prompt"
-          />
-          <BreakdownCard label="Total" value={summary.totalTokens} />
-          <BreakdownCard label="Cache hit ratio" text={ratioLabel} />
-        </div>
-      ) : null}
-
-      {summary !== null || agentIds.length > 0 ? (
-        <div className="grid gap-4 lg:grid-cols-2">
-          {summary !== null ? (
-            <SplitList
-              title="Per-model prompt"
-              rows={splits.models}
-              emptyCopy="No token usage was recorded by model."
-              renderLabel={(row) => shortModel(row.key)}
-              showCounters
-            />
-          ) : null}
+      <section className="space-y-2">
+        <h5 className="text-xs font-semibold uppercase tracking-wide text-ink-muted">
+          Models
+        </h5>
+        {summary !== null ? (
           <SplitList
-            title="Per-agent prompt"
-            rows={summary !== null ? splits.agents : []}
-            emptyCopy="No token usage was recorded by agent."
-            renderLabel={(row) => row.key ?? "(no agent)"}
-            badges={agentBadges}
-            showSubState={summary !== null}
+            title="Per-model prompt"
+            rows={splits.models}
+            emptyCopy="No token usage was recorded by model."
+            renderLabel={(row) => shortModel(row.key)}
+            showCounters
+          />
+        ) : null}
+      </section>
+
+      <section className="space-y-2">
+        <h5 className="text-xs font-semibold uppercase tracking-wide text-ink-muted">
+          Tools & MCP
+        </h5>
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
+          <BreakdownCard
+            label="Tool calls"
+            text={formatCount(sessionToolCallCount)}
+            hint={`${toolIdsLabel}${showInvocationCount ? ` · +${formatCount(sessionInvocationCount)} invocations` : ""}`}
+          />
+          <BreakdownCard
+            label="MCP engagement"
+            text={formatCount(sessionMcpServerCount)}
+            hint={`${formatCount(sessionMcpRequestCount)} requests · ${mcpServerIdsLabel}`}
           />
         </div>
-      ) : null}
 
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
-        <BreakdownCard
-          label="Tool calls"
-          text={formatCount(sessionToolCallCount)}
-          hint={`${toolIdsLabel}${showInvocationCount ? ` · +${formatCount(sessionInvocationCount)} invocations` : ""}`}
-        />
-        <BreakdownCard
-          label="MCP engagement"
-          text={formatCount(sessionMcpServerCount)}
-          hint={`${formatCount(sessionMcpRequestCount)} requests · ${mcpServerIdsLabel}`}
-        />
-      </div>
-
-      {toolUsage !== undefined ? (
-        <div className="space-y-1">
-          <p className="text-xs uppercase tracking-wide text-ink-muted">
-            Per-tool requests
-          </p>
-          {toolUsage.length === 0 ? (
-            <p className="text-sm text-ink-muted">
-              No tool requests were recorded for this session.
+        {toolUsage !== undefined ? (
+          <div className="space-y-1">
+            <p className="text-xs uppercase tracking-wide text-ink-muted">
+              Per-tool requests
             </p>
-          ) : (
-            <ul className="space-y-1">
-              {toolUsage.map((item) => (
-                <li
-                  key={item.toolId}
-                  className="glass-raised flex flex-wrap items-center justify-between gap-2 p-2"
-                >
-                  <span className="font-mono text-xs text-ink-soft">{item.toolId}</span>
-                  <span className="text-xs text-ink-muted">
-                    {formatCount(item.requestCount)} requests
-                  </span>
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-      ) : null}
+            {toolUsage.length === 0 ? (
+              <p className="text-sm text-ink-muted">
+                No tool requests were recorded for this session.
+              </p>
+            ) : (
+              <ul className="space-y-1">
+                {toolUsage.map((item) => (
+                  <li
+                    key={item.toolId}
+                    className="glass-raised flex flex-wrap items-center justify-between gap-2 p-2"
+                  >
+                    <span className="font-mono text-xs text-ink-soft">{item.toolId}</span>
+                    <span className="text-xs text-ink-muted">
+                      {formatCount(item.requestCount)} requests
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        ) : null}
 
-      {mcpServerUsage !== undefined ? (
-        <div className="space-y-1">
-          <p className="text-xs uppercase tracking-wide text-ink-muted">
-            Per-server requests
-          </p>
-          {mcpServerUsage.length === 0 ? (
-            <p className="text-sm text-ink-muted">
-              No MCP server requests were recorded for this session.
+        {mcpServerUsage !== undefined ? (
+          <div className="space-y-1">
+            <p className="text-xs uppercase tracking-wide text-ink-muted">
+              Per-server requests
             </p>
-          ) : (
-            <ul className="space-y-1">
-              {mcpServerUsage.map((item) => (
-                <li
-                  key={item.serverId}
-                  className="glass-raised flex flex-wrap items-center justify-between gap-2 p-2"
-                >
-                  <span className="font-mono text-xs text-ink-soft">{item.serverId}</span>
-                  <span className="text-xs text-ink-muted">
-                    {formatCount(item.requestCount)} requests
-                  </span>
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-      ) : null}
+            {mcpServerUsage.length === 0 ? (
+              <p className="text-sm text-ink-muted">
+                No MCP server requests were recorded for this session.
+              </p>
+            ) : (
+              <ul className="space-y-1">
+                {mcpServerUsage.map((item) => (
+                  <li
+                    key={item.serverId}
+                    className="glass-raised flex flex-wrap items-center justify-between gap-2 p-2"
+                  >
+                    <span className="font-mono text-xs text-ink-soft">{item.serverId}</span>
+                    <span className="text-xs text-ink-muted">
+                      {formatCount(item.requestCount)} requests
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        ) : null}
+      </section>
+
+      <p className="text-xs text-ink-muted">
+        OpenCode shows file, checkpoint, shell, code-mode and setup-and-rules token categories from its own prompt assembly; Copilot storage does not expose them.
+      </p>
     </>
   );
 }
@@ -510,14 +448,22 @@ function ContextBreakdownContent({
  */
 function SessionSubagents({
   session,
+  requests,
   summary,
   children,
   unresolvedChildCount,
+  advanced,
+  ratioLabel,
+  ring,
 }: {
   session: RedactedSession;
+  requests: readonly RedactedRequest[];
   summary: ContextUsageSummary | null;
   children: readonly RedactedSession[];
   unresolvedChildCount: number;
+  advanced: boolean;
+  ratioLabel: string;
+  ring: ContextRing;
 }) {
   const prefix = useId();
   const [expanded, setExpanded] = useState(false);
@@ -525,12 +471,49 @@ function SessionSubagents({
     () => buildSubagentSummary(children, unresolvedChildCount),
     [children, unresolvedChildCount],
   );
+  const splits = useMemo(() => buildContextSplits(requests), [requests]);
+  const agentIds = session.agentIds ?? [];
+  const shownAgentIds = agentIds.slice(0, 3);
+  const hiddenAgentCount = agentIds.length - shownAgentIds.length;
+  const agentBadges =
+    agentIds.length > 0 ? (
+      <div className="flex flex-wrap gap-2">
+        {shownAgentIds.map((agentId) => (
+          <span key={agentId} className="badge" data-tone="accent">
+            {agentId}
+          </span>
+        ))}
+        {hiddenAgentCount > 0 ? (
+          <span className="badge">{`+${hiddenAgentCount}`}</span>
+        ) : null}
+      </div>
+    ) : null;
   const invocations = session.subagentInvocations ?? [];
   const subagentInvocationCount = session.subagentInvocationCount ?? invocations.length;
   const invocationsTruncated =
     session.subagentInvocationsTruncated === true || subagentInvocationCount > invocations.length;
   const panelId = `${prefix}-subagents-panel`;
   const titleId = `${prefix}-session-group-title`;
+  const cachedShare =
+    summary === null
+      ? null
+      : shareOfPrompt(summary.cachedPromptTokens, summary.promptTokens);
+  const freshShare =
+    summary === null ? null : shareOfPrompt(summary.freshPromptTokens, summary.promptTokens);
+  const effectiveContextLimit =
+    summary !== null
+      ? (session.contextTokenLimit ?? summary.peakContextLimit)
+      : (session.contextTokenLimit ?? null);
+  const contextLimitValue =
+    effectiveContextLimit !== null &&
+    Number.isFinite(effectiveContextLimit) &&
+    effectiveContextLimit > 0
+      ? effectiveContextLimit
+      : ring.limit;
+  const capLine =
+    subagents.unresolvedCount > 0
+      ? `Showing largest ${formatCount(subagents.rows.length)} of ${formatCount(subagents.linkedCount)} linked · ${formatCount(subagents.unresolvedCount)} unresolved`
+      : `Showing largest ${formatCount(subagents.rows.length)} of ${formatCount(subagents.linkedCount)} linked`;
 
   return (
     <section className="metric-card space-y-2" aria-labelledby={titleId}>
@@ -548,124 +531,173 @@ function SessionSubagents({
         {formatTokens(summary?.lastPromptTokens ?? null)} ·{" "}
         {summary?.requestCountWithUsage ?? 0} requests with usage
       </p>
-      <button
-        type="button"
-        className="glass-button"
-        data-size="sm"
-        aria-expanded={expanded}
-        aria-controls={panelId}
-        onClick={() => setExpanded((open) => !open)}
-      >
-        <span aria-hidden="true">{expanded ? "▾" : "▸"}</span>
-        Subagents
-      </button>
-      {expanded ? (
-        <div
-          id={panelId}
-          role="region"
-          aria-label="Session subagents"
-          className="space-y-2 border-t border-hairline pt-2"
-        >
-          {subagents.rows.length === 0 ? (
-            subagents.totalCount === 0 ? (
-              <p className="text-sm text-ink-muted">
-                No linked subagent sessions were recorded.
-              </p>
-            ) : (
-              <p className="text-sm text-ink-muted">
-                {subagents.unresolvedCount} linked subagent references could not be resolved to sessions.
-              </p>
-            )
-          ) : (
+      {advanced && (summary !== null || effectiveContextLimit !== null) ? (
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
+          {summary !== null ? (
             <>
-              <ul className="space-y-1">
-                {subagents.rows.map((row) => (
-                  <li
-                    key={row.id}
-                    className="glass-raised flex flex-wrap items-center justify-between gap-2 p-2"
-                  >
-                    <span
-                      className="min-w-0 truncate text-xs font-medium text-ink-soft"
-                      title={row.title}
-                    >
-                      {row.title}
-                    </span>
-                    <span className="text-xs text-ink-muted">
-                      {formatCount(row.requestCount)} requests ·{" "}
-                      {formatTokens(row.tokenTotal)} tokens
-                    </span>
-                  </li>
-                ))}
-              </ul>
-              {subagents.hiddenCount > 0 ? (
-                <p className="text-xs text-ink-muted">
-                  Showing largest {formatCount(subagents.rows.length)} of{" "}
-                  {formatCount(subagents.totalCount)} · Show{" "}
-                  {formatCount(subagents.hiddenCount)} more
-                </p>
-              ) : null}
-              {subagents.unresolvedCount > 0 ? (
-                <p className="text-xs text-ink-muted">
-                  {subagents.unresolvedCount} linked subagent references could not be resolved to sessions.
-                </p>
-              ) : null}
+              <BreakdownCard label="Prompt" value={summary.promptTokens} hint="all input" />
+              <BreakdownCard
+                label="Cached prompt"
+                value={summary.cachedPromptTokens}
+                bar={cachedShare}
+                barTone="cached"
+              />
+              <BreakdownCard
+                label="Fresh prompt"
+                value={summary.freshPromptTokens}
+                bar={freshShare}
+                barTone="fresh"
+              />
+              <BreakdownCard label="Output" value={summary.outputTokens} />
+              <BreakdownCard
+                label="Reasoning (output)"
+                value={summary.reasoningTokens}
+                hint="output-side counter, not part of the prompt"
+              />
+              <BreakdownCard label="Total" value={summary.totalTokens} />
+              <BreakdownCard label="Cache hit ratio" text={ratioLabel} />
             </>
-          )}
-          {invocations.length > 0 ? (
-            <div className="space-y-1 border-t border-hairline pt-2">
-              <p className="text-xs font-semibold uppercase tracking-wide text-ink-muted">
-                CLI subagent events
-              </p>
-              <p className="text-xs text-ink-muted">
-                {formatCount(subagentInvocationCount)} subagent events
-              </p>
-              <ul className="space-y-1">
-                {invocations.map((invocation) => (
-                  <li
-                    key={invocation.id}
-                    className="glass-raised flex flex-wrap items-center justify-between gap-2 p-2"
-                  >
-                    <span
-                      className="min-w-0 truncate text-xs font-medium text-ink-soft"
-                      title={invocation.displayName ?? invocation.name ?? "subagent"}
-                    >
-                      {invocation.displayName ?? invocation.name ?? "subagent"}
-                    </span>
-                    <span className="flex flex-wrap items-center gap-2 text-xs text-ink-muted">
-                      <span
-                        className="badge"
-                        data-tone={
-                          invocation.status === "failed"
-                            ? "down"
-                            : invocation.status === "completed"
-                              ? "up"
-                              : "accent"
-                        }
+          ) : null}
+          <BreakdownCard
+            label="Context limit"
+            text={contextLimitValue === null ? "—" : formatTokens(contextLimitValue)}
+            hint={
+              contextLimitValue === null
+                ? (ring.reason ?? NO_CONTEXT_LIMIT_REASON)
+                : undefined
+            }
+          />
+        </div>
+      ) : null}
+      {advanced ? (
+        <>
+          <h5 className="text-xs font-semibold uppercase tracking-wide text-ink-muted">
+            Subagents
+          </h5>
+          <button
+            type="button"
+            className="glass-button"
+            data-size="sm"
+            aria-expanded={expanded}
+            aria-controls={panelId}
+            onClick={() => setExpanded((open) => !open)}
+          >
+            <span aria-hidden="true">{expanded ? "▾" : "▸"}</span>
+            Subagents
+          </button>
+          {expanded ? (
+            <div
+              id={panelId}
+              role="region"
+              aria-label="Session subagents"
+              className="space-y-2 border-t border-hairline pt-2"
+            >
+              {subagents.rows.length === 0 ? (
+                subagents.totalCount === 0 ? (
+                  <p className="text-sm text-ink-muted">
+                    No linked subagent sessions were recorded.
+                  </p>
+                ) : (
+                  <p className="text-sm text-ink-muted">
+                    {subagents.unresolvedCount} linked subagent references could not be resolved to sessions.
+                  </p>
+                )
+              ) : (
+                <>
+                  <ul className="space-y-1">
+                    {subagents.rows.map((row) => (
+                      <li
+                        key={row.id}
+                        className="glass-raised flex flex-wrap items-center justify-between gap-2 p-2"
                       >
-                        {invocation.status}
-                      </span>
-                      {invocation.totalTokens !== null ? (
-                        <span>{formatTokens(invocation.totalTokens)} tokens</span>
-                      ) : null}
-                      {invocation.totalToolCalls !== null ? (
-                        <span>{formatCount(invocation.totalToolCalls)} tool calls</span>
-                      ) : null}
-                      {invocation.durationMs !== null ? (
-                        <span>{formatDuration(invocation.durationMs)}</span>
-                      ) : null}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-              {invocationsTruncated ? (
-                <p className="text-xs text-ink-muted">
-                  Showing first {formatCount(invocations.length)} of{" "}
-                  {formatCount(subagentInvocationCount)} invocations.
-                </p>
+                        <span
+                          className="min-w-0 truncate text-xs font-medium text-ink-soft"
+                          title={row.title}
+                        >
+                          {row.title}
+                        </span>
+                        <span className="text-xs text-ink-muted">
+                          {formatCount(row.requestCount)} requests ·{" "}
+                          {formatTokens(row.tokenTotal)} tokens
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                  {subagents.hiddenCount > 0 ? (
+                    <p className="text-xs text-ink-muted">{capLine}</p>
+                  ) : null}
+                  {subagents.unresolvedCount > 0 ? (
+                    <p className="text-xs text-ink-muted">
+                      {subagents.unresolvedCount} linked subagent references could not be resolved to sessions.
+                    </p>
+                  ) : null}
+                </>
+              )}
+              {invocations.length > 0 ? (
+                <div className="space-y-1 border-t border-hairline pt-2">
+                  <p className="text-xs font-semibold uppercase tracking-wide text-ink-muted">
+                    CLI subagent events
+                  </p>
+                  <p className="text-xs text-ink-muted">
+                    {formatCount(subagentInvocationCount)} subagent events
+                  </p>
+                  <ul className="space-y-1">
+                    {invocations.map((invocation) => (
+                      <li
+                        key={invocation.id}
+                        className="glass-raised flex flex-wrap items-center justify-between gap-2 p-2"
+                      >
+                        <span
+                          className="min-w-0 truncate text-xs font-medium text-ink-soft"
+                          title={invocation.displayName ?? invocation.name ?? "subagent"}
+                        >
+                          {invocation.displayName ?? invocation.name ?? "subagent"}
+                        </span>
+                        <span className="flex flex-wrap items-center gap-2 text-xs text-ink-muted">
+                          <span
+                            className="badge"
+                            data-tone={
+                              invocation.status === "failed"
+                                ? "down"
+                                : invocation.status === "completed"
+                                  ? "up"
+                                  : "accent"
+                            }
+                          >
+                            {invocation.status}
+                          </span>
+                          {invocation.totalTokens !== null ? (
+                            <span>{formatTokens(invocation.totalTokens)} tokens</span>
+                          ) : null}
+                          {invocation.totalToolCalls !== null ? (
+                            <span>{formatCount(invocation.totalToolCalls)} tool calls</span>
+                          ) : null}
+                          {invocation.durationMs !== null ? (
+                            <span>{formatDuration(invocation.durationMs)}</span>
+                          ) : null}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                  {invocationsTruncated ? (
+                    <p className="text-xs text-ink-muted">
+                      Showing first {formatCount(invocations.length)} of{" "}
+                      {formatCount(subagentInvocationCount)} subagent events.
+                    </p>
+                  ) : null}
+                </div>
               ) : null}
             </div>
           ) : null}
-        </div>
+          <SplitList
+            title="Per-agent prompt"
+            rows={summary !== null ? splits.agents : []}
+            emptyCopy="No token usage was recorded by agent."
+            renderLabel={(row) => row.key ?? "(no agent)"}
+            badges={agentBadges}
+            showSubState={summary !== null}
+          />
+        </>
       ) : null}
     </section>
   );

@@ -374,7 +374,11 @@ test("SessionTrajectory discloses every request metadata field per row (R10)", a
 
   // Full id only inside the panel; the row keeps its truncated display.
   assert.ok(source.includes('label="Request ID" value={row.id} mono'));
-  assert.ok(source.includes('label="Session ID" value={row.sessionId} mono'));
+  assert.ok(
+    source.includes(
+      'label="Session ID" value={row.sessionId} mono primary={sessionTitle}',
+    ),
+  );
   assert.ok(source.includes('className="truncate font-mono text-ink-soft" title={row.id}'));
   assert.ok(source.includes("formatDuration(row.firstProgressMs)"));
 });
@@ -511,7 +515,11 @@ test("SessionTrajectory adds the sessionId row and the mirror-labelled store (R7
   assert.ok(source.includes('import { storeLabel } from "../lib/apiTypes.ts"'));
   assert.ok(source.includes("const originStoreLabel = storeLabel(session.originStore)"));
   assert.ok(source.includes("· store {originStoreLabel}"));
-  assert.ok(source.includes('label="Session ID" value={row.sessionId} mono'));
+  assert.ok(
+    source.includes(
+      'label="Session ID" value={row.sessionId} mono primary={sessionTitle}',
+    ),
+  );
 });
 
 test("storeLabel mirrors canonical labels and omits unknown keys", () => {
@@ -614,9 +622,23 @@ test("Context usage ring renders % of input context with honest fallback (019 P1
     "utf8",
   );
 
-  assert.ok(source.includes("buildContextRing(summary, requests)"));
+  assert.ok(source.includes("buildContextRing(summary)"));
+  assert.ok(source.includes("buildContextRing(summary, session.contextTokenLimit)"));
   assert.ok(source.includes("formatContextRingPercent(ring.percent)"));
-  assert.ok(source.includes(" of ${formatTokens(ring.limit)}"));
+  assert.ok(
+    source.includes(
+      "formatContextRingPercent(ring.percent)} of ${formatTokens(ring.limit)} input context",
+    ),
+    "ring percentage line reads '% of <limit> input context' (MEDIUM-1)",
+  );
+  const percentLineIndex = source.indexOf(
+    "of ${formatTokens(ring.limit)} input context",
+  );
+  const advancedGateIndex = source.indexOf('{density === "advanced" ? (');
+  assert.ok(
+    percentLineIndex !== -1 && percentLineIndex < advancedGateIndex,
+    "the ratio line carries its limit value at Basic density (outside the advanced gate)",
+  );
   assert.ok(source.includes("over limit"));
   assert.ok(source.includes("ring.reason"));
   assert.ok(source.includes("ring.reason ?? ringPercentText"));
@@ -628,9 +650,30 @@ test("Context usage ring renders % of input context with honest fallback (019 P1
     "the input+output window is never the ring denominator",
   );
   assert.equal(
-    source.includes('label="Context limit"'),
-    false,
-    "the Context limit card label lands in Phase 5",
+    (source.match(/label="Context limit"/g) ?? []).length,
+    1,
+    "the Context limit card is added exactly once",
+  );
+  assert.ok(
+    source.includes("session.contextTokenLimit ?? summary.peakContextLimit"),
+    "Context limit shows the effective limit",
+  );
+  assert.ok(source.includes("formatTokens(contextLimitValue)"));
+  assert.ok(source.includes("ring.reason ?? NO_CONTEXT_LIMIT_REASON"));
+  assert.ok(
+    source.includes("advanced && (summary !== null || effectiveContextLimit !== null) ? ("),
+    "the Context limit grid also renders when only a native limit exists",
+  );
+  assert.ok(source.includes("(session.contextTokenLimit ?? null)"));
+  const contextGridStart = source.indexOf(
+    "advanced && (summary !== null || effectiveContextLimit !== null) ? (",
+  );
+  const contextGridEnd = source.indexOf("advanced ? (", contextGridStart);
+  const contextGrid = source.slice(contextGridStart, contextGridEnd);
+  assert.ok(contextGrid.includes("{summary !== null ? ("), "summary cards remain summary-gated");
+  assert.ok(
+    contextGrid.includes('label="Context limit"'),
+    "Context limit card sits outside the summary-only gate (MEDIUM-2)",
   );
 });
 
@@ -668,11 +711,24 @@ test("Session group row expands ranked subagent rows from payload children (019 
     "row.title",
     "row.requestCount",
     "row.tokenTotal",
-    "Show",
-    " more",
+    "Showing largest ",
+    " linked · ",
+    " unresolved",
   ]) {
     assert.ok(region.includes(needle), `missing subagent contract ${needle}`);
   }
+  assert.ok(
+    region.includes(
+      "Showing largest ${formatCount(subagents.rows.length)} of ${formatCount(subagents.linkedCount)} linked · ${formatCount(subagents.unresolvedCount)} unresolved",
+    ),
+    "cap line names linked and unresolved counts",
+  );
+  assert.ok(
+    region.includes(
+      "Showing largest ${formatCount(subagents.rows.length)} of ${formatCount(subagents.linkedCount)} linked`",
+    ),
+    "cap line omits unresolved when zero",
+  );
 
   // MEDIUM-2 branch pins: the empty sentence means 0 linked AND 0 unresolved;
   // unresolved-only gets its own note; rows + unresolved appends the note.
@@ -734,8 +790,8 @@ test("CLI session-state enrichment renders invocations and prefers the native co
 
   // Ring prefers session.contextTokenLimit while keeping the peak-limit call.
   assert.ok(panel.includes("session.contextTokenLimit === undefined"));
-  assert.ok(panel.includes("buildContextRing(summary, requests, session.contextTokenLimit)"));
-  assert.ok(panel.includes("buildContextRing(summary, requests)"));
+  assert.ok(panel.includes("buildContextRing(summary, session.contextTokenLimit)"));
+  assert.ok(panel.includes("buildContextRing(summary)"));
   assert.ok(panel.includes("session.contextTokenLimit === undefined"));
 
   // CLI invocation rows live inside the existing Session subagents region.
@@ -761,7 +817,7 @@ test("CLI session-state enrichment renders invocations and prefers the native co
     "invocation.durationMs",
     "formatDuration(invocation.durationMs)",
     "Showing first ",
-    "invocations.",
+    "subagent events.",
   ]) {
     assert.ok(region.includes(needle), `missing CLI invocation contract ${needle}`);
   }
@@ -796,7 +852,15 @@ test("Context breakdown shows only derivable dimensions at Advanced (018)", asyn
   assert.notEqual(markerStart, -1, "context breakdown marker missing");
   const gateStart = source.lastIndexOf('{density === "advanced" ? (', markerStart);
   assert.notEqual(gateStart, -1, "breakdown density gate missing before the marker");
-  const region = source.slice(gateStart);
+  const sessionSubagentsStart = source.indexOf("function SessionSubagents");
+  assert.notEqual(sessionSubagentsStart, -1, "SessionSubagents component missing");
+  const contextBreakdownStart = source.indexOf("function ContextBreakdown");
+  assert.notEqual(contextBreakdownStart, -1, "ContextBreakdown component missing");
+  const region = [
+    source.slice(gateStart, markerStart),
+    source.slice(contextBreakdownStart),
+    source.slice(sessionSubagentsStart),
+  ].join("\n");
 
   assert.ok(region.includes('density === "advanced"'));
   assert.ok(region.includes(marker));
@@ -885,7 +949,15 @@ test("Context breakdown hides token cards without usage and keeps tool/MCP visib
   assert.notEqual(markerStart, -1, "context breakdown marker missing");
   const gateStart = source.lastIndexOf('{density === "advanced" ? (', markerStart);
   assert.notEqual(gateStart, -1, "breakdown density gate missing");
-  const region = source.slice(gateStart);
+  const sessionSubagentsStart = source.indexOf("function SessionSubagents");
+  assert.notEqual(sessionSubagentsStart, -1, "SessionSubagents component missing");
+  const contextBreakdownStart = source.indexOf("function ContextBreakdown");
+  assert.notEqual(contextBreakdownStart, -1, "ContextBreakdown component missing");
+  const region = [
+    source.slice(gateStart, markerStart),
+    source.slice(contextBreakdownStart),
+    source.slice(sessionSubagentsStart),
+  ].join("\n");
 
   // Discriminating against the pre-fix shape: an early return on !usage (or a
   // null summary) before the gate would swallow the Advanced breakdown.
@@ -901,15 +973,22 @@ test("Context breakdown hides token cards without usage and keeps tool/MCP visib
   );
 
   // Owner decision 2026-12-21: when summary === null the six token-derived
-  // cards (+ Cache hit ratio), the split rows and their "No token usage…"
-  // sub-states are hidden; tool/MCP cards and per-tool/server rows stay.
+  // cards (+ Cache hit ratio + Context limit), the split rows and their
+  // "No token usage…" sub-states are hidden; tool/MCP cards and per-tool/server
+  // rows stay. Token cards live inside the Session group (SessionSubagents).
   assert.ok(region.includes("summary: ContextUsageSummary | null"));
-  const tokenGateStart = region.indexOf("{summary !== null ? (");
-  assert.notEqual(tokenGateStart, -1, "summary gate missing");
-  const toolCallsIndex = region.indexOf('label="Tool calls"');
-  assert.notEqual(toolCallsIndex, -1, "Tool calls card missing");
-  assert.ok(tokenGateStart < toolCallsIndex, "token cards must be gated on summary");
-  const tokenGatedRegion = region.slice(tokenGateStart, toolCallsIndex);
+  const sessionGroupStart = source.indexOf("function SessionSubagents");
+  assert.notEqual(sessionGroupStart, -1, "SessionSubagents sub-component missing");
+  const sessionGroup = source.slice(sessionGroupStart);
+  const tokenGateStart = sessionGroup.indexOf(
+    "advanced && (summary !== null || effectiveContextLimit !== null) ? (",
+  );
+  assert.notEqual(tokenGateStart, -1, "session token card summary gate missing");
+  const tokenGateEnd = sessionGroup.indexOf("advanced ? (", tokenGateStart);
+  assert.ok(tokenGateEnd > tokenGateStart, "token cards must sit inside the summary gate");
+  const tokenGatedRegion = sessionGroup.slice(tokenGateStart, tokenGateEnd);
+  const summaryGateStart = tokenGatedRegion.indexOf("{summary !== null ? (");
+  assert.notEqual(summaryGateStart, -1, "summary-only card gate missing");
   for (const label of [
     "Prompt",
     "Cached prompt",
@@ -924,11 +1003,25 @@ test("Context breakdown hides token cards without usage and keeps tool/MCP visib
       `token card ${label} must sit inside the summary gate`,
     );
   }
-  assert.ok(tokenGatedRegion.includes('title="Per-model prompt"') || tokenGatedRegion.includes("Per-model prompt"));
-  assert.ok(tokenGatedRegion.includes('renderLabel={(row) => row.key ?? "(no agent)"}'));
-  assert.ok(tokenGatedRegion.includes("No token usage was recorded by model."));
-  assert.ok(tokenGatedRegion.includes("No token usage was recorded by agent."));
-  const afterToolCalls = region.slice(toolCallsIndex);
+  assert.ok(
+    tokenGatedRegion.includes('label="Context limit"'),
+    "Context limit card stays available when only a native limit exists",
+  );
+
+  const breakdownStart = region.indexOf('aria-label="Context breakdown"');
+  assert.notEqual(breakdownStart, -1, "context breakdown region missing");
+  const sessionGroupFunctionStart = region.indexOf("function SessionSubagents");
+  assert.notEqual(sessionGroupFunctionStart, -1, "SessionSubagents function marker missing");
+  const breakdownRegion = region.slice(breakdownStart, sessionGroupFunctionStart);
+  const toolCallsIndex = breakdownRegion.indexOf('label="Tool calls"');
+  assert.notEqual(toolCallsIndex, -1, "Tool calls card missing");
+  const modelsRegion = breakdownRegion.slice(0, toolCallsIndex);
+  assert.ok(modelsRegion.includes("Per-model prompt"));
+  assert.ok(modelsRegion.includes("No token usage was recorded by model."));
+  assert.ok(sessionGroup.includes("Per-agent prompt"));
+  assert.ok(sessionGroup.includes('renderLabel={(row) => row.key ?? "(no agent)"}'));
+  assert.ok(sessionGroup.includes("No token usage was recorded by agent."));
+  const afterToolCalls = breakdownRegion.slice(toolCallsIndex);
   assert.ok(afterToolCalls.includes('label="MCP engagement"'));
   assert.ok(afterToolCalls.includes("toolUsage"));
   assert.ok(afterToolCalls.includes("mcpServerUsage"));
@@ -1036,9 +1129,13 @@ test("SessionContextPanel is the only session-level aggregate surface (018)", as
   assert.equal(tokenFigureRegion.includes('dataKey="promptTokens"'), false);
   assert.equal(tokenFigureRegion.includes('dataKey="cachedTokens"'), false);
 
-  // Each panel card label occurs exactly once, anchored on label="…" only
-  // (strip name= attributes must never double-count).
+  // Each panel group heading/card label occurs exactly once: card labels are
+  // attribute-anchored on label="…"; group headings are plain heading elements.
   for (const label of [
+    "Session",
+    "Subagents",
+    "Models",
+    "Tools & MCP",
     "Prompt",
     "Cached prompt",
     "Fresh prompt",
@@ -1046,13 +1143,92 @@ test("SessionContextPanel is the only session-level aggregate surface (018)", as
     "Reasoning (output)",
     "Total",
     "Cache hit ratio",
+    "Context limit",
     "Tool calls",
     "MCP engagement",
   ]) {
     const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const occurrences = panel.match(new RegExp(`label="${escaped}"`, "g")) ?? [];
-    assert.equal(occurrences.length, 1, `panel label ${label} must occur exactly once`);
+    const attributeOccurrences = panel.match(new RegExp(`label="${escaped}"`, "g")) ?? [];
+    const headingOccurrences =
+      panel.match(
+        new RegExp(`<h[1-6][^>]*>\\s*${escaped}\\s*</h[1-6]>`, "g"),
+      ) ?? [];
+    assert.equal(
+      attributeOccurrences.length + headingOccurrences.length,
+      1,
+      `panel label ${label} must occur exactly once`,
+    );
   }
+});
+
+/* ------------------------------- card 019 Phase 5: hierarchy + honest labels */
+
+test("card 019 P5: Basic/Advanced hierarchy, group headings and honest OpenCode note", async () => {
+  const source = await readFile(
+    join(WEB_ROOT, "components", "SessionContextPanel.tsx"),
+    "utf8",
+  );
+
+  // Basic density order: ring, Session group row, added-over-time strip.
+  const ringStart = source.indexOf("<svg");
+  const sessionRowStart = source.indexOf("<SessionSubagents");
+  const stripStart = source.indexOf('<figure className="context-strip">');
+  assert.notEqual(ringStart, -1, "ring marker missing");
+  assert.notEqual(sessionRowStart, -1, "Session row marker missing");
+  assert.notEqual(stripStart, -1, "strip marker missing");
+  assert.ok(ringStart < sessionRowStart, "ring must precede the Session row");
+  assert.ok(sessionRowStart < stripStart, "Session row must precede the strip");
+  assert.ok(
+    source.includes('advanced={density !== "basic"}'),
+    "the Session row is always visible; advanced adds its extra groups",
+  );
+  const advancedGate = source.indexOf('{density === "advanced" ? (');
+  assert.notEqual(advancedGate, -1, "Advanced breakdown gate missing");
+  assert.ok(stripStart < advancedGate, "Advanced breakdown sits after the strip");
+
+  // Group headings are plain heading elements, never label="…" attributes.
+  for (const heading of ["Session", "Subagents", "Models", "Tools & MCP"]) {
+    const escaped = heading.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    assert.equal(
+      source.includes(`label="${heading}"`),
+      false,
+      `${heading} must be a plain heading, not a label attribute`,
+    );
+    const headings =
+      source.match(new RegExp(`<h[1-6][^>]*>\\s*${escaped}\\s*</h[1-6]>`, "g")) ?? [];
+    assert.equal(headings.length, 1, `${heading} group heading must render exactly once`);
+  }
+
+  // Exact honest note, rendered once at the bottom of the Advanced breakdown.
+  const note =
+    "OpenCode shows file, checkpoint, shell, code-mode and setup-and-rules token categories from its own prompt assembly; Copilot storage does not expose them.";
+  assert.equal(source.split(note).length - 1, 1, "honest note must appear exactly once");
+  assert.ok(
+    source.indexOf(note) > source.lastIndexOf("mcpServerUsage"),
+    "honest note must sit at the bottom of the Advanced breakdown",
+  );
+
+  // OpenCode-only categories never render as data rows/labels.
+  for (const category of ["Files", "Checkpoint", "Code Mode", "Shell", "Setup & rules"]) {
+    assert.equal(
+      source.includes(`label="${category}"`),
+      false,
+      `${category} must not render as a data row`,
+    );
+    assert.equal(source.includes(`>${category}<`), false, `${category} must not render`);
+    assert.equal(source.includes(category), false, `${category} string must be absent`);
+  }
+
+  // CLI events stay inside the Advanced Subagents group; the Session subagents
+  // anchor moved into the frozen web-skin contract in Phase 5.
+  assert.ok(source.includes('aria-label="Session subagents"'));
+  const cliEventsIndex = source.indexOf("CLI subagent events");
+  const advancedSubagentsIndex = source.indexOf('advanced ? (');
+  assert.notEqual(cliEventsIndex, -1, "CLI subagent events section missing");
+  assert.ok(
+    advancedSubagentsIndex !== -1 && advancedSubagentsIndex < cliEventsIndex,
+    "CLI events must sit inside the Advanced Subagents group",
+  );
 });
 
 /* --------------------------------------------------- card 014 Phase 3 join */
