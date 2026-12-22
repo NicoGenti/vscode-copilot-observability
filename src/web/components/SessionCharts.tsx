@@ -54,7 +54,8 @@ export interface SessionChartsProps {
 
 export function SessionCharts({ requests }: SessionChartsProps) {
   const prefix = useId();
-  const [expanded, setExpanded] = useState(false);
+  // Card 021 qa: the Charts accordion opens by default on the Metrics tab; still collapsible via the existing toggle.
+  const [expanded, setExpanded] = useState(true);
 
   const contextSeries = useMemo(() => buildContextGrowthSeries(requests), [requests]);
   const tokenSeries = useMemo(() => buildTokenDistributionSeries(requests), [requests]);
