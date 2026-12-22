@@ -1130,7 +1130,7 @@ export function SessionTrajectory({
        * pins independent of Radix internals (card 021 P2 LOW-2).
        */}
       <TabsRoot
-        defaultValue="metrics"
+        value={activeTab}
         onValueChange={setActiveTab}
         className="space-y-4"
       >
@@ -1233,7 +1233,7 @@ export function SessionTrajectory({
           role="tabpanel"
           forceMount
           hidden={activeTab !== "context"}
-          className="focus-visible:outline-none"
+          className="space-y-4 focus-visible:outline-none"
         >
           <SessionContextPanel session={session} requests={detail.requests} metrics={metrics} density={density} children={detail.children} unresolvedChildCount={detail.unresolvedChildCount} onOpenSubagent={setTrajectoryInvocation} />
         </TabsContent>
@@ -1243,7 +1243,7 @@ export function SessionTrajectory({
           role="tabpanel"
           forceMount
           hidden={activeTab !== "trajectory"}
-          className="focus-visible:outline-none"
+          className="space-y-4 focus-visible:outline-none"
         >
           <section className="glass-panel p-4" aria-labelledby="timeline-title">
             <div className="mb-3 flex items-baseline justify-between gap-2">

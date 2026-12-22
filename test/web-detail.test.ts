@@ -1377,10 +1377,11 @@ test("card 021: session detail renders Metrics/Context/Trajectory tabs under the
   ].map((match) => (match[1] ?? "").trim());
   assert.deepEqual(labels, ["Metrics", "Context", "Trajectory"]);
 
-  // Default tab Metrics; all three panels stay mounted via forceMount and are
-  // hidden by the active-tab value, tracked in memory only (no deep-link).
+  // Card 022 QA tabled pin replacement: the session TabsRoot is CONTROLLED by
+  // `activeTab` (defaultValue removed) so "Open in Trajectory" moves the real
+  // Radix tablist, not only the panel visibility.
   assert.ok(source.includes("<TabsRoot"));
-  assert.ok(source.includes('defaultValue="metrics"'));
+  assert.ok(source.includes("value={activeTab}"));
   assert.ok(source.includes("onValueChange={setActiveTab}"));
   assert.ok(source.includes('useState<string>("metrics")'));
   assert.equal((source.match(/^\s+forceMount$/gm) ?? []).length, 3);
@@ -1754,6 +1755,57 @@ test("card 022 P3: the agent filter resets when the session changes", async () =
     ),
     "session switch clears the previous session's filter and modal",
   );
+});
+
+/* --------------------------------------------- card 022 QA smoke fixes */
+
+test("card 022 qa: session TabsRoot is controlled by activeTab", async () => {
+  const source = await sessionTrajectorySource();
+  const rootStart = source.indexOf("<TabsRoot");
+  assert.notEqual(rootStart, -1, "session TabsRoot missing");
+  const rootEnd = source.indexOf(">", rootStart);
+  assert.notEqual(rootEnd, -1, "session TabsRoot opening tag missing");
+  const rootTag = source.slice(rootStart, rootEnd);
+  assert.ok(rootTag.includes("value={activeTab}"), "TabsRoot is controlled by activeTab");
+  assert.equal(
+    rootTag.includes("defaultValue"),
+    false,
+    "no uncontrolled defaultValue on the session root",
+  );
+  assert.ok(rootTag.includes("onValueChange={setActiveTab}"));
+  assert.ok(source.includes('useState<string>("metrics")'), "initial active tab is Metrics");
+  // App owns a separate TabsRoot and stays as it was.
+  const app = await readFile(join(WEB_ROOT, "App.tsx"), "utf8");
+  assert.ok(app.includes("value={tab}"), "App keeps its own controlled TabsRoot");
+});
+
+test("card 022 qa: agent badge pills sit in a uniform aligned row", async () => {
+  const panel = await readFile(
+    join(WEB_ROOT, "components", "SessionContextPanel.tsx"),
+    "utf8",
+  );
+  assert.ok(
+    panel.includes('className="flex min-w-0 max-w-full flex-wrap items-center gap-2"'),
+    "badge row is an aligned, wrap-safe flex row",
+  );
+  assert.ok(panel.includes('className="badge shrink-0" data-tone="accent"'));
+  assert.ok(panel.includes('<span className="badge shrink-0">{`+${hiddenAgentCount}`}</span>'));
+  assert.ok(panel.includes("{agentId}"), "badge content keeps the full structural agent id");
+});
+
+test("card 022 qa: every tab panel carries an internal space-y-4 rhythm", async () => {
+  const source = await sessionTrajectorySource();
+  const panels = [...source.matchAll(/<TabsContent\b[^>]*>([\s\S]*?)<\/TabsContent>/g)];
+  assert.equal(panels.length, 3, "three tab panels");
+  for (const panel of panels) {
+    const openTag = panel[0].slice(0, panel[0].indexOf(">") + 1);
+    assert.ok(
+      openTag.includes('className="space-y-4 focus-visible:outline-none"'),
+      "each TabsContent spaces its moved sections uniformly",
+    );
+  }
+  // The outer TabsRoot keeps its own inter-element spacing (tablist ↔ panels).
+  assert.ok(source.includes('<TabsRoot\n        value={activeTab}\n        onValueChange={setActiveTab}\n        className="space-y-4"\n      >'));
 });
 
 /* --------------------------------------------- card 022 review round */

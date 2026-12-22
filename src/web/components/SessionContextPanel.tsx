@@ -485,14 +485,14 @@ function SessionSubagents({
   const hiddenAgentCount = agentIds.length - shownAgentIds.length;
   const agentBadges =
     agentIds.length > 0 ? (
-      <div className="flex flex-wrap gap-2">
+      <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
         {shownAgentIds.map((agentId) => (
-          <span key={agentId} className="badge" data-tone="accent">
+          <span key={agentId} className="badge shrink-0" data-tone="accent">
             {agentId}
           </span>
         ))}
         {hiddenAgentCount > 0 ? (
-          <span className="badge">{`+${hiddenAgentCount}`}</span>
+          <span className="badge shrink-0">{`+${hiddenAgentCount}`}</span>
         ) : null}
       </div>
     ) : null;
