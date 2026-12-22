@@ -1117,6 +1117,37 @@ test("SessionCharts renders both series with null gaps and no data fetch", async
   assert.equal(/localStorage|sessionStorage/.test(source), false);
 });
 
+test("all three Recharts y-axes tick compactly with no negative left margin (022 smoke)", async () => {
+  const charts = await readFile(
+    join(WEB_ROOT, "components", "SessionCharts.tsx"),
+    "utf8",
+  );
+  const panel = await readFile(
+    join(WEB_ROOT, "components", "SessionContextPanel.tsx"),
+    "utf8",
+  );
+
+  // Owner smoke fix (plan 022): the Context growth line, the Token
+  // distribution bars and the Prompt-per-request bars all format y ticks
+  // compactly so wide values fit the axis width.
+  assert.equal(charts.match(/tickFormatter=\{formatAxisTokens\}/g)?.length, 2);
+  assert.equal(panel.match(/tickFormatter=\{formatAxisTokens\}/g)?.length, 1);
+
+  for (const [name, source] of [
+    ["SessionCharts.tsx", charts],
+    ["SessionContextPanel.tsx", panel],
+  ] as const) {
+    assert.ok(source.includes("formatAxisTokens"), `${name} wires the compact formatter`);
+    assert.equal(source.includes("left: -18"), false, `${name} keeps no negative left margin`);
+    assert.ok(
+      source.includes("margin={{ top: 8, right: 8, bottom: 8, left: 0 }}"),
+      `${name} pins the left margin at 0`,
+    );
+    // Exact values stay in tools/summaries via formatTokens.
+    assert.ok(source.includes("formatTokens("), `${name} keeps exact value formatting`);
+  }
+});
+
 test("SessionTrajectory hosts the Phase 6 panels without logging the digest", async () => {
   const source = await readFile(
     join(WEB_ROOT, "components", "SessionTrajectory.tsx"),

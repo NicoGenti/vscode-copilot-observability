@@ -26,6 +26,32 @@ export function formatCount(value: number | null | undefined): string {
   return NUMBER_FORMAT.format(Math.round(value));
 }
 
+/**
+ * Compact, locale-independent tick label for narrow chart axes ("950", "12k",
+ * "120k", "1.2M"). Owner smoke fix (plan 022): the y-axes cannot fit grouped
+ * 5-6 digit values, so ticks shorten while tooltips and aria summaries keep the
+ * exact `formatTokens` strings.
+ *
+ * Pinned: plain rounded integer below 1 000; thousands/millions carry at most
+ * one decimal with a trailing ".0" trimmed; 999 950k promotes to "1M" rather
+ * than reading "1000k". Absent/non-finite values render an em dash like the
+ * other formatters.
+ */
+export function formatAxisTokens(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return EM_DASH;
+  const sign = value < 0 ? "-" : "";
+  const whole = Math.round(Math.abs(value));
+  if (whole < 1000) return `${sign}${whole}`;
+  const thousands = Math.round(whole / 100) / 10;
+  if (thousands < 1000) return `${sign}${trimTrailingZero(thousands)}k`;
+  const millions = Math.round(whole / 100_000) / 10;
+  return `${sign}${trimTrailingZero(millions)}M`;
+}
+
+function trimTrailingZero(value: number): string {
+  return Number.isInteger(value) ? String(value) : value.toFixed(1);
+}
+
 const AVERAGE_NUMBER_FORMAT = new Intl.NumberFormat("en-US", {
   minimumFractionDigits: 1,
   maximumFractionDigits: 1,

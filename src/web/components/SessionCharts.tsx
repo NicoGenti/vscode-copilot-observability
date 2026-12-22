@@ -22,7 +22,7 @@ import {
   type ContextGrowthPoint,
   type TokenDistributionPoint,
 } from "../lib/chart-data.ts";
-import { formatTokens } from "../lib/format.ts";
+import { formatAxisTokens, formatTokens } from "../lib/format.ts";
 
 const TOOLTIP_STYLE: CSSProperties = {
   backgroundColor: "var(--glass-chart-tooltip-bg)",
@@ -120,7 +120,7 @@ export function SessionCharts({ requests }: SessionChartsProps) {
                     <ResponsiveContainer width="100%" height="100%">
                       <LineChart
                         data={contextSeries}
-                        margin={{ top: 8, right: 8, bottom: 8, left: -18 }}
+                        margin={{ top: 8, right: 8, bottom: 8, left: 0 }}
                       >
                         <CartesianGrid stroke={GRID_STROKE} vertical={false} />
                         <XAxis
@@ -136,6 +136,7 @@ export function SessionCharts({ requests }: SessionChartsProps) {
                           tickLine={false}
                           axisLine={false}
                           width={46}
+                          tickFormatter={formatAxisTokens}
                         />
                         <Tooltip
                           contentStyle={TOOLTIP_STYLE}
@@ -176,7 +177,7 @@ export function SessionCharts({ requests }: SessionChartsProps) {
                     <ResponsiveContainer width="100%" height="100%">
                       <BarChart
                         data={tokenSeries}
-                        margin={{ top: 8, right: 8, bottom: 8, left: -18 }}
+                        margin={{ top: 8, right: 8, bottom: 8, left: 0 }}
                       >
                         <CartesianGrid stroke={GRID_STROKE} vertical={false} />
                         <XAxis
@@ -192,6 +193,7 @@ export function SessionCharts({ requests }: SessionChartsProps) {
                           tickLine={false}
                           axisLine={false}
                           width={46}
+                          tickFormatter={formatAxisTokens}
                         />
                         <Tooltip
                           contentStyle={TOOLTIP_STYLE}

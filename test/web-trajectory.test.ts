@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 
 import type { RedactedRequest, SessionMetrics, TokenUsage } from "../src/web/lib/apiTypes.ts";
 import {
+  formatAxisTokens,
   formatCount,
   formatDuration,
   formatTokens,
@@ -87,6 +88,23 @@ test("formatTokens groups locale digits and hides absent counters", () => {
   assert.equal(formatTokens(null), "—");
   assert.equal(formatTokens(undefined), "—");
   assert.equal(formatTokens(Number.NaN), "—");
+});
+
+test("formatAxisTokens renders compact deterministic y-axis ticks (022 smoke)", () => {
+  assert.equal(formatAxisTokens(0), "0");
+  assert.equal(formatAxisTokens(950), "950");
+  assert.equal(formatAxisTokens(1_000), "1k");
+  assert.equal(formatAxisTokens(12_000), "12k");
+  assert.equal(formatAxisTokens(120_000), "120k");
+  assert.equal(formatAxisTokens(1_200_000), "1.2M");
+  assert.equal(formatAxisTokens(1_500_000), "1.5M");
+  // Trailing ".0" is trimmed; rounding never leaves a "1000k" tick.
+  assert.equal(formatAxisTokens(2_000_000), "2M");
+  assert.equal(formatAxisTokens(999_950), "1M");
+  // Absent/non-finite ticks fall back to an em dash like the other formatters.
+  assert.equal(formatAxisTokens(null), "—");
+  assert.equal(formatAxisTokens(undefined), "—");
+  assert.equal(formatAxisTokens(Number.NaN), "—");
 });
 
 test("formatCount never renders NaN", () => {

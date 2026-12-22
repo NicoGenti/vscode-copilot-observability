@@ -30,7 +30,13 @@ import {
   type ContextSplitRow,
   type ContextUsageSummary,
 } from "../lib/chart-data.ts";
-import { formatCount, formatDuration, formatTokens, shortModel } from "../lib/format.ts";
+import {
+  formatAxisTokens,
+  formatCount,
+  formatDuration,
+  formatTokens,
+  shortModel,
+} from "../lib/format.ts";
 import { formatPercent } from "../lib/overview.ts";
 import type { DetailDensity } from "../lib/sessions.ts";
 import { sessionCacheRatio } from "../lib/trajectory.ts";
@@ -227,7 +233,7 @@ function ContextUsageBody({
               <ResponsiveContainer width="100%" height="100%">
                 <BarChart
                   data={series}
-                  margin={{ top: 8, right: 8, bottom: 8, left: -18 }}
+                  margin={{ top: 8, right: 8, bottom: 8, left: 0 }}
                 >
                   <CartesianGrid stroke={GRID_STROKE} vertical={false} />
                   <XAxis
@@ -243,6 +249,7 @@ function ContextUsageBody({
                     tickLine={false}
                     axisLine={false}
                     width={46}
+                    tickFormatter={formatAxisTokens}
                   />
                   <Tooltip
                     contentStyle={TOOLTIP_STYLE}
