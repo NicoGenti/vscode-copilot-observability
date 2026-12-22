@@ -128,7 +128,17 @@ function TrajectoryItem({
   const iso = timestampIso(row.timestamp);
   const detailsId = useId();
   const [open, setOpen] = useState(false);
+  // Card 020 Phase 1: render the Details content once on first open, then keep
+  // it mounted (hidden when collapsed) so the lazy `full=1` fetch happens only
+  // for opened requests and cached bodies survive collapse/re-expand.
+  const [everOpened, setEverOpened] = useState(false);
   const usage = row.usage;
+
+  function toggleOpen(): void {
+    const next = !open;
+    setOpen(next);
+    if (next) setEverOpened(true);
+  }
 
   return (
     <li className="timeline-item pb-4">
@@ -154,7 +164,7 @@ function TrajectoryItem({
             data-size="sm"
             aria-expanded={open}
             aria-controls={detailsId}
-            onClick={() => setOpen((value) => !value)}
+            onClick={toggleOpen}
           >
             <span aria-hidden="true">{open ? "▾" : "▸"}</span>
             Details
@@ -192,12 +202,13 @@ function TrajectoryItem({
             </div>
           ) : null}
         </dl>
-        {open ? (
+        {everOpened ? (
           <div
             id={detailsId}
             role="region"
             aria-label={`Request ${row.index} details`}
             className="mt-3 border-t border-hairline pt-3"
+            hidden={!open}
           >
             <dl className="grid grid-cols-1 gap-x-4 gap-y-2 text-xs sm:grid-cols-2 lg:grid-cols-3">
               <DetailField label="Request ID" value={row.id} mono />

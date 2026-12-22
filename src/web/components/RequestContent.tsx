@@ -355,6 +355,9 @@ function StepRow({
 
   return (
     <li className="glass-raised space-y-2 p-2.5">
+      <p className="text-xs font-medium text-ink-soft">
+        {stepPartLabel(index, step.role)}
+      </p>
       <details>
         <summary className={SUMMARY_CLASS}>
           <span className="badge" data-tone={isTool ? undefined : "accent"}>
@@ -372,12 +375,13 @@ function StepRow({
         </summary>
         <div className="mt-2 space-y-2">
           {step.text !== null ? (
-            <TextBlock
+            <RequestPartText
               client={client}
               sessionId={sessionId}
               requestId={requestId}
               preview={step.text}
-              label={isTool ? "Result" : "Text"}
+              page={{ part: "step", index }}
+              isMessage={!isTool}
               mono={isTool}
             />
           ) : (
@@ -552,7 +556,9 @@ function RoundBlock({
 
   return (
     <li className="glass-raised space-y-2 p-2.5">
-      <p className="text-xs font-medium text-ink-soft">Round {round.index + 1}</p>
+      <p className="text-xs font-medium text-ink-soft">
+        {roundPartLabel(round.index)}
+      </p>
       {empty ? <p className="text-xs text-ink-muted">(empty)</p> : null}
       {round.response !== null ? (
         <TextBlock
@@ -603,7 +609,7 @@ function ResponseEntry({
   sessionId,
   requestId,
 }: ContentRequestProps & { entry: ContentResponseEntryPreview }) {
-  const treatment = classifyResponseEntry(entry);
+  const treatment = responsePartTreatment(entry);
   const heading = entry.kind === null ? "Response" : entry.kind;
   const valueBlock = (
     <TextBlock
@@ -621,7 +627,7 @@ function ResponseEntry({
     return (
       <li>
         <details className={TECHNICAL_ROW_CLASS}>
-          <summary className={SUMMARY_CLASS}>Sub-agent turn · {heading}</summary>
+          <summary className={SUMMARY_CLASS}>{responsePartLabel(entry)}</summary>
           <div className="mt-2 space-y-2">
             {entry.invocationMessage !== null ? (
               <TextBlock
@@ -629,7 +635,7 @@ function ResponseEntry({
                 sessionId={sessionId}
                 requestId={requestId}
                 preview={entry.invocationMessage}
-                label="Invocation"
+                label={invocationPartLabel(entry.index)}
                 page={{ part: "invocation", index: entry.index }}
               />
             ) : null}
@@ -644,7 +650,8 @@ function ResponseEntry({
     return (
       <li className="glass-raised space-y-2 p-2.5">
         <p className="text-xs font-medium text-ink-soft">
-          Tool <span className="font-mono">{entry.toolId ?? "unnamed"}</span>
+          {responsePartLabel(entry)} · Tool{" "}
+          <span className="font-mono">{entry.toolId ?? "unnamed"}</span>
         </p>
         {entry.invocationMessage !== null ? (
           <TextBlock
@@ -652,7 +659,7 @@ function ResponseEntry({
             sessionId={sessionId}
             requestId={requestId}
             preview={entry.invocationMessage}
-            label="Invocation"
+            label={invocationPartLabel(entry.index)}
             page={{ part: "invocation", index: entry.index }}
           />
         ) : null}
@@ -666,7 +673,8 @@ function ResponseEntry({
       <li>
         <details className={TECHNICAL_ROW_CLASS}>
           <summary className={SUMMARY_CLASS}>{heading} · technical</summary>
-          <div className="mt-2">
+          <div className="mt-2 space-y-1">
+            <p className="text-xs text-ink-muted">{responsePartLabel(entry)}</p>
             <TextBlock
               client={client}
               sessionId={sessionId}
@@ -685,6 +693,7 @@ function ResponseEntry({
 
   return (
     <li className="glass-raised space-y-1 p-2.5">
+      <p className="text-xs font-medium text-ink-soft">{responsePartLabel(entry)}</p>
       <TextBlock
         client={client}
         sessionId={sessionId}
@@ -704,10 +713,11 @@ export interface RequestContentSectionProps extends ContentRequestProps {
 }
 
 /**
- * The per-request content section: virtual-turn steps, prompt, response entries
- * (reasoning, tool and technical carriers included) and tool-call rounds. Inert
- * text only. A step-bearing turn renders the step list instead of the empty
- * state even when every legacy carrier is empty (card 015 SC1).
+ * The per-request content section: prompt → steps → response entries
+ * (reasoning, tool and technical carriers included) → tool-call rounds
+ * (card 020 Phase 1 order). Inert text only. Message carriers fetch their full
+ * body through the shared `RequestPartText` viewer (`autoFull` / `full=1`);
+ * tool/result carriers keep bounded previews and paging. No filter exists.
  */
 export function RequestContentSection({
   client,
@@ -716,7 +726,15 @@ export function RequestContentSection({
   content,
   show,
 }: RequestContentSectionProps) {
-  if (!show) return null;
+  if (!show) {
+    return (
+      <section aria-label="Request content" className="mt-3 border-t border-hairline pt-3">
+        <p className="text-xs text-ink-muted">
+          Content display is off. Enable it in Settings to inspect raw context.
+        </p>
+      </section>
+    );
+  }
 
   if (content === null) {
     return (
@@ -746,6 +764,45 @@ export function RequestContentSection({
         <h4 className="text-xs font-semibold text-ink">Session content</h4>
         <span className="text-xs text-ink-muted">your own data · shown locally</span>
       </div>
+
+      {emptyPrompt && !emptySteps ? null : (
+      <div className="space-y-1">
+        <p className="text-xs font-semibold text-ink">Prompt</p>
+        {content.promptText !== null ? (
+          <RequestPartText
+            client={client}
+            sessionId={sessionId}
+            requestId={requestId}
+            preview={content.promptText}
+            page={{ part: "prompt", index: 0 }}
+            isMessage
+          />
+        ) : emptyPrompt ? (
+          <p className="text-sm text-ink-muted">(no text)</p>
+        ) : (
+          <>
+            {content.promptPartsTruncated ? (
+              <p className="text-xs text-ink-muted">
+                {entriesCountLabel(content.promptPartCount, true, "parts")}
+              </p>
+            ) : null}
+            <ul className="space-y-1">
+              {content.promptParts.map((part, position) => (
+                <li key={position} className="border border-hairline px-2 py-1.5">
+                  <span className="badge">{part.kind ?? "text"}</span>
+                  <pre className="mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-words font-mono text-xs text-ink-soft">
+                    {technicalTextOrPlaceholder(part.text)}
+                  </pre>
+                  {part.text !== null && part.text.truncated ? (
+                    <p className="mt-1 text-xs text-ink-muted">truncated</p>
+                  ) : null}
+                </li>
+              ))}
+            </ul>
+          </>
+        )}
+      </div>
+      )}
 
       {emptySteps ? null : (
         <div className="space-y-2">
@@ -780,45 +837,6 @@ export function RequestContentSection({
             />
           ) : null}
         </div>
-      )}
-
-      {emptyPrompt && !emptySteps ? null : (
-      <div className="space-y-1">
-        <p className="text-xs font-semibold text-ink">Prompt</p>
-        {content.promptText !== null ? (
-          <TextBlock
-            client={client}
-            sessionId={sessionId}
-            requestId={requestId}
-            preview={content.promptText}
-            label="Prompt"
-            page={{ part: "prompt", index: 0 }}
-          />
-        ) : emptyPrompt ? (
-          <p className="text-sm text-ink-muted">(no text)</p>
-        ) : (
-          <>
-            {content.promptPartsTruncated ? (
-              <p className="text-xs text-ink-muted">
-                {entriesCountLabel(content.promptPartCount, true, "parts")}
-              </p>
-            ) : null}
-            <ul className="space-y-1">
-              {content.promptParts.map((part, position) => (
-                <li key={position} className="border border-hairline px-2 py-1.5">
-                  <span className="badge">{part.kind ?? "text"}</span>
-                  <pre className="mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-words font-mono text-xs text-ink-soft">
-                    {technicalTextOrPlaceholder(part.text)}
-                  </pre>
-                  {part.text !== null && part.text.truncated ? (
-                    <p className="mt-1 text-xs text-ink-muted">truncated</p>
-                  ) : null}
-                </li>
-              ))}
-            </ul>
-          </>
-        )}
-      </div>
       )}
 
       {emptyEntries && !emptySteps ? null : (
@@ -878,4 +896,74 @@ export function RequestContentSection({
       )}
     </section>
   );
+}
+
+/**
+ * Shared per-request part viewer call (card 020 Phase 1): the single
+ * full-message carrier site (`autoFull`, `full=1`) plus `pageFromStart` for
+ * flattened tool/round carriers. The single paging state machine stays
+ * `TextBlock`; no duplicate fetch logic, no filter, labels structural.
+ */
+function RequestPartText({
+  client,
+  sessionId,
+  requestId,
+  preview,
+  page,
+  isMessage,
+  label,
+  mono = false,
+  emptyLabel = "(no text)",
+}: ContentRequestProps & {
+  preview: ContentTextPreview | null;
+  page: { part: ContentPagingPart; index: number };
+  isMessage: boolean;
+  label?: string;
+  mono?: boolean;
+  emptyLabel?: string;
+}) {
+  const { part, index } = page;
+  return (
+    <TextBlock
+      client={client}
+      sessionId={sessionId}
+      requestId={requestId}
+      preview={preview}
+      label={
+        label ??
+        (part === "prompt" ? "Full message" : isMessage ? "Full step" : "Preview")
+      }
+      mono={mono}
+      emptyLabel={emptyLabel}
+      page={{
+        part,
+        index,
+        ...(isMessage ? { full: true } : {}),
+      }}
+      autoFull={isMessage}
+      pageFromStart={part === "round" || (part === "step" && !isMessage)}
+    />
+  );
+}
+
+/** Shared response-carrier classification (card 020 Phase 1 lift). */
+function responsePartTreatment(entry: ContentResponseEntryPreview) {
+  return classifyResponseEntry(entry);
+}
+
+/** Structural part labels carried over from the dialog (card 020 Phase 1). */
+function stepPartLabel(index: number, role: string): string {
+  return `Step ${index + 1} · ${role}`;
+}
+
+function responsePartLabel(entry: ContentResponseEntryPreview): string {
+  return `Response ${entry.index + 1} · ${entry.kind ?? "text"}${entry.fromSubAgent ? " · sub-agent" : ""}`;
+}
+
+function invocationPartLabel(index: number): string {
+  return `Invocation ${index + 1}`;
+}
+
+function roundPartLabel(index: number): string {
+  return `Round ${index + 1}`;
 }

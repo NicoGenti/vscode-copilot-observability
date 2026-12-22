@@ -1082,7 +1082,7 @@ test("SessionContextPanel is the only session-level aggregate surface (018)", as
     join(WEB_ROOT, "components", "RequestContent.tsx"),
     "utf8",
   );
-  assert.ok(requestContent.includes('label="Prompt"'));
+  assert.ok(requestContent.includes('"Full message"'));
   assert.ok(requestContent.includes('label="Reasoning"'));
 
   const regions: Array<[string, string]> = [
@@ -1278,6 +1278,70 @@ test("card 019 P6: Advanced Context split row shows CLI split and compaction mar
   assert.ok(
     region.indexOf('label="Context split"') > region.indexOf('label="Context limit"'),
     "Context split sits below Context limit in the Session group",
+  );
+});
+
+/* --------------------------------------- card 020 Phase 1 — lazy Details */
+
+test("card 020 Phase 1: TrajectoryItem lazily mounts the part viewer on first expand", async () => {
+  const trajectory = await readFile(
+    join(WEB_ROOT, "components", "SessionTrajectory.tsx"),
+    "utf8",
+  );
+  const itemStart = trajectory.indexOf("function TrajectoryItem");
+  const itemEnd = trajectory.indexOf("function ChildSessionSummary");
+  assert.notEqual(itemStart, -1, "TrajectoryItem marker missing");
+  assert.notEqual(itemEnd, -1, "ChildSessionSummary marker missing");
+  const region = trajectory.slice(itemStart, itemEnd);
+
+  // Render-once disclosure: content stays mounted after first open, hidden on
+  // collapse; aria-expanded and the existing state flag stay intact.
+  assert.ok(region.includes("useState(false)"));
+  assert.ok(region.includes("everOpened"));
+  assert.ok(region.includes("setEverOpened(true)"));
+  assert.ok(region.includes("{everOpened ? ("));
+  assert.ok(region.includes("hidden={!open}"));
+  assert.ok(region.includes("aria-expanded={open}"));
+  assert.ok(region.includes("aria-controls={detailsId}"));
+  assert.equal((region.match(/<RequestContentSection/g) ?? []).length, 1);
+  assert.ok(region.includes("content={content}"));
+  assert.ok(region.includes("show={showContent}"));
+  assert.ok(region.includes("client={client}"));
+  assert.ok(region.includes("sessionId={row.sessionId}"));
+  assert.ok(region.includes("requestId={row.id}"));
+
+  // Lazy mount: the section sits inside the everOpened branch, so no fetch can
+  // run at mount or while another request stays closed.
+  assert.ok(region.indexOf("{everOpened ? (") < region.indexOf("<RequestContentSection"));
+
+  const viewer = await readFile(join(WEB_ROOT, "components", "RequestContent.tsx"), "utf8");
+  const viewerStart = viewer.indexOf("function RequestContentSection");
+  assert.notEqual(viewerStart, -1, "RequestContentSection marker missing");
+  const viewerRegion = viewer.slice(viewerStart);
+  const order = ["Prompt", "Steps", "Response entries", "Tool-call rounds"].map((label) =>
+    viewerRegion.indexOf(`>${label}<`),
+  );
+  assert.ok(order.every((index) => index !== -1 && index >= 0));
+  assert.ok(order[0]! < order[1]! && order[1]! < order[2]! && order[2]! < order[3]!);
+  assert.equal((viewerRegion.match(/full: true/g) ?? []).length, 1);
+  assert.ok(viewerRegion.includes("autoFull={isMessage}"));
+  assert.ok(viewerRegion.includes("pageFromStart"));
+  for (const label of [
+    "Full message",
+    "Full step",
+    " · sub-agent",
+    "Step ${index + 1} · ${role}",
+    "Response ${entry.index + 1} · ${entry.kind ?? \"text\"}",
+    "Invocation ${index + 1}",
+    "Round ${index + 1}",
+  ]) {
+    assert.ok(viewerRegion.includes(label), `missing structural part label: ${label}`);
+  }
+  assert.ok(viewerRegion.includes("if (!show)"));
+  assert.ok(
+    viewerRegion.includes(
+      "Content display is off. Enable it in Settings to inspect raw context.",
+    ),
   );
 });
 

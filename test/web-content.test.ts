@@ -541,7 +541,13 @@ test("the request content section renders inert text and collapsed carriers", as
   const source = await readFile(join(WEB_ROOT, "components", "RequestContent.tsx"), "utf8");
 
   assert.ok(source.includes("RequestContentSection"));
-  assert.ok(source.includes("if (!show) return null"), "OFF must hide the section entirely");
+  assert.ok(source.includes("if (!show)"), "OFF must guard the section");
+  assert.ok(
+    source.includes(
+      "Content display is off. Enable it in Settings to inspect raw context.",
+    ),
+    "OFF renders the exact disabled sentence",
+  );
   assert.ok(source.includes("<details"), "collapsible blocks use native details");
   assert.ok(source.includes("<summary"), "details need an accessible summary");
   assert.equal(/<details[^>]*\sopen\b/.test(source), false, "sub-agent blocks start collapsed");
@@ -804,4 +810,59 @@ test("card 019 P4: the step role union includes system on both wire mirrors", as
   const roleLine = 'role: "user" | "assistant" | "tool" | "system";';
   assert.ok(server.includes(roleLine));
   assert.ok(web.includes(roleLine));
+});
+
+/* --------------------------------------- card 020 Phase 1 — part viewer */
+
+test("card 020 Phase 1: RequestContentSection renders the in-trajectory part viewer in payload order", async () => {
+  const source = await readFile(join(WEB_ROOT, "components", "RequestContent.tsx"), "utf8");
+  const start = source.indexOf("function RequestContentSection");
+  assert.notEqual(start, -1, "RequestContentSection marker missing");
+  const region = source.slice(start);
+
+  // Payload order: prompt → steps → response entries → tool-call rounds.
+  const order = ["Prompt", "Steps", "Response entries", "Tool-call rounds"].map((label) =>
+    region.indexOf(`>${label}<`),
+  );
+  for (const index of order) assert.notEqual(index, -1, "section heading missing");
+  assert.ok(order[0]! < order[1]!, "Prompt must precede Steps");
+  assert.ok(order[1]! < order[2]!, "Steps must precede Response entries");
+  assert.ok(order[2]! < order[3]!, "Response entries must precede Tool-call rounds");
+
+  // Message carriers request the full body once; flattened tool/round carriers
+  // restart paging at offset 0. No filter exists in the section.
+  assert.ok(region.includes("...(isMessage ? { full: true } : {})"));
+  assert.equal((region.match(/full: true/g) ?? []).length, 1);
+  assert.ok(region.includes("autoFull={isMessage}"));
+  assert.ok(region.includes("pageFromStart"));
+  assert.ok(region.includes("function RequestPartText"));
+  for (const label of [
+    "Full message",
+    "Full step",
+    " · sub-agent",
+    "Step ${index + 1} · ${role}",
+    "Response ${entry.index + 1} · ${entry.kind ?? \"text\"}",
+    "Invocation ${index + 1}",
+    "Round ${index + 1}",
+  ]) {
+    assert.ok(region.includes(label), `missing structural part label: ${label}`);
+  }
+  assert.equal(region.includes('"All"'), false, "no All filter");
+  assert.equal(region.includes('"System"'), false, "no System filter");
+  assert.equal(region.includes("aria-pressed"), false, "no filter toggle loop");
+  assert.equal(region.includes("FILTER_"), false, "no dialog filter state");
+
+  // Gates and honest states: exact content-off sentence + retained-nothing.
+  assert.ok(region.includes("if (!show)"));
+  assert.ok(
+    region.includes(
+      "Content display is off. Enable it in Settings to inspect raw context.",
+    ),
+  );
+  assert.ok(region.includes("No content was retained for this request."));
+
+  // DR-2: bodies only in the inert TextBlock viewer.
+  assert.equal(region.includes("dangerouslySetInnerHTML"), false);
+  assert.equal(region.includes("{part.preview.text}"), false);
+  assert.equal(region.includes("{part.preview?.text}"), false);
 });
