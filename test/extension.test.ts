@@ -1,8 +1,22 @@
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { registerHooks } from "node:module";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+
+import { startServer, type ServerOptions } from "../src/server/index.ts";
+import {
+  DASHBOARD_PANEL_OPTIONS,
+  renderDashboardHtml,
+  type DashboardHtmlOptions,
+} from "../src/extension/dashboard-html.ts";
+import {
+  createStructuralLog,
+  startDashboardSession,
+} from "../src/extension/dashboard-session.ts";
 
 /**
  * Extension manifest contract (DR-10: real repository files as fixtures, no
@@ -118,4 +132,288 @@ test("extension version is in lockstep with the root package and no second lockf
     false,
     "a single root lockfile only; extension/package-lock.json is forbidden",
   );
+});
+
+interface TempCleanup {
+  after(fn: () => Promise<void>): void;
+}
+
+async function createSyntheticSessionRoot(t: TempCleanup) {
+  const tempRoot = await mkdtemp(join(tmpdir(), "vsc-obs-extension-session-"));
+  t.after(async () => {
+    await rm(tempRoot, { recursive: true, force: true });
+  });
+  const scanRoot = join(tempRoot, "appdata", "Code", "User");
+  const uiDir = join(tempRoot, "dist-ui");
+  const tokenDir = join(tempRoot, "tokens");
+  await mkdir(scanRoot, { recursive: true });
+  await mkdir(uiDir, { recursive: true });
+  await mkdir(tokenDir, { recursive: true });
+  return { tempRoot, scanRoot, uiDir, tokenDir };
+}
+
+test("dashboard session starts the existing server on loopback with uiDir and no root", async (t) => {
+  const { scanRoot, uiDir, tokenDir } = await createSyntheticSessionRoot(t);
+  const captured: ServerOptions[] = [];
+  let tokenFilePath = "";
+  let runningToken = "";
+
+  const session = await startDashboardSession({
+    uiDir,
+    log: () => undefined,
+    start: async (options) => {
+      captured.push(options);
+      const running = await startServer({ ...options, root: scanRoot, tokenDir });
+      tokenFilePath = running.tokenFilePath;
+      runningToken = running.token;
+      return running;
+    },
+  });
+  t.after(() => session.close());
+
+  assert.equal(captured.length, 1);
+  const options = captured[0];
+  assert.ok(options !== undefined);
+  assert.deepEqual(Object.keys(options).sort(), ["host", "log", "port", "uiDir"]);
+  assert.equal(options.host, "127.0.0.1");
+  assert.equal(options.port, 0);
+  assert.equal(options.uiDir, uiDir);
+  assert.equal(typeof options.log, "function");
+  assert.equal(Object.hasOwn(options, "root"), false, "Phase 2 passes no scan root");
+  assert.equal(Object.hasOwn(options, "copilotHome"), false, "Phase 3 adds copilotHome");
+
+  assert.match(session.url, /^http:\/\/127\.0\.0\.1:(\d+)\/\?token=([0-9a-f]{64})$/);
+  const parsed = new URL(session.url);
+  assert.equal(Number(parsed.port), session.port);
+  assert.ok(session.port > 0, "ephemeral port must be reported");
+  assert.equal(parsed.searchParams.get("token"), runningToken);
+  assert.equal(
+    session.url.split("token=").length - 1,
+    1,
+    "token query parameter appears exactly once",
+  );
+  assert.ok(existsSync(tokenFilePath), "the server token file exists while running");
+
+  await session.close();
+  await session.close();
+  assert.equal(existsSync(tokenFilePath), false, "close deletes the token file once");
+  assert.equal(
+    captured[0]?.host !== undefined && captured[0].host !== "127.0.0.1",
+    false,
+    "the loopback host stays pinned",
+  );
+});
+
+test("dashboard session is single-flight, clears failed starts and reopens after close", async (t) => {
+  const { scanRoot, uiDir, tokenDir } = await createSyntheticSessionRoot(t);
+  let attempts = 0;
+  const start = (options: ServerOptions) => {
+    attempts += 1;
+    if (attempts === 1) {
+      return startServer({ ...options, host: "0.0.0.0", root: scanRoot, tokenDir });
+    }
+    return startServer({ ...options, root: scanRoot, tokenDir });
+  };
+
+  await assert.rejects(
+    startDashboardSession({ uiDir, log: () => undefined, start }),
+    /loopback/,
+  );
+  assert.equal(attempts, 1, "a failed start must reject and clear the single-flight slot");
+
+  const first = await startDashboardSession({ uiDir, log: () => undefined, start });
+  const second = await startDashboardSession({ uiDir, log: () => undefined, start });
+  assert.equal(second, first, "a second call reuses the open session");
+  assert.equal(attempts, 2, "the starter ran once for both calls");
+  await first.close();
+
+  const reopened = await startDashboardSession({ uiDir, log: () => undefined, start });
+  assert.notEqual(reopened, first, "after close the next call starts a fresh session");
+  assert.equal(attempts, 3);
+  await reopened.close();
+});
+
+test("structural log sink forwards only the loopback startup line", () => {
+  const forwarded: string[] = [];
+  const log = createStructuralLog((line) => forwarded.push(line));
+
+  log("vscode-copilot-observability listening at http://127.0.0.1:4173");
+  log(`URL: http://127.0.0.1:4173/?token=${"a".repeat(64)}`);
+  log("token file: /home/user/.vscode-copilot-observability/run.txt (fallback)");
+  log("token dir: /home/user/.vscode-copilot-observability (inside the user profile)");
+
+  assert.deepEqual(forwarded, ["vscode-copilot-observability listening at http://127.0.0.1:4173"]);
+});
+
+const HTML_OPTIONS: DashboardHtmlOptions = {
+  cspSource: "vscode-webview://test-csp",
+  nonce: "test-nonce-123",
+  origin: "http://127.0.0.1:52741",
+  loginUrl: `http://127.0.0.1:52741/?token=${"a".repeat(64)}`,
+};
+
+test("dashboard html carries a csp nonce on its style and no script surface", () => {
+  const html = renderDashboardHtml(HTML_OPTIONS);
+
+  assert.ok(html.includes(`<style nonce="${HTML_OPTIONS.nonce}">`));
+  assert.ok(html.includes(`style-src ${HTML_OPTIONS.cspSource} 'nonce-${HTML_OPTIONS.nonce}'`));
+  assert.ok(html.includes("script-src 'none'"));
+  assert.equal(/<script\b/i.test(html), false, "no script element may exist");
+  assert.equal(/\son[a-z]+\s*=/i.test(html), false, "no inline event handler attribute");
+});
+
+test("dashboard html limits frame-src to the exact loopback origin and pins the iframe login URL", () => {
+  const html = renderDashboardHtml(HTML_OPTIONS);
+
+  assert.ok(html.includes(`frame-src ${HTML_OPTIONS.origin};`));
+  assert.equal(html.includes("frame-src *"), false, "frame-src must not use a wildcard");
+  assert.ok(html.includes(`<iframe src="${HTML_OPTIONS.loginUrl}"`));
+  assert.equal(
+    html.split("<iframe").length - 1,
+    1,
+    "the shell carries exactly one iframe",
+  );
+
+  assert.throws(
+    () =>
+      renderDashboardHtml({
+        ...HTML_OPTIONS,
+        loginUrl: "http://127.0.0.1:52742/?token=abc",
+      }),
+    /origin/,
+  );
+  assert.throws(
+    () =>
+      renderDashboardHtml({
+        ...HTML_OPTIONS,
+        origin: "http://192.168.1.5:52741",
+        loginUrl: "http://192.168.1.5:52741/?token=abc",
+      }),
+    /loopback/,
+  );
+});
+
+test("dashboard html is deterministic and references no external resources", () => {
+  const first = renderDashboardHtml(HTML_OPTIONS);
+  const second = renderDashboardHtml(HTML_OPTIONS);
+
+  assert.equal(first, second);
+  assert.equal(/https:\/\//i.test(first), false, "no https reference");
+  assert.equal(/<(?:script|link|img)\b/i.test(first), false, "no external asset elements");
+});
+
+test("dashboard panel contract: options, csp-bound html and exactly-once dispose close", async () => {
+  interface FakePanel {
+    webview: { html: string; cspSource: string };
+    disposeHandlers: Array<() => void>;
+    onDidDispose(handler: () => void): { dispose(): void };
+  }
+  interface PanelCall {
+    viewType: string;
+    title: string;
+    showOptions: unknown;
+    options: unknown;
+    panel: FakePanel;
+  }
+  const calls: PanelCall[] = [];
+  const fakeVscode = {
+    ViewColumn: { Active: -1 },
+    window: {
+      createWebviewPanel(
+        viewType: string,
+        title: string,
+        showOptions: unknown,
+        options: unknown,
+      ): FakePanel {
+        const panel: FakePanel = {
+          webview: { html: "", cspSource: "vscode-webview://panel-csp" },
+          disposeHandlers: [],
+          onDidDispose(handler: () => void) {
+            panel.disposeHandlers.push(handler);
+            return { dispose: () => undefined };
+          },
+        };
+        calls.push({ viewType, title, showOptions, options, panel });
+        return panel;
+      },
+    },
+  };
+  Object.defineProperty(globalThis, "__vscodeFake", {
+    value: fakeVscode,
+    configurable: true,
+  });
+  registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === "vscode") {
+        const source =
+          "export const ViewColumn = globalThis.__vscodeFake.ViewColumn; " +
+          "export const window = globalThis.__vscodeFake.window;";
+        return {
+          url: `data:text/javascript,${encodeURIComponent(source)}`,
+          shortCircuit: true,
+        };
+      }
+      return nextResolve(specifier, context);
+    },
+  });
+
+  const { createDashboardPanel } = await import("../src/extension/dashboard-panel.ts");
+  let closeCalls = 0;
+  const session = {
+    url: `http://127.0.0.1:52741/?token=${"a".repeat(64)}`,
+    port: 52741,
+    close: async () => {
+      closeCalls += 1;
+    },
+  };
+  const nonce = "panel-nonce";
+  createDashboardPanel({ session, nonce });
+
+  assert.equal(calls.length, 1, "exactly one webview panel is created");
+  const call = calls[0];
+  assert.ok(call !== undefined);
+  assert.equal(call.viewType, "vscode-copilot-observability.dashboard");
+  assert.equal(call.title, "Copilot Observability");
+  assert.deepEqual(call.showOptions, { viewColumn: -1 });
+  assert.deepEqual(call.options, {
+    enableScripts: true,
+    enableCommandUris: false,
+    retainContextWhenHidden: true,
+  });
+  assert.deepEqual(call.options, { ...DASHBOARD_PANEL_OPTIONS });
+  assert.ok(call.panel.webview.html.includes("frame-src http://127.0.0.1:52741;"));
+  assert.ok(call.panel.webview.html.includes(`<iframe src="${session.url}"`));
+  assert.ok(call.panel.webview.html.includes(`nonce="${nonce}"`));
+
+  for (const handler of call.panel.disposeHandlers) handler();
+  for (const handler of call.panel.disposeHandlers) handler();
+  await Promise.resolve();
+  assert.equal(closeCalls, 1, "panel dispose closes the session exactly once");
+});
+
+test("the embedded server login response carries no frame-blocking headers", async (t) => {
+  const { scanRoot, uiDir, tokenDir } = await createSyntheticSessionRoot(t);
+  await writeFile(join(uiDir, "index.html"), "<!doctype html><title>test</title>\n");
+
+  const session = await startDashboardSession({
+    uiDir,
+    log: () => undefined,
+    start: (options) => startServer({ ...options, root: scanRoot, tokenDir }),
+  });
+  t.after(() => session.close());
+
+  const response = await fetch(session.url, { redirect: "manual" });
+  const csp = response.headers.get("content-security-policy");
+  assert.equal(response.status, 200);
+  assert.equal(
+    response.headers.get("x-frame-options"),
+    null,
+    "the embedded server must not send X-Frame-Options",
+  );
+  assert.equal(
+    csp === null || !/frame-ancestors/i.test(csp),
+    true,
+    `the embedded server must not send frame-ancestors (got: ${csp ?? "<none>"})`,
+  );
+  await response.text();
 });
