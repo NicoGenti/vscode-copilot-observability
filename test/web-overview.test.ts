@@ -427,6 +427,24 @@ test("ChartPager pages all three chart groups with labelled arrow buttons", asyn
   assert.ok(source.includes("No model usage recorded yet."));
 });
 
+test("all three ChartPager y-axes tick compactly with no negative left margin (022 smoke)", async () => {
+  const source = await readFile(join(WEB_ROOT, "components", "ChartPager.tsx"), "utf8");
+
+  // Owner smoke fix round 2 (plan 022): the Attività line, the Modelli bars
+  // and the Sessioni line all format y ticks compactly so wide values fit the
+  // axis width, matching the session charts fix.
+  assert.equal(source.match(/tickFormatter=\{formatAxisTokens\}/g)?.length, 3);
+  assert.ok(source.includes("formatAxisTokens"), "ChartPager wires the compact formatter");
+  assert.equal(source.includes("left: -18"), false, "ChartPager keeps no negative left margin");
+  assert.equal(
+    source.match(/margin=\{\{ top: 8, right: 8, bottom: 8, left: 0 \}\}/g)?.length,
+    3,
+    "all three chart margins pin left at 0",
+  );
+  // Exact values stay in tooltips and aria summaries via formatTokens.
+  assert.ok(source.includes("formatTokens("), "ChartPager keeps exact value formatting");
+});
+
 test("OverviewFilterBar wires presets, the multiselect and the inline banner", async () => {
   const source = await readFile(
     join(WEB_ROOT, "components", "OverviewFilterBar.tsx"),
