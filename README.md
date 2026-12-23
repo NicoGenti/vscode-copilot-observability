@@ -110,8 +110,9 @@ The extension resolves the `.copilot` home from the user profile and does not
 honour a custom `COPILOT_HOME` environment override; parity with the shipped CLI
 under that override is out of scope of card 026.
 
-The fate of the npm distribution alongside the extension (coexist or deprecate)
-is a pending owner decision and is not settled by this document.
+The VS Code extension and the npm distribution coexist: the npm package 0.1.0
+stays published and maintained alongside the extension, and the npm quickstart
+above remains supported.
 
 ## Quickstart (development)
 

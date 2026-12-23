@@ -649,7 +649,7 @@ test("dashboard session forwards root and copilotHome to the server starter", as
   await session.close();
 });
 
-test("READMEs carry the VS Code extension install section and honest pending decisions", () => {
+test("READMEs carry the VS Code extension install section, pending publisher and npm coexistence", () => {
   const rootReadme = readFileSync(join(REPO_ROOT, "README.md"), "utf8");
   const extensionReadme = readFileSync(join(EXTENSION_DIR, "README.md"), "utf8");
 
@@ -671,6 +671,13 @@ test("READMEs carry the VS Code extension install section and honest pending dec
     assert.match(readme, /redacted/i);
     assert.match(readme, /pending/i);
     assert.match(readme, /publisher/i);
+    assert.match(readme, /coexist/i);
+    assert.match(readme, /npm distribution/i);
+    assert.equal(
+      /fate of the npm distribution/i.test(readme),
+      false,
+      "the npm fate is decided (coexist), not pending",
+    );
     assert.equal(
       /marketplace\.visualstudio\.com/i.test(readme),
       false,
@@ -679,7 +686,5 @@ test("READMEs carry the VS Code extension install section and honest pending dec
   }
   assert.match(rootReadme, /dist-extension\/vscode-copilot-observability\.vsix/);
   assert.match(rootReadme, /npm run package:extension/);
-  assert.match(rootReadme, /npm distribution/i);
-  assert.match(rootReadme, /coexist/i);
-  assert.match(rootReadme, /deprecate/i);
+  assert.match(rootReadme, /stays published|maintained/i);
 });

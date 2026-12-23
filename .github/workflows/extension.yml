@@ -60,14 +60,11 @@ jobs:
       - name: Install
         run: npm ci
 
-      - name: Build the extension bundle and copied assets
-        run: npm run build:extension
+      - name: Package the .vsix (builds the bundle first; no dependencies, no prompts)
+        run: npm run package:extension
 
       - name: List the files that will be packaged (vsce ls audit)
         run: npm run audit:extension:files
-
-      - name: Package the .vsix (no dependencies, no interactive prompts)
-        run: npm run package:extension
 
       - name: Audit the packaged .vsix
         run: node --test test/extension-package.test.ts

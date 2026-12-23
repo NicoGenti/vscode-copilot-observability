@@ -221,6 +221,23 @@ test("extension workflow triggers and job graph stay build-and-audit only", () =
   assert.match(workflow, /^\s+needs:\s*check\s*$/m);
   assert.ok(workflow.includes("npm run audit:extension:files"));
   assert.ok(workflow.includes("npm run package:extension"));
+
+  assert.equal(
+    workflow.split("npm run build:extension").length - 1,
+    1,
+    "build:extension runs only in the check job; package:extension chains it",
+  );
+  const packageStart = workflow.search(/^[ ]{2}package:\s*$/m);
+  assert.ok(packageStart > 0, "the package job must exist");
+  const packageJob = workflow.slice(packageStart);
+  const packageStep = packageJob.indexOf("run: npm run package:extension");
+  const auditStep = packageJob.indexOf("run: npm run audit:extension:files");
+  const testStep = packageJob.indexOf("node --test test/extension-package.test.ts");
+  const uploadStep = packageJob.indexOf("uses: actions/upload-artifact@");
+  assert.ok(packageStep >= 0, "package job must run package:extension");
+  assert.ok(auditStep > packageStep, "vsce ls audit runs after the package build");
+  assert.ok(testStep > auditStep, "the VSIX audit runs after the file listing");
+  assert.ok(uploadStep > testStep, "the artifact uploads after the VSIX audit");
 });
 
 test("extension workflow pins actions, runs the vsce recipe and never publishes", () => {
@@ -256,4 +273,15 @@ test("extension workflow pins actions, runs the vsce recipe and never publishes"
   assert.equal(/vsce\s+publish/i.test(workflow), false, "no publish step may exist");
   assert.equal(/VSCE_PAT/.test(workflow), false, "no publish token reference may exist");
   assert.equal(/secrets\./i.test(workflow), false, "no secret reference may exist");
+
+  const rootManifest = JSON.parse(
+    readFileSync(join(REPO_ROOT, "package.json"), "utf8"),
+  ) as { scripts?: Record<string, string> };
+  const packageScript = rootManifest.scripts?.["package:extension"] ?? "";
+  for (const flag of ["--allow-missing-repository", "--skip-license", "--no-dependencies"]) {
+    assert.ok(
+      packageScript.includes(flag),
+      `package:extension script must keep the Phase 0 vsce flag ${flag}`,
+    );
+  }
 });
