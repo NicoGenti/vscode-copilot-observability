@@ -459,6 +459,52 @@ test("OverviewFilterBar wires presets, the multiselect and the inline banner", a
   assert.equal(/localStorage|sessionStorage/.test(source), false);
 });
 
+test("Overview filter panel lifts the projects dropdown above the KPI cards (stacking contract)", async () => {
+  const filterBar = await readFile(
+    join(WEB_ROOT, "components", "OverviewFilterBar.tsx"),
+    "utf8",
+  );
+  const dashboard = await readFile(join(WEB_ROOT, "components", "StatsDashboard.tsx"), "utf8");
+  const menu = await readFile(
+    join(WEB_ROOT, "components", "ProjectMultiSelect.tsx"),
+    "utf8",
+  );
+
+  // `.glass-panel` uses backdrop-filter, which establishes a stacking context:
+  // without a positioned positive z-index on the filter panel, that context is
+  // painted in DOM order and the later KPI cards cover the overflowing menu.
+  const sectionTag =
+    /<section[^>]*aria-label="Metrics filters"[^>]*>/.exec(filterBar)?.[0] ?? "";
+  assert.ok(sectionTag.includes("glass-panel"), "the filter panel keeps the glass surface");
+  assert.ok(/\brelative\b/.test(sectionTag), "the filter panel is positioned for z-index");
+  const zMatch = /\bz-(\d+)\b/.exec(sectionTag);
+  assert.ok(zMatch !== null, "the filter panel carries a positive z-index layer");
+  const zValue = Number(zMatch[1]);
+  assert.ok(
+    zValue >= 30,
+    `the filter panel z-index (${zValue}) must paint above the later KPI cards`,
+  );
+
+  const menuTag =
+    /<div[^>]*id=\{`\$\{idPrefix\}-panel`\}[^>]*>/.exec(menu)?.[0] ?? "";
+  assert.ok(
+    menuTag.includes("absolute") && menuTag.includes("z-20"),
+    "the dropdown menu keeps its own layer inside the lifted filter panel",
+  );
+
+  const filterIndex = dashboard.indexOf("<OverviewFilterBar");
+  const kpiIndex = dashboard.indexOf('aria-label="Key performance indicators"');
+  assert.ok(filterIndex >= 0 && kpiIndex > filterIndex, "KPI cards follow the filter bar in DOM order");
+  const kpiSectionStart = dashboard.lastIndexOf("<section", kpiIndex);
+  const kpiSectionEnd = dashboard.indexOf("</section>", kpiIndex);
+  assert.ok(kpiSectionStart >= 0 && kpiSectionEnd > kpiSectionStart);
+  assert.equal(
+    /\bz-\d+\b|\brelative\b/.test(dashboard.slice(kpiSectionStart, kpiSectionEnd)),
+    false,
+    "the KPI cards stay unpositioned, so the lifted filter panel paints above them",
+  );
+});
+
 test("CustomRangeDialog validates with the pure helper before submitting", async () => {
   const source = await readFile(
     join(WEB_ROOT, "components", "CustomRangeDialog.tsx"),
