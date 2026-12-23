@@ -1,14 +1,21 @@
 import { useEffect, useId, useMemo, useState, type FormEvent } from "react";
+import {
+  Content as TabsContent,
+  List as TabsList,
+  Root as TabsRoot,
+  Trigger as TabsTrigger,
+} from "@radix-ui/react-tabs";
 
 import type { ApiClient } from "../lib/api.ts";
 import type {
-  ContentPreview,
+  ContentPreviewWithSteps,
   DigestResponse,
   GuardrailBudget,
   GuardrailRow,
   GuardrailsResponse,
   RecommendationRow,
   RedactedSession,
+  RedactedSubagentInvocation,
   SessionDetail,
 } from "../lib/apiTypes.ts";
 import { storeLabel } from "../lib/apiTypes.ts";
@@ -19,10 +26,8 @@ import {
   formatTimestamp,
   formatTokens,
   formatVote,
-  shortModel,
   timestampIso,
 } from "../lib/format.ts";
-import { formatPercent } from "../lib/overview.ts";
 import { getSettings } from "../lib/settings.ts";
 import {
   createDetailDensityPreferenceStore,
@@ -30,26 +35,24 @@ import {
 } from "../lib/sessions.ts";
 import {
   buildTrajectory,
+  filterRequestsByAgent,
   formatRequestCache,
   formatThroughput,
-  modelTokenBreakdown,
   requestCacheRatio,
   requestThroughput,
-  requestTokenBreakdown,
-  requestTokenSum,
-  sessionCacheRatio,
   sessionFirstRequestAt,
   sessionLastRequestAt,
   sessionP90ElapsedMs,
   sessionP90WaitMs,
   summarizeVotes,
   trajectoryIsScrollable,
-  type ModelTokenBreakdownItem,
   type TrajectoryRow,
 } from "../lib/trajectory.ts";
 import { ExportBar } from "./ExportBar.tsx";
 import { RequestContentSection } from "./RequestContent.tsx";
 import { SessionCharts } from "./SessionCharts.tsx";
+import { SessionContextPanel } from "./SessionContextPanel.tsx";
+import { SubagentTrajectoryDialog } from "./SubagentTrajectoryDialog.tsx";
 import { Toast } from "./Toast.tsx";
 
 interface DetailState {
@@ -68,42 +71,40 @@ function VoteBadge({ vote }: { vote: number | null }) {
   );
 }
 
-/**
- * One KPI-style card for the Advanced token distribution (R8). `value` is
- * token-formatted; `text` carries an already-formatted non-token readout
- * (e.g. the Cache hit ratio percentage) and wins when present.
- */
-function TokenMetricCard({
-  label,
-  value,
-  text,
-}: {
-  label: string;
-  value?: number | null;
-  text?: string;
-}) {
-  return (
-    <div className="glass-raised p-3">
-      <p className="text-xs uppercase tracking-wide text-ink-muted">{label}</p>
-      <p className="mt-1 text-xl font-semibold text-ink">{text ?? formatTokens(value)}</p>
-    </div>
-  );
-}
-
 /** One labelled metadata field inside the request disclosure panel. */
 function DetailField({
   label,
   value,
   mono = false,
+  primary,
 }: {
   label: string;
   value: string;
   mono?: boolean;
+  primary?: string;
 }) {
   return (
     <div className="min-w-0">
       <dt className="text-ink-muted">{label}</dt>
-      <dd className={mono ? "break-all font-mono text-ink-soft" : "text-ink-soft"}>{value}</dd>
+      {primary !== undefined ? (
+        <dd className="text-ink-soft">
+          <span className="block truncate font-medium text-ink" title={primary}>
+            {primary}
+          </span>
+          <span
+            className={
+              mono
+                ? "block break-all font-mono text-xs text-ink-muted"
+                : "block text-xs text-ink-muted"
+            }
+            title={value}
+          >
+            {value}
+          </span>
+        </dd>
+      ) : (
+        <dd className={mono ? "break-all font-mono text-ink-soft" : "text-ink-soft"}>{value}</dd>
+      )}
     </div>
   );
 }
@@ -117,19 +118,35 @@ function DetailField({
  */
 function TrajectoryItem({
   row,
+  sessionTitle,
   client,
   content,
   showContent,
+  toolCallCount,
+  mcpServerCount,
 }: {
   row: TrajectoryRow;
+  sessionTitle: string;
   client: ApiClient;
-  content: ContentPreview | null;
+  content: ContentPreviewWithSteps | null;
   showContent: boolean;
+  toolCallCount: number;
+  mcpServerCount: number;
 }) {
   const iso = timestampIso(row.timestamp);
   const detailsId = useId();
   const [open, setOpen] = useState(false);
+  // Card 020 Phase 1: render the Details content once on first open, then keep
+  // it mounted (hidden when collapsed) so the lazy `full=1` fetch happens only
+  // for opened requests and cached bodies survive collapse/re-expand.
+  const [everOpened, setEverOpened] = useState(false);
   const usage = row.usage;
+
+  function toggleOpen(): void {
+    const next = !open;
+    setOpen(next);
+    if (next) setEverOpened(true);
+  }
 
   return (
     <li className="timeline-item pb-4">
@@ -155,7 +172,7 @@ function TrajectoryItem({
             data-size="sm"
             aria-expanded={open}
             aria-controls={detailsId}
-            onClick={() => setOpen((value) => !value)}
+            onClick={toggleOpen}
           >
             <span aria-hidden="true">{open ? "▾" : "▸"}</span>
             Details
@@ -180,17 +197,30 @@ function TrajectoryItem({
               {row.id}
             </dd>
           </div>
+          {toolCallCount > 0 ? (
+            <div>
+              <dt className="text-ink-muted">Tool calls</dt>
+              <dd className="text-ink-soft">{formatCount(toolCallCount)}</dd>
+            </div>
+          ) : null}
+          {mcpServerCount > 0 ? (
+            <div>
+              <dt className="text-ink-muted">MCP servers</dt>
+              <dd className="text-ink-soft">{formatCount(mcpServerCount)}</dd>
+            </div>
+          ) : null}
         </dl>
-        {open ? (
+        {everOpened ? (
           <div
             id={detailsId}
             role="region"
             aria-label={`Request ${row.index} details`}
             className="mt-3 border-t border-hairline pt-3"
+            hidden={!open}
           >
             <dl className="grid grid-cols-1 gap-x-4 gap-y-2 text-xs sm:grid-cols-2 lg:grid-cols-3">
               <DetailField label="Request ID" value={row.id} mono />
-              <DetailField label="Session ID" value={row.sessionId} mono />
+              <DetailField label="Session ID" value={row.sessionId} mono primary={sessionTitle} />
               <DetailField label="Timestamp" value={formatTimestamp(row.timestamp)} />
               <DetailField label="Model" value={row.modelId || "—"} />
               <DetailField
@@ -277,6 +307,81 @@ function ChildSessionSummary({
       </button>
     </li>
   );
+}
+
+export interface TrajectoryListProps {
+  rows: readonly TrajectoryRow[];
+  sessionTitle: string;
+  client: ApiClient;
+  contentByRequest: ReadonlyMap<string, ContentPreviewWithSteps | null>;
+  showContent: boolean;
+  toolCountByRequest: ReadonlyMap<string, number>;
+  mcpServerCountByRequest: ReadonlyMap<string, number>;
+  /** Empty-list sentence; the Trajectory tab keeps the default copy. */
+  emptyCopy?: string;
+}
+
+/**
+ * Card 022 P2: reusable trajectory list shared by the in-tab Trajectory view
+ * and the subagent modal. Callers hand over already-built rows plus the loaded
+ * detail's per-request maps (nothing here fetches); the R9 cap (>6 rows scroll)
+ * and the 020 render-once disclosure inside each `TrajectoryItem` are kept
+ * untouched.
+ */
+export function TrajectoryList({
+  rows,
+  sessionTitle,
+  client,
+  contentByRequest,
+  showContent,
+  toolCountByRequest,
+  mcpServerCountByRequest,
+  emptyCopy = "No requests recorded for this session.",
+}: TrajectoryListProps) {
+  const trajectoryScrollable = trajectoryIsScrollable(rows.length);
+  if (rows.length === 0) {
+    return <p className="text-sm text-ink-muted">{emptyCopy}</p>;
+  }
+  return (
+    <div
+      className={trajectoryScrollable ? "trajectory-region" : undefined}
+      role={trajectoryScrollable ? "region" : undefined}
+      aria-label={trajectoryScrollable ? "Session trajectory" : undefined}
+      tabIndex={trajectoryScrollable ? 0 : undefined}
+    >
+      <ol className="mt-1">
+        {rows.map((row) => (
+          // Card 022 review: key by the request identity, never by the filtered
+          // position, so per-row render-once state survives agent filtering.
+          <TrajectoryItem
+            key={row.id}
+            row={row}
+            sessionTitle={sessionTitle}
+            client={client}
+            content={contentByRequest.get(row.id) ?? null}
+            showContent={showContent}
+            toolCallCount={toolCountByRequest.get(row.id) ?? 0}
+            mcpServerCount={mcpServerCountByRequest.get(row.id) ?? 0}
+          />
+        ))}
+      </ol>
+    </div>
+  );
+}
+
+/** Display label for one subagent event row: never a structural id (DR-2). */
+function subagentLabel(invocation: RedactedSubagentInvocation | null): string {
+  if (invocation === null) return "subagent";
+  const display = invocation.displayName?.trim() ?? "";
+  if (display.length > 0) return display;
+  const name = invocation.name?.trim() ?? "";
+  return name.length > 0 ? name : "subagent";
+}
+
+/** Card 022 P3: in-tab per-agent filter state; the label is display-only (DR-2). */
+interface TrajectoryAgentFilter {
+  agentId: string | null;
+  label: string;
 }
 
 /* ------------------------------------------------------------ recommendations */
@@ -814,6 +919,19 @@ export function SessionTrajectory({
   const [density, setDensity] = useState<DetailDensity>(() => densityStore.read());
   const [reloadKey, setReloadKey] = useState(0);
   const [childrenOpen, setChildrenOpen] = useState(false);
+  const [activeTab, setActiveTab] = useState<string>("metrics");
+  // Card 022 P2: the CLI subagent row whose trajectory modal is open, if any.
+  const [trajectoryInvocation, setTrajectoryInvocation] =
+    useState<RedactedSubagentInvocation | null>(null);
+  // Card 022 P3: in-tab per-agent filter (Trajectory tab only).
+  const [agentFilter, setAgentFilter] = useState<TrajectoryAgentFilter | null>(null);
+
+  // A session switch must never leak the previous session's agent filter (or
+  // its open modal) into the next session.
+  useEffect(() => {
+    setAgentFilter(null);
+    setTrajectoryInvocation(null);
+  }, [sessionId]);
   const [state, setState] = useState<DetailState>({
     status: "loading",
     detail: null,
@@ -838,19 +956,44 @@ export function SessionTrajectory({
 
   const detail = state.detail;
   const rows = useMemo(() => buildTrajectory(detail?.requests ?? []), [detail]);
+  // Card 022 P2: the modal reuses the loaded detail — only requests whose
+  // `agentId` equals the event's structural agent id; no fetch, no refetch.
+  const modalRequests = useMemo(
+    () => filterRequestsByAgent(detail?.requests ?? [], trajectoryInvocation?.agentId ?? null),
+    [detail, trajectoryInvocation],
+  );
+  const modalRows = useMemo(() => buildTrajectory(modalRequests), [modalRequests]);
+  // Card 022 P3: the in-tab list reuses the same agent join as the modal; with
+  // no filter it is the unfiltered `rows` unchanged.
+  const displayedRows = useMemo(
+    () =>
+      agentFilter === null
+        ? rows
+        : buildTrajectory(filterRequestsByAgent(detail?.requests ?? [], agentFilter.agentId)),
+    [agentFilter, rows, detail],
+  );
   const contentByRequest = useMemo(() => {
-    const map = new Map<string, ContentPreview | null>();
+    const map = new Map<string, ContentPreviewWithSteps | null>();
     for (const request of detail?.requests ?? []) {
       map.set(request.id, request.content ?? null);
     }
     return map;
   }, [detail]);
+  const toolCountByRequest = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const request of detail?.requests ?? []) {
+      map.set(request.id, request.toolCallCount ?? 0);
+    }
+    return map;
+  }, [detail]);
+  const mcpServerCountByRequest = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const request of detail?.requests ?? []) {
+      map.set(request.id, request.mcpServerCount ?? request.mcpServerIds?.length ?? 0);
+    }
+    return map;
+  }, [detail]);
   const votes = useMemo(() => summarizeVotes(detail?.requests ?? []), [detail]);
-  const tokens = useMemo(() => requestTokenSum(detail?.requests ?? []), [detail]);
-  const tokenBreakdown = useMemo(
-    () => requestTokenBreakdown(detail?.requests ?? []),
-    [detail],
-  );
   const firstAt = useMemo(
     () => sessionFirstRequestAt(detail?.metrics, detail?.requests ?? []),
     [detail],
@@ -865,10 +1008,6 @@ export function SessionTrajectory({
   );
   const p90Wait = useMemo(
     () => sessionP90WaitMs(detail?.metrics, detail?.requests ?? []),
-    [detail],
-  );
-  const modelBreakdown = useMemo(
-    () => modelTokenBreakdown(detail?.requests ?? []),
     [detail],
   );
 
@@ -913,7 +1052,6 @@ export function SessionTrajectory({
   const childrenPanelId = `${childrenPrefix}-children-panel`;
   const childrenTitleId = `${childrenPrefix}-children-title`;
   const advanced = density === "advanced";
-  const trajectoryScrollable = trajectoryIsScrollable(rows.length);
 
   function changeDensity(next: DetailDensity): void {
     setDensity(next);
@@ -940,6 +1078,17 @@ export function SessionTrajectory({
           <p className="font-mono text-xs text-ink-muted">
             session {session.id} · workspace {session.workspaceHash}
             {originStoreLabel !== null ? <> · store {originStoreLabel}</> : null}
+            {session.sessionType !== null && session.sessionType !== undefined ? (
+              <>
+                {" "}
+                · type {session.sessionType}
+                {session.sessionTypeSource === "derived"
+                  ? " (derived)"
+                  : session.sessionTypeSource === "stored"
+                    ? " (stored)"
+                    : ""}
+              </>
+            ) : null}
           </p>
         </div>
         <div className="flex flex-wrap items-center justify-end gap-2">
@@ -967,105 +1116,175 @@ export function SessionTrajectory({
         </div>
       </div>
 
-      {advanced ? (
-        <section
-          aria-label="Session summary"
-          className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5"
+      {/*
+       * Card 021 P2 + QA fix: the detail view is split into three in-memory
+       * tabs under the always-rendered header (Back, title, project/session
+       * line, density chip, Export bar). All three panels use forceMount so the
+       * 020 render-once state and cached bodies survive tab switches; `hidden`
+       * keeps the inactive panels hidden while their state stays mounted.
+       * Panels sit in visual/tab order Metrics → Context → Trajectory; the
+       * Metrics charts mount only while Metrics is active so Recharts never
+       * measures a hidden 0x0 container. Auxiliary sections live in their tabs:
+       * Diagnostics in Metrics; Child sessions, Recommendations, Guardrails and
+       * Review digest in Trajectory. Explicit role attributes keep the skin
+       * pins independent of Radix internals (card 021 P2 LOW-2).
+       */}
+      <TabsRoot
+        value={activeTab}
+        onValueChange={setActiveTab}
+        className="space-y-4"
+      >
+        <TabsList
+          role="tablist"
+          aria-label="Session sections"
+          className="glass-panel inline-flex max-w-full flex-wrap gap-1 p-1"
         >
-          <div className="glass-raised p-3">
-            <p className="text-xs uppercase tracking-wide text-ink-muted">Requests</p>
-            <p className="mt-1 text-xl font-semibold text-ink">{formatCount(session.requestCount)}</p>
-          </div>
-          <div className="glass-raised p-3">
-            <p className="text-xs uppercase tracking-wide text-ink-muted">Active days</p>
-            <p className="mt-1 text-xl font-semibold text-ink">{formatCount(metrics?.activeDays ?? 0)}</p>
-          </div>
-          <div className="glass-raised p-3">
-            <p className="text-xs uppercase tracking-wide text-ink-muted">Tokens</p>
-            <p className="mt-1 text-xl font-semibold text-ink">
-              {formatTokens(metrics?.usage?.totalTokens ?? (session.hasTokenUsage ? tokens : null))}
-            </p>
-          </div>
-          <div className="glass-raised p-3">
-            <p className="text-xs uppercase tracking-wide text-ink-muted">Median</p>
-            <p className="mt-1 text-xl font-semibold text-ink">
-              {formatDuration(metrics?.timing.totalElapsed.medianMs)}
-            </p>
-          </div>
-          <div className="glass-raised p-3">
-            <p className="text-xs uppercase tracking-wide text-ink-muted">Votes</p>
-            <p className="mt-1 text-xl font-semibold text-ink">
-              {votes.up}↑ {votes.down}↓
-            </p>
-          </div>
-          <div className="glass-raised p-3">
-            <p className="text-xs uppercase tracking-wide text-ink-muted">First request</p>
-            <p className="mt-1 text-xl font-semibold text-ink">{formatTimestamp(firstAt)}</p>
-          </div>
-          <div className="glass-raised p-3">
-            <p className="text-xs uppercase tracking-wide text-ink-muted">Last request</p>
-            <p className="mt-1 text-xl font-semibold text-ink">{formatTimestamp(lastAt)}</p>
-          </div>
-          <div className="glass-raised p-3">
-            <p className="text-xs uppercase tracking-wide text-ink-muted">p90 elapsed</p>
-            <p className="mt-1 text-xl font-semibold text-ink">{formatDuration(p90Elapsed)}</p>
-          </div>
-          <div className="glass-raised p-3">
-            <p className="text-xs uppercase tracking-wide text-ink-muted">p90 wait</p>
-            <p className="mt-1 text-xl font-semibold text-ink">{formatDuration(p90Wait)}</p>
-          </div>
+          <TabsTrigger value="metrics" className="tabs-trigger">
+            Metrics
+          </TabsTrigger>
+          <TabsTrigger value="context" className="tabs-trigger">
+            Context
+          </TabsTrigger>
+          <TabsTrigger value="trajectory" className="tabs-trigger">
+            Trajectory
+          </TabsTrigger>
+        </TabsList>
+
+        <TabsContent
+          value="metrics"
+          role="tabpanel"
+          forceMount
+          hidden={activeTab !== "metrics"}
+          className="space-y-4 focus-visible:outline-none"
+        >
+          {advanced ? (
+            <section
+              aria-label="Session summary"
+              className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4"
+            >
+              <div className="metric-card">
+                <p className="text-xs uppercase tracking-wide text-ink-muted">Requests</p>
+                <p className="mt-1 text-xl font-semibold text-ink">{formatCount(session.requestCount)}</p>
+              </div>
+              <div className="metric-card">
+                <p className="text-xs uppercase tracking-wide text-ink-muted">Active days</p>
+                <p className="mt-1 text-xl font-semibold text-ink">{formatCount(metrics?.activeDays ?? 0)}</p>
+              </div>
+              <div className="metric-card">
+                <p className="text-xs uppercase tracking-wide text-ink-muted">Median</p>
+                <p className="mt-1 text-xl font-semibold text-ink">
+                  {formatDuration(metrics?.timing.totalElapsed.medianMs)}
+                </p>
+              </div>
+              <div className="metric-card">
+                <p className="text-xs uppercase tracking-wide text-ink-muted">Votes</p>
+                <p className="mt-1 text-xl font-semibold text-ink">
+                  {votes.up}↑ {votes.down}↓
+                </p>
+              </div>
+              <div className="metric-card">
+                <p className="text-xs uppercase tracking-wide text-ink-muted">First request</p>
+                <p className="mt-1 text-xl font-semibold text-ink">{formatTimestamp(firstAt)}</p>
+              </div>
+              <div className="metric-card">
+                <p className="text-xs uppercase tracking-wide text-ink-muted">Last request</p>
+                <p className="mt-1 text-xl font-semibold text-ink">{formatTimestamp(lastAt)}</p>
+              </div>
+              <div className="metric-card">
+                <p className="text-xs uppercase tracking-wide text-ink-muted">p90 elapsed</p>
+                <p className="mt-1 text-xl font-semibold text-ink">{formatDuration(p90Elapsed)}</p>
+              </div>
+              <div className="metric-card">
+                <p className="text-xs uppercase tracking-wide text-ink-muted">p90 wait</p>
+                <p className="mt-1 text-xl font-semibold text-ink">{formatDuration(p90Wait)}</p>
+              </div>
+            </section>
+          ) : null}
+
+          {activeTab === "metrics" ? (
+            <SessionCharts requests={detail.requests} />
+          ) : null}
+
+          {diagnostics.length > 0 ? (
+        <section className="glass-panel p-4" aria-labelledby="diagnostics-title">
+          <h3 id="diagnostics-title" className="text-sm font-semibold text-ink">
+            Diagnostics ({diagnostics.length})
+          </h3>
+          <ul className="mt-2 space-y-1 text-xs text-ink-soft">
+            {diagnostics.map((diagnostic, index) => (
+              <li key={`${diagnostic.code}-${diagnostic.file}-${diagnostic.line ?? 0}-${index}`}>
+                <span className="badge" data-tone="accent">
+                  {diagnostic.code}
+                </span>{" "}
+                <span className="font-mono text-ink-muted">{diagnostic.file}</span>
+                {diagnostic.line !== undefined ? (
+                  <span className="text-ink-muted">:{diagnostic.line}</span>
+                ) : null}{" "}
+                — {diagnostic.message}
+              </li>
+            ))}
+          </ul>
         </section>
       ) : null}
+        </TabsContent>
 
-      {advanced ? (
-        <section aria-label="Token distribution">
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
-            <TokenMetricCard label="Prompt" value={tokenBreakdown.promptTokens} />
-            <TokenMetricCard label="Output" value={tokenBreakdown.outputTokens} />
-            <TokenMetricCard label="Cached" value={tokenBreakdown.cachedTokens} />
-            <TokenMetricCard
-              label="Cache hit ratio"
-              text={formatPercent(sessionCacheRatio(metrics?.usage ?? null))}
+        <TabsContent
+          value="context"
+          role="tabpanel"
+          forceMount
+          hidden={activeTab !== "context"}
+          className="space-y-4 focus-visible:outline-none"
+        >
+          <SessionContextPanel session={session} requests={detail.requests} metrics={metrics} density={density} children={detail.children} unresolvedChildCount={detail.unresolvedChildCount} onOpenSubagent={setTrajectoryInvocation} />
+        </TabsContent>
+
+        <TabsContent
+          value="trajectory"
+          role="tabpanel"
+          forceMount
+          hidden={activeTab !== "trajectory"}
+          className="space-y-4 focus-visible:outline-none"
+        >
+          <section className="glass-panel p-4" aria-labelledby="timeline-title">
+            <div className="mb-3 flex items-baseline justify-between gap-2">
+              <h3 id="timeline-title" className="text-sm font-semibold text-ink">
+                Trajectory
+              </h3>
+              <span className="text-xs text-ink-muted">
+                {displayedRows.length} requests · chronological
+              </span>
+            </div>
+            {agentFilter !== null ? (
+              <div className="mb-3 flex flex-wrap items-center gap-2 text-xs text-ink-muted">
+                <span className="badge" data-tone="accent">
+                  Agent filter: {agentFilter.label}
+                </span>
+                <button
+                  type="button"
+                  className="glass-button"
+                  data-size="sm"
+                  aria-label="Clear agent filter"
+                  onClick={() => setAgentFilter(null)}
+                >
+                  Clear
+                </button>
+              </div>
+            ) : null}
+            <TrajectoryList
+              rows={displayedRows}
+              sessionTitle={session.title}
+              client={client}
+              contentByRequest={contentByRequest}
+              showContent={showContent}
+              toolCountByRequest={toolCountByRequest}
+              mcpServerCountByRequest={mcpServerCountByRequest}
+              emptyCopy={
+                agentFilter === null ? undefined : "No recorded requests match this subagent."
+              }
             />
-            <TokenMetricCard label="Reasoning" value={tokenBreakdown.reasoningTokens} />
-            <TokenMetricCard label="Total" value={tokenBreakdown.totalTokens} />
-          </div>
-          <div className="mt-3">
-            <p className="text-xs uppercase tracking-wide text-ink-muted">Per-model tokens</p>
-            {modelBreakdown.length === 0 ? (
-              <p className="mt-1 text-sm text-ink-muted">No token usage was recorded by model.</p>
-            ) : (
-              <ul className="mt-1 space-y-1">
-                {modelBreakdown.map((item: ModelTokenBreakdownItem) => (
-                  <li
-                    key={item.modelId}
-                    className="glass-raised p-2"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-xs font-medium text-ink-soft">{shortModel(item.modelId)}</span>
-                      <span className="text-xs text-ink-muted">
-                        {formatTokens(item.promptTokens)} prompt ·{" "}
-                        {formatTokens(item.outputTokens)} output ·{" "}
-                        {formatTokens(item.totalTokens)} total
-                      </span>
-                    </div>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
-        </section>
-      ) : null}
+          </section>
 
-      <div className="flex flex-wrap gap-2 text-xs text-ink-muted">
-        <span className="badge">Created {formatTimestamp(session.createdAt)}</span>
-        <span className="badge">Last activity {formatTimestamp(session.lastActivityAt)}</span>
-        {session.modelIds.length > 0 ? (
-          <span className="badge">Models {session.modelIds.map(shortModel).join(", ")}</span>
-        ) : null}
-      </div>
-
-      {hasChildren ? (
+          {hasChildren ? (
         <section className="glass-panel overflow-hidden" aria-labelledby={childrenTitleId}>
           <button
             type="button"
@@ -1114,78 +1333,68 @@ export function SessionTrajectory({
         </section>
       ) : null}
 
-      <SessionCharts requests={detail.requests} />
-
-      <RecommendationsPanel
+          <RecommendationsPanel
         key={`recommendations-${session.id}-${reloadKey}`}
         client={client}
         sessionId={session.id}
       />
 
-      <GuardrailsPanel
+          <GuardrailsPanel
         key={`guardrails-${session.id}-${reloadKey}`}
         client={client}
         sessionId={session.id}
       />
 
-      <DigestPanel
+          <DigestPanel
         key={`digest-${session.id}-${reloadKey}`}
         client={client}
         sessionId={session.id}
       />
+        </TabsContent>
+      </TabsRoot>
 
-      {diagnostics.length > 0 ? (
-        <section className="glass-panel p-4" aria-labelledby="diagnostics-title">
-          <h3 id="diagnostics-title" className="text-sm font-semibold text-ink">
-            Diagnostics ({diagnostics.length})
-          </h3>
-          <ul className="mt-2 space-y-1 text-xs text-ink-soft">
-            {diagnostics.map((diagnostic, index) => (
-              <li key={`${diagnostic.code}-${diagnostic.file}-${diagnostic.line ?? 0}-${index}`}>
-                <span className="badge" data-tone="accent">
-                  {diagnostic.code}
-                </span>{" "}
-                <span className="font-mono text-ink-muted">{diagnostic.file}</span>
-                {diagnostic.line !== undefined ? (
-                  <span className="text-ink-muted">:{diagnostic.line}</span>
-                ) : null}{" "}
-                — {diagnostic.message}
-              </li>
-            ))}
-          </ul>
-        </section>
-      ) : null}
+      <div className="flex flex-wrap gap-2 text-xs text-ink-muted">
+        <span className="badge">Created {formatTimestamp(session.createdAt)}</span>
+        <span className="badge">Last activity {formatTimestamp(session.lastActivityAt)}</span>
+      </div>
 
-      <section className="glass-panel p-4" aria-labelledby="timeline-title">
-        <div className="mb-3 flex items-baseline justify-between gap-2">
-          <h3 id="timeline-title" className="text-sm font-semibold text-ink">
-            Trajectory
-          </h3>
-          <span className="text-xs text-ink-muted">{rows.length} requests · chronological</span>
-        </div>
-        {rows.length === 0 ? (
-          <p className="text-sm text-ink-muted">No requests recorded for this session.</p>
+      <SubagentTrajectoryDialog
+        open={trajectoryInvocation !== null}
+        onOpenChange={(next) => {
+          if (!next) setTrajectoryInvocation(null);
+        }}
+        label={subagentLabel(trajectoryInvocation)}
+        hasAgentAttribution={
+          trajectoryInvocation?.agentId !== null && trajectoryInvocation?.agentId !== undefined
+        }
+        onOpenTrajectory={() => {
+          setAgentFilter({
+            agentId: trajectoryInvocation?.agentId ?? null,
+            label: subagentLabel(trajectoryInvocation),
+          });
+          setActiveTab("trajectory");
+          setTrajectoryInvocation(null);
+        }}
+      >
+        {modalRows.length > 0 ? (
+          <TrajectoryList
+            rows={modalRows}
+            sessionTitle={session.title}
+            client={client}
+            contentByRequest={contentByRequest}
+            showContent={showContent}
+            toolCountByRequest={toolCountByRequest}
+            mcpServerCountByRequest={mcpServerCountByRequest}
+            emptyCopy="No requests recorded for this subagent."
+          />
         ) : (
-          <div
-            className={trajectoryScrollable ? "trajectory-region" : undefined}
-            role={trajectoryScrollable ? "region" : undefined}
-            aria-label={trajectoryScrollable ? "Session trajectory" : undefined}
-            tabIndex={trajectoryScrollable ? 0 : undefined}
-          >
-            <ol className="mt-1">
-              {rows.map((row) => (
-                <TrajectoryItem
-                  key={`${row.id}-${row.index}`}
-                  row={row}
-                  client={client}
-                  content={contentByRequest.get(row.id) ?? null}
-                  showContent={showContent}
-                />
-              ))}
-            </ol>
-          </div>
+          <p className="text-sm text-ink-muted">
+            {trajectoryInvocation?.agentId === null || trajectoryInvocation?.agentId === undefined
+              ? "This subagent event carries no agent attribution, so no requests can be matched."
+              : "No recorded requests match this subagent."}
+          </p>
         )}
-      </section>
+      </SubagentTrajectoryDialog>
     </article>
   );
 }

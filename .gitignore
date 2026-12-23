@@ -1,6 +1,10 @@
 node_modules/
 dist/
 dist-*/
+dist-extension/
+extension/dist/
+extension/dist-ui/
+*.vsix
 coverage/
 *.tsbuildinfo
 *.log

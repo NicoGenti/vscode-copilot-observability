@@ -74,6 +74,46 @@ must be set — the server fails at startup when it is unset. On other platforms
 to scan a different directory, set the `VSC_OBSERVABILITY_ROOT` environment variable
 to the absolute scan root; automatic root detection is out of scope for v1.
 
+## VS Code extension
+
+The same dashboard is also packaged as a VS Code extension
+(`vscode-copilot-observability`) contributing the command
+`vscode-copilot-observability.openDashboard` ("Copilot Observability: Open Dashboard").
+
+### Install from the VS Code Marketplace
+
+Marketplace publishing is pending the owner publisher-ID decision; the
+Marketplace listing link will be added here once the publisher ID is recorded.
+No Marketplace URL is published yet.
+
+### Install from VSIX
+
+The Extension workflow produces a `vscode-copilot-observability.vsix` artifact on
+every push and pull request. To build and package it locally:
+
+```bash
+npm run package:extension
+```
+
+Then install it from the VS Code Extensions view with "Install from VSIX…"
+(`dist-extension/vscode-copilot-observability.vsix` for the local build) and run
+"Copilot Observability: Open Dashboard" from the command palette.
+
+The extension reuses the same local server and built dashboard UI. It scans the
+running VS Code's user storage read-only (nothing is written under the VS Code
+user directory), serves the dashboard from a loopback-only listener authenticated
+by a one-time token, makes no outbound requests and collects no telemetry. Chat
+content stays local and is redacted according to the content display policy
+([`docs/content-display-policy.md`](docs/content-display-policy.md)).
+
+The extension resolves the `.copilot` home from the user profile and does not
+honour a custom `COPILOT_HOME` environment override; parity with the shipped CLI
+under that override is out of scope of card 026.
+
+The VS Code extension and the npm distribution coexist: the npm package 0.1.0
+stays published and maintained alongside the extension, and the npm quickstart
+above remains supported.
+
 ## Quickstart (development)
 
 ```bash

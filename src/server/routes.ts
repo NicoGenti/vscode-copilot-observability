@@ -53,6 +53,7 @@ import type {
   MetricsFilter,
   NormalizedScan,
   RedactedRequest,
+  RunScanOptions,
   RedactedRequestContent,
   RedactedSession,
   StoreKey,
@@ -85,6 +86,8 @@ export const CONTENT_PREVIEW_CHARS = 4_000;
 export const CONTENT_MAX_RESPONSE_ENTRIES = 50;
 export const CONTENT_PAGE_CHARS = 16_000;
 export const CONTENT_PAGE_CHARS_MAX = 64_000;
+/** Card 019 Phase 4: bounded full-body ceiling for message carriers (`full=1`). */
+export const FULL_MESSAGE_CHARS = 2_000_000;
 const UI_MOUNT = "/ui/";
 const DAY_MS = 86_400_000;
 
@@ -104,6 +107,14 @@ export interface RouteContext {
   normalized: NormalizedScan;
   /** Scan-root override used by the boot scan and every rescan. */
   scanRoot?: string;
+  /** Copilot home override used by the boot scan and every rescan. */
+  copilotHome?: string;
+  /**
+   * When true, the session cookie is emitted with `SameSite=None; Secure;
+   * Partitioned` so the dashboard can be embedded in a VS Code webview iframe.
+   * Absent/false keeps the default `SameSite=Strict` cookie.
+   */
+  embeddedSession?: boolean;
   /**
    * Rescan serialization flag (single-threaded event loop): `true` while a scan
    * is in flight, so a concurrent submission is rejected with 409 instead of
@@ -403,7 +414,10 @@ async function handleLogin(
     return;
   }
 
-  const cookie = serializeSessionCookie(context.sessionSignature);
+  const cookie = serializeSessionCookie(
+    context.sessionSignature,
+    context.embeddedSession === true,
+  );
   if (formEncoded) {
     response.writeHead(303, {
       "Set-Cookie": cookie,
@@ -681,11 +695,15 @@ async function handleRescan(context: RouteContext, response: ServerResponse): Pr
   // `finally`, so a concurrent POST is rejected with 409 rather than queued.
   context.rescanInFlight = true;
   try {
-    const next = await runScan(
-      context.scanRoot === undefined || context.scanRoot.length === 0
+    const scanOptions: RunScanOptions = {
+      ...(context.scanRoot === undefined || context.scanRoot.length === 0
         ? {}
-        : { root: context.scanRoot },
-    );
+        : { root: context.scanRoot }),
+      ...(context.copilotHome === undefined || context.copilotHome.length === 0
+        ? {}
+        : { copilotHome: context.copilotHome }),
+    };
+    const next = await runScan(scanOptions);
     // Atomic replacement: no await between the scan finishing and this
     // assignment, so every request after it observes the new snapshot whole.
     context.normalized = next;
@@ -780,8 +798,60 @@ export interface ContentPreview {
   toolCallRoundsTruncated: boolean;
 }
 
+/**
+ * One bounded preview of a virtual-turn step (card 015 Phase 3).
+ *
+ * Mirrors {@link RequestContentStep} on the wire: `id`, `role` and
+ * `toolSuccess` are structural, while every text carrier goes through
+ * {@link previewContentText} so the detail payload never carries more than
+ * `CONTENT_PREVIEW_CHARS` per carrier and the exact source size stays visible.
+ */
+export interface ContentStepPreview {
+  id: string | null;
+  role: "user" | "assistant" | "tool" | "system";
+  timestamp: number | null;
+  text: ContentTextPreview | null;
+  reasoningText: ContentTextPreview | null;
+  toolName: string | null;
+  toolArguments: ContentTextPreview | null;
+  toolSuccess: boolean | null;
+}
+
+/**
+ * Card 015 Phase 3 additive step preview.
+ *
+ * Kept as an intersection instead of new fields on {@link ContentPreview} on
+ * purpose: `ContentPreview` is pinned field-for-field against the web mirror
+ * (`test/web-content.test.ts`), and the web side is Phase 4 scope. The served
+ * `content` object is `ContentPreview & ContentStepsPreview`, so steps ride the
+ * existing `?content=1` gate without widening the card-009 interface early.
+ *
+ * `stepCount` is the EXACT count before the `CONTENT_MAX_RESPONSE_ENTRIES` cap
+ * and `stepsTruncated` is true only when the array was actually cut (DR-11
+ * honesty, mirroring entries/rounds). `usageRows` is the card-015 honesty
+ * label: the turn's metrics are a SUM over that many usage rows, so the server
+ * reports the aggregate width beside the steps.
+ */
+export interface ContentStepsPreview {
+  steps: ContentStepPreview[];
+  stepCount: number;
+  stepsTruncated: boolean;
+  usageRows: number | null;
+}
+
+/** `?content=1` content shape: the card-009 preview plus the card-015 steps. */
+export type ContentPreviewWithSteps = ContentPreview & ContentStepsPreview;
+
 /** The parts accepted by the paged content sub-route. */
 export type ContentPart = "prompt" | "response" | "invocation" | "round";
+
+/**
+ * Card 015 Phase 3: `step` pages one virtual-turn step through the SAME
+ * sub-route. Kept as an additive union for the same reason as
+ * {@link ContentPreviewWithSteps}: the card-009 `ContentPart` union stays the
+ * pinned web mirror until Phase 4 extends it.
+ */
+export type ContentPagingPart = ContentPart | "step";
 
 /**
  * One page of a single text carrier (`GET /api/sessions/:id/requests/:id/content`).
@@ -804,11 +874,16 @@ export interface RequestContentPage {
   nextOffset: number | null;
 }
 
+/** Card 015 Phase 3: one page of any carrier including a virtual-turn step. */
+export type RequestContentPageWithStep = Omit<RequestContentPage, "part"> & {
+  part: ContentPagingPart;
+};
+
 /** Detail request row without content: the default (back-compatible) shape. */
 type ContentlessRequest = Omit<RedactedRequest, "content">;
 
 /** Detail request row with a bounded preview: the `?content=1` shape. */
-type PreviewedRequest = ContentlessRequest & { content: ContentPreview | null };
+type PreviewedRequest = ContentlessRequest & { content: ContentPreviewWithSteps | null };
 
 /** One retained response entry, as mirrored by the redacted content type. */
 type ContentEntry = RedactedRequestContent["responseEntries"][number];
@@ -831,6 +906,27 @@ function withoutContent(request: RedactedRequest): ContentlessRequest {
     waitMs: request.waitMs,
     usage: request.usage,
     vote: request.vote,
+    // Card 017 Phase 1: additive structural field carried on the gate-off row
+    // too; `content` stays omitted above.
+    agentId: request.agentId ?? null,
+    // Card 017 Phase 2: structural tool surface rides the gate-off row too.
+    toolCallRoundCount: request.toolCallRoundCount ?? 0,
+    toolCallCount: request.toolCallCount ?? 0,
+    toolInvocationCount: request.toolInvocationCount ?? 0,
+    toolIds: request.toolIds ?? [],
+    toolIdCount: request.toolIdCount ?? request.toolIds?.length ?? 0,
+    toolIdsTruncated: request.toolIdsTruncated ?? false,
+    // Card 017 Phase 3: MCP engagement rides the gate-off row too.
+    mcpServerIds: request.mcpServerIds ?? [],
+    mcpServerCount: request.mcpServerCount ?? request.mcpServerIds?.length ?? 0,
+    mcpServerIdsTruncated: request.mcpServerIdsTruncated ?? false,
+    serviceSessionId: request.serviceSessionId ?? null,
+    // Card 017 L1: card 015's per-model usage vector is structural and rides
+    // the gate-off detail row like `usage`; absent when the request has one model.
+    ...(request.usageByModel === undefined ? {} : { usageByModel: request.usageByModel }),
+    // Card 019 Phase 1: stored model limits are numeric and ride the gate-off
+    // detail row; omitted when the request carried none.
+    ...(request.modelLimits === undefined ? {} : { modelLimits: request.modelLimits }),
   };
 }
 
@@ -851,11 +947,14 @@ function previewContentText(value: string | null): ContentTextPreview | null {
 }
 
 /** Build the bounded preview for one request's retained content. */
-function previewRequestContent(content: RedactedRequestContent | null): ContentPreview | null {
+function previewRequestContent(
+  content: RedactedRequestContent | null,
+): ContentPreviewWithSteps | null {
   if (content === null) return null;
   const entries = content.responseEntries;
   const rounds = content.toolCallRounds;
   const parts = content.promptParts;
+  const steps = content.steps ?? [];
   return {
     promptText: previewContentText(content.promptText),
     promptParts: parts.slice(0, CONTENT_MAX_RESPONSE_ENTRIES).map((part) => ({
@@ -874,6 +973,27 @@ function previewRequestContent(content: RedactedRequestContent | null): ContentP
       .map((round, index) => previewToolRound(round, index)),
     toolCallRoundCount: rounds.length,
     toolCallRoundsTruncated: rounds.length > CONTENT_MAX_RESPONSE_ENTRIES,
+    steps: steps.slice(0, CONTENT_MAX_RESPONSE_ENTRIES).map(previewStep),
+    stepCount: steps.length,
+    stepsTruncated: steps.length > CONTENT_MAX_RESPONSE_ENTRIES,
+    usageRows: content.usageRows ?? null,
+  };
+}
+
+/** One redacted step carrier, as served inside `content`. */
+type RedactedStep = NonNullable<RedactedRequestContent["steps"]>[number];
+
+/** Project one virtual-turn step to its bounded wire preview. */
+function previewStep(step: RedactedStep): ContentStepPreview {
+  return {
+    id: step.id,
+    role: step.role,
+    timestamp: step.timestamp,
+    text: previewContentText(step.text),
+    reasoningText: previewContentText(step.reasoningText),
+    toolName: step.toolName,
+    toolArguments: previewContentText(step.toolArguments),
+    toolSuccess: step.toolSuccess,
   };
 }
 
@@ -912,12 +1032,13 @@ function previewToolRound(round: ContentRound, index: number): ContentRoundPrevi
 }
 
 /** Parse `part=`; an absent value defaults to the prompt carrier. */
-function parseContentPart(value: string | null): ContentPart | null {
+function parseContentPart(value: string | null): ContentPagingPart | null {
   if (value === null || value.length === 0) return "prompt";
   return value === "prompt" ||
     value === "response" ||
     value === "invocation" ||
-    value === "round"
+    value === "round" ||
+    value === "step"
     ? value
     : null;
 }
@@ -936,10 +1057,13 @@ function parseContentPart(value: string | null): ContentPart | null {
  * - `round`: `toolCallRounds[index]` flattened in source order — response,
  *   reasoning text, then each tool call name and JSON arguments — separated by
  *   a blank line, so the whole round stays reachable through paging.
+ * - `step`: `steps[index]` flattened the same way — body, reasoning text,
+ *   tool name and JSON arguments — so a bounded step preview never hides text
+ *   (card 015 Phase 3; same sub-route, no new endpoint).
  */
 function resolveContentCarrier(
   content: RedactedRequestContent,
-  part: ContentPart,
+  part: ContentPagingPart,
   index: number,
 ): string | null {
   switch (part) {
@@ -978,6 +1102,23 @@ function resolveContentCarrier(
         if (typeof call.arguments === "string" && call.arguments.length > 0) {
           segments.push(call.arguments);
         }
+      }
+      return segments.join("\n\n");
+    }
+    case "step": {
+      const step = content.steps?.[index];
+      if (step === undefined) return null;
+      // Flatten one step in source order (body, reasoning, tool name,
+      // arguments), mirroring the `round` contract, so every text carrier the
+      // preview caps has a real path to its full source through paging.
+      const segments: string[] = [];
+      if (step.text !== null && step.text.length > 0) segments.push(step.text);
+      if (step.reasoningText !== null && step.reasoningText.length > 0) {
+        segments.push(step.reasoningText);
+      }
+      if (step.toolName !== null && step.toolName.length > 0) segments.push(step.toolName);
+      if (step.toolArguments !== null && step.toolArguments.length > 0) {
+        segments.push(step.toolArguments);
       }
       return segments.join("\n\n");
     }
@@ -1033,16 +1174,27 @@ function handleRequestContent(
     clampInteger(url.searchParams.get("offset"), 0, 0, Number.MAX_SAFE_INTEGER),
     totalChars,
   );
-  const limit = clampInteger(
-    url.searchParams.get("limit"),
-    CONTENT_PAGE_CHARS,
-    1,
-    CONTENT_PAGE_CHARS_MAX,
-  );
+  // Card 019 Phase 4: `full=1` is honoured ONLY for message carriers
+  // (`prompt`, or a `step` whose role is user/assistant/system); every
+  // tool/result carrier keeps the existing bounded paging clamp. The flag is
+  // strict: any value other than the literal "1" is ignored.
+  const fullRequested = url.searchParams.get("full") === "1";
+  const step = part === "step" ? target.content.steps?.[index] : undefined;
+  const isMessageCarrier =
+    part === "prompt" || (part === "step" && step !== undefined && step.role !== "tool");
+  const limit =
+    fullRequested && isMessageCarrier
+      ? FULL_MESSAGE_CHARS
+      : clampInteger(
+          url.searchParams.get("limit"),
+          CONTENT_PAGE_CHARS,
+          1,
+          CONTENT_PAGE_CHARS_MAX,
+        );
   const text = source.slice(offset, offset + limit);
   const hasMore = offset + text.length < totalChars;
 
-  const body: RequestContentPage = {
+  const body: RequestContentPageWithStep = {
     sessionId,
     requestId,
     part,
@@ -1084,7 +1236,9 @@ function handleSessionDetail(
   const metrics =
     normalizedSession === undefined
       ? null
-      : computeSessionMetrics(normalizedSession, context.normalized.requests);
+      : computeSessionMetrics(normalizedSession, context.normalized.requests, {
+          withUsageBreakdown: true,
+        });
 
   // Child/parent summaries come from the same `buildViewData` payload as the
   // list, so they pass the single redaction gate (DR-3) — no ad-hoc builders.
@@ -1689,13 +1843,17 @@ function readCookie(header: string | undefined, name: string): string | null {
   return null;
 }
 
-// Register notes 22/32: no Secure flag — DR-5 keeps transport loopback-only HTTP;
-// any future non-loopback transport must add TLS plus Secure here.
-function serializeSessionCookie(signature: string): string {
+// Register notes 22/32: the default cookie has no Secure flag — DR-5 keeps
+// transport loopback-only HTTP; any future non-loopback transport must add TLS
+// plus Secure here. The narrow embedded-session opt-in sets SameSite=None;
+// Secure; Partitioned (CHIPS) so a VS Code webview iframe on trustworthy
+// loopback can authenticate; the default Strict form stays byte-identical.
+function serializeSessionCookie(signature: string, embeddedSession = false): string {
   return [
     `${SESSION_COOKIE_NAME}=${signature}`,
     "HttpOnly",
-    "SameSite=Strict",
+    embeddedSession ? "SameSite=None" : "SameSite=Strict",
+    ...(embeddedSession ? ["Secure", "Partitioned"] : []),
     "Path=/",
     `Max-Age=${SESSION_COOKIE_MAX_AGE_SECONDS}`,
   ].join("; ");

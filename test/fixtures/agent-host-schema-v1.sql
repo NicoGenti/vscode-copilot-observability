@@ -92,10 +92,10 @@ INSERT INTO sessions_v2 (session_uri, provider, start_time, external, registrati
   ('agent://copilot/44444444-4444-4444-8444-444444444444', 'copilotcli', 1731003000000, 0, 'synthetic', 'gen-1', 1, 1, 'hash-4', 1, NULL, 0, 1731003300000);
 
 INSERT INTO chats_v2 (chat_uri, owner_session_uri, chat_order, storage_resource, parent_chat, provider_data, origin, is_read, archived, inherited_turn_id, working_directories, metadata, metadata_hash, ownership_revision, metadata_revision, tombstoned, origin_session_uri) VALUES
-  ('chat://11111111/default', 'agent://copilot/11111111-1111-4111-8111-111111111111', 0, 'synthetic', NULL, NULL, 'synthetic', 1, 0, NULL, NULL, NULL, NULL, 1, 1, 0, NULL),
-  ('chat://11111111/child', 'agent://copilot/11111111-1111-4111-8111-111111111111', 1, 'synthetic', 'chat://11111111/default', NULL, 'synthetic', 1, 0, NULL, NULL, NULL, NULL, 1, 1, 0, NULL),
-  ('chat://22222222/default', 'agent://copilot/22222222-2222-4222-8222-222222222222', 0, 'synthetic', NULL, NULL, 'synthetic', 1, 0, NULL, NULL, NULL, NULL, 1, 1, 0, NULL),
-  ('chat://claude/default', 'agent://claude/33333333-3333-4333-8333-333333333333', 0, 'synthetic', NULL, NULL, 'synthetic', 1, 0, NULL, NULL, NULL, NULL, 1, 1, 0, NULL);
+  ('chat://11111111/default', 'agent://copilot/11111111-1111-4111-8111-111111111111', 0, 'synthetic', NULL, NULL, 'synthetic', 1, 0, NULL, NULL, '{"data":{"summary":"Synthetic Agent Host Title","titleSource":"agent"},"metadataVersion":1}', NULL, 1, 1, 0, NULL),
+  ('chat://11111111/child', 'agent://copilot/11111111-1111-4111-8111-111111111111', 1, 'synthetic', 'chat://11111111/default', NULL, 'synthetic', 1, 0, NULL, NULL, '{"data":{"summary":"Synthetic Tombstoned User Title","titleSource":"user"},"metadataVersion":1}', NULL, 1, 1, 1, NULL),
+  ('ahp-chat://22222222/default', 'agent://copilot/22222222-2222-4222-8222-222222222222', 0, 'synthetic', NULL, NULL, 'synthetic', 1, 0, NULL, NULL, '{"data":"{\"summary\":\"Synthetic Non-Default User Title\",\"titleSource\":\"user\"}","metadataVersion":1}', NULL, 1, 1, 0, NULL),
+  ('chat://claude/default', 'agent://claude/33333333-3333-4333-8333-333333333333', 0, 'synthetic', NULL, NULL, 'synthetic', 1, 0, NULL, NULL, '{malformed-json', NULL, 1, 1, 0, NULL);
 
 INSERT INTO session_state_values (session_uri, key, value, revision) VALUES
   ('agent://copilot/11111111-1111-4111-8111-111111111111', 'copilot.project.uri', 'file:///C:/work/synthetic-project', 1),

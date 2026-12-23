@@ -1,0 +1,9 @@
+__schemaVersion: 1
+id: 7c7c7c7c-1111-4222-8333-444444444444
+cwd: C:/work/synthetic-cli-split-project
+git_root: C:/work/synthetic-cli-split-project
+branch: synthetic-split-branch
+repository: synthetic-org/synthetic-split-repo
+client_name: synthetic-client
+created_at: 2026-02-03T10:00:00.000Z
+updated_at: 2026-02-03T10:00:12.000Z

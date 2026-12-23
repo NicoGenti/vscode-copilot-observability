@@ -5,26 +5,36 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import type {
+  ContentPagingPart as ServerContentPagingPart,
   ContentPart as ServerContentPart,
   ContentPreview as ServerContentPreview,
+  ContentPreviewWithSteps as ServerContentPreviewWithSteps,
   ContentPromptPartPreview as ServerContentPromptPartPreview,
   ContentResponseEntryPreview as ServerContentResponseEntryPreview,
   ContentRoundPreview as ServerContentRoundPreview,
+  ContentStepPreview as ServerContentStepPreview,
+  ContentStepsPreview as ServerContentStepsPreview,
   ContentTextPreview as ServerContentTextPreview,
   ContentToolCallPreview as ServerContentToolCallPreview,
   ExportContentMode as ServerExportContentMode,
   RequestContentPage as ServerRequestContentPage,
+  RequestContentPageWithStep as ServerRequestContentPageWithStep,
 } from "../src/server/routes.ts";
 import type {
+  ContentPagingPart,
   ContentPart,
   ContentPreview,
+  ContentPreviewWithSteps,
   ContentPromptPartPreview,
   ContentResponseEntryPreview,
   ContentRoundPreview,
+  ContentStepPreview,
+  ContentStepsPreview,
   ContentTextPreview,
   ContentToolCallPreview,
   ExportContent,
   RequestContentPage,
+  RequestContentPageWithStep,
 } from "../src/web/lib/apiTypes.ts";
 import {
   createApiClient,
@@ -47,14 +57,18 @@ import {
   bodyTextOrPlaceholder,
   charCountLabel,
   classifyResponseEntry,
+  contentIsEmpty,
   entriesCountLabel,
   hasPreviewText,
   isTechnicalKind,
   nextContentCursor,
+  nextStepIndex,
   prettyJsonText,
+  stepOverflowLabel,
   TECHNICAL_ENTRY_KINDS,
   technicalTextOrPlaceholder,
   truncationLabel,
+  usageRowsLabel,
 } from "../src/web/lib/content.ts";
 
 /**
@@ -111,6 +125,42 @@ function textPreview(text: string, truncated = false, totalChars = text.length):
   return { text, totalChars, truncated };
 }
 
+function stepPreview(overrides: Partial<ContentStepPreview> = {}): ContentStepPreview {
+  return {
+    id: "e0000000-0000-4000-8000-000000000001",
+    role: "user",
+    timestamp: 100,
+    text: textPreview("<synthetic step>"),
+    reasoningText: null,
+    toolName: null,
+    toolArguments: null,
+    toolSuccess: null,
+    ...overrides,
+  };
+}
+
+function previewWithSteps(
+  overrides: Partial<ContentPreviewWithSteps> = {},
+): ContentPreviewWithSteps {
+  return {
+    promptText: null,
+    promptParts: [],
+    promptPartCount: 0,
+    promptPartsTruncated: false,
+    responseEntries: [],
+    responseEntryCount: 0,
+    responseEntriesTruncated: false,
+    toolCallRounds: [],
+    toolCallRoundCount: 0,
+    toolCallRoundsTruncated: false,
+    steps: [],
+    stepCount: 0,
+    stepsTruncated: false,
+    usageRows: null,
+    ...overrides,
+  };
+}
+
 /* ------------------------------------------------- mirror drift pins (009) */
 
 // Compile-time pins: a field/type change on either side fails `tsc`. Each pair
@@ -131,6 +181,23 @@ const _webPageToServer: ServerRequestContentPage = {} as RequestContentPage;
 const _serverPageToWeb: RequestContentPage = {} as ServerRequestContentPage;
 const _webContentPartToServer: ServerContentPart = "prompt" as ContentPart;
 const _serverContentPartToWeb: ContentPart = "prompt" as ServerContentPart;
+
+// Card 015 additive step wires: the new declarations mirror the server while
+// every card-009 pinned declaration above stays byte-identical.
+const _webStepToServer: ServerContentStepPreview = {} as ContentStepPreview;
+const _serverStepToWeb: ContentStepPreview = {} as ServerContentStepPreview;
+const _webStepsToServer: ServerContentStepsPreview = {} as ContentStepsPreview;
+const _serverStepsToWeb: ContentStepsPreview = {} as ServerContentStepsPreview;
+const _webPreviewWithStepsToServer: ServerContentPreviewWithSteps =
+  {} as ContentPreviewWithSteps;
+const _serverPreviewWithStepsToWeb: ContentPreviewWithSteps =
+  {} as ServerContentPreviewWithSteps;
+const _webPagingPartToServer: ServerContentPagingPart = "step" as ContentPagingPart;
+const _serverPagingPartToWeb: ContentPagingPart = "step" as ServerContentPagingPart;
+const _webStepPageToServer: ServerRequestContentPageWithStep =
+  {} as RequestContentPageWithStep;
+const _serverStepPageToWeb: RequestContentPageWithStep =
+  {} as ServerRequestContentPageWithStep;
 
 /** Field names (and `?` optionality) of one exported interface, in order. */
 function interfaceFields(source: string, name: string): string[] {
@@ -154,6 +221,8 @@ test("the web content mirror matches every Phase 4 wire interface (drift)", asyn
     "ContentToolCallPreview",
     "ContentRoundPreview",
     "ContentPreview",
+    "ContentStepPreview",
+    "ContentStepsPreview",
     "RequestContentPage",
   ]) {
     assert.deepEqual(
@@ -171,9 +240,19 @@ test("the web content mirror matches every Phase 4 wire interface (drift)", asyn
   assert.deepEqual(partUnion(web), partUnion(server));
   assert.deepEqual(partUnion(web), ["prompt", "response", "invocation", "round"]);
 
+  // Card 015: the step union is additive; the pinned card-009 union above is
+  // unchanged, and both sides spell the alias identically.
+  const pagingAlias = /export type ContentPagingPart = ContentPart \| "step";/u;
+  assert.match(server, pagingAlias);
+  assert.match(web, pagingAlias);
+  const previewWithStepsAlias =
+    /export type ContentPreviewWithSteps = ContentPreview & ContentStepsPreview;/u;
+  assert.match(server, previewWithStepsAlias);
+  assert.match(web, previewWithStepsAlias);
+
   // The detail row's opt-in field is optional in the mirror (default payload
-  // omits it entirely).
-  assert.match(web, /content\?: ContentPreview \| null;/u);
+  // omits it entirely) and carries the card-015 steps (pin widened in Phase 4).
+  assert.match(web, /content\?: ContentPreviewWithSteps \| null;/u);
 });
 
 /* ------------------------------------------------ showContent setting (009) */
@@ -368,6 +447,63 @@ test("count, char and truncation lines are honest (DR-11)", () => {
   assert.equal(hasPreviewText(textPreview("x")), true);
 });
 
+test("card 015 step labels and the empty-state guard are honest", () => {
+  assert.equal(entriesCountLabel(1, false, "steps"), "1 step");
+  assert.equal(entriesCountLabel(63, true, "steps"), "from 63 steps");
+  assert.equal(entriesCountLabel(0, false, "steps"), "0 steps");
+
+  assert.equal(usageRowsLabel(4), "metrics: sum of 4 usage rows");
+  assert.equal(usageRowsLabel(1), "metrics: sum of 1 usage row");
+  assert.equal(usageRowsLabel(1_200), "metrics: sum of 1,200 usage rows");
+  for (const absent of [null, undefined, 0, -3, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.equal(usageRowsLabel(absent), null, "no invented aggregate width");
+  }
+
+  // A step-bearing turn must NEVER hit the "No content was retained" branch,
+  // even when every legacy card-009 carrier is empty (SC1).
+  assert.equal(contentIsEmpty(previewWithSteps()), true);
+  assert.equal(
+    contentIsEmpty(
+      previewWithSteps({
+        steps: [stepPreview()],
+        stepCount: 1,
+        usageRows: 4,
+      }),
+    ),
+    false,
+    "the step list alone makes the preview content-bearing",
+  );
+  assert.equal(
+    contentIsEmpty(previewWithSteps({ promptText: textPreview("<synthetic prompt>") })),
+    false,
+  );
+});
+
+test("card 015 overflow steps stay reachable by index past the server cap", () => {
+  assert.equal(nextStepIndex(0, 0), null);
+  assert.equal(nextStepIndex(50, 50), null, "a complete preview needs no overflow");
+  assert.equal(nextStepIndex(50, 63), 50, "the first unreachable step index");
+  assert.equal(nextStepIndex(62, 63), 62);
+  assert.equal(nextStepIndex(63, 63), null);
+  assert.equal(nextStepIndex(60, 50), null, "never page past the exact count");
+  for (const invalid of [null, undefined, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.equal(nextStepIndex(invalid, 63), null);
+    assert.equal(nextStepIndex(50, invalid), null);
+  }
+
+  assert.equal(stepOverflowLabel(50, 63), "showing first 50 of 63 steps");
+  assert.equal(stepOverflowLabel(1, 2), "showing first 1 of 2 steps");
+  assert.equal(stepOverflowLabel(50, 50), null);
+  assert.equal(stepOverflowLabel(0, 0), null);
+
+  // The sub-route URL reaches step 50+ with the existing contract (no new
+  // endpoint): part=step&index=50.
+  assert.equal(
+    requestContentPath("s1", "r1", { part: "step", index: 50, offset: 0 }),
+    "/api/sessions/s1/requests/r1/content?part=step&index=50&offset=0",
+  );
+});
+
 test("prettyJsonText pretty-prints valid JSON and falls back to inert raw text", () => {
   const parsed = prettyJsonText('{"path":"<synthetic>","count":2}');
   assert.equal(parsed.parsed, true);
@@ -405,7 +541,13 @@ test("the request content section renders inert text and collapsed carriers", as
   const source = await readFile(join(WEB_ROOT, "components", "RequestContent.tsx"), "utf8");
 
   assert.ok(source.includes("RequestContentSection"));
-  assert.ok(source.includes("if (!show) return null"), "OFF must hide the section entirely");
+  assert.ok(source.includes("if (!show)"), "OFF must guard the section");
+  assert.ok(
+    source.includes(
+      "Content display is off. Enable it in Settings to inspect raw context.",
+    ),
+    "OFF renders the exact disabled sentence",
+  );
   assert.ok(source.includes("<details"), "collapsible blocks use native details");
   assert.ok(source.includes("<summary"), "details need an accessible summary");
   assert.equal(/<details[^>]*\sopen\b/.test(source), false, "sub-agent blocks start collapsed");
@@ -437,6 +579,44 @@ test("the request content section renders inert text and collapsed carriers", as
 
   // No raw color literals: the section reuses the existing theme tokens (DR-7).
   assert.equal(/#[0-9a-fA-F]{3,8}\b|rgb\(|rgba\(|hsl\(|hsla\(/.test(source), false);
+});
+
+test("the request content section renders the card-015 step list (SC1)", async () => {
+  const source = await readFile(join(WEB_ROOT, "components", "RequestContent.tsx"), "utf8");
+
+  // Structural header: role badge, events.jsonl id, timestamp.
+  assert.ok(source.includes("StepRow"));
+  assert.ok(source.includes('<span className="badge" data-tone={isTool ? undefined : "accent"}>'));
+  assert.ok(source.includes("{step.role}"));
+  assert.ok(source.includes('{step.id ?? "'));
+  assert.ok(source.includes("formatTimestamp(step.timestamp)"));
+  assert.ok(source.includes("step.toolName"));
+  assert.ok(source.includes('step.toolSuccess === true ? "ok" : step.toolSuccess === false ? "failed" : null'));
+
+  // Expandable inert text: native details/summary (collapsed) + paged full text.
+  assert.ok(source.includes("StepFullText"));
+  assert.ok(source.includes("Load full step text"));
+  assert.ok(source.includes("Could not load the full step text."));
+  assert.ok(source.includes('part: "step"'));
+  assert.ok(source.includes("prettyJsonText(step.toolArguments.text)"));
+  assert.ok(source.includes("truncated — full text"));
+
+  // Honest counts and the SUM aggregate label; the empty state includes steps.
+  assert.ok(source.includes('entriesCountLabel(content.stepCount, content.stepsTruncated, "steps")'));
+  assert.ok(source.includes("usageRowsLabel(content.usageRows)"));
+  assert.ok(source.includes("content.steps.map((step, position) => ("));
+  assert.ok(source.includes("contentIsEmpty(content)"), "the empty state must include steps");
+  assert.ok(source.includes("const emptySteps = content.steps.length === 0 && content.stepCount === 0;"));
+  assert.ok(source.includes("StepOverflow"), "steps past the cap need a loader");
+  assert.ok(source.includes("Load more steps"));
+  assert.ok(source.includes("Could not load the remaining steps."));
+  assert.ok(source.includes("stepOverflowLabel(content.steps.length, content.stepCount)"));
+  assert.ok(source.includes("nextStepIndex("));
+
+  // Inert only: no HTML injection (the global guard also scans this file) and
+  // every disclosure starts collapsed.
+  assert.equal(source.includes("dangerouslySetInnerHTML"), false);
+  assert.equal(/<details[^>]*\sopen\b/.test(source), false);
 });
 
 test("SessionTrajectory gates the section on the persisted toggle and forwards content", async () => {
@@ -512,4 +692,155 @@ test("ExportBar carries no fixed DOM id: it mounts in the header and per session
   // checkbox is nested in its label, which provides the accessible name.
   assert.equal(/\sid=/.test(source), false, "no literal id may mount twice");
   assert.match(source, /<label[^>]*>[\s\S]*<input[\s\S]*name="includeContent"/u);
+});
+
+/* --------------------------------------- card 019 Phase 4 — raw context dialog */
+
+test("card 019 P4: requestContentPath/requestContent pass full=1 only when requested", async () => {
+  assert.equal(
+    requestContentPath("s1", "r1", { part: "prompt", full: true }),
+    "/api/sessions/s1/requests/r1/content?part=prompt&full=1",
+  );
+  assert.equal(
+    requestContentPath("s1", "r1", { part: "step", index: 0, offset: 0, full: true }),
+    "/api/sessions/s1/requests/r1/content?part=step&index=0&offset=0&full=1",
+  );
+  assert.equal(
+    requestContentPath("s1", "r1", { part: "prompt", full: false }),
+    "/api/sessions/s1/requests/r1/content?part=prompt",
+  );
+
+  const page: RequestContentPageWithStep = {
+    sessionId: "s1",
+    requestId: "r1",
+    part: "step",
+    index: 0,
+    offset: 0,
+    limit: 2_000_000,
+    text: "body",
+    totalChars: 4,
+    hasMore: false,
+    nextOffset: null,
+  };
+  const testHarness = harness(() => json(page));
+  const client = createApiClient({ fetch: testHarness.fetch, navigate: () => undefined });
+  await client.requestContent("s1", "r1", { part: "step", index: 0, full: true });
+  await client.requestContent("s1", "r1", { part: "step", index: 1 });
+  assert.equal(
+    testHarness.calls[0]?.input,
+    "/api/sessions/s1/requests/r1/content?part=step&index=0&full=1",
+  );
+  assert.equal(
+    testHarness.calls[1]?.input,
+    "/api/sessions/s1/requests/r1/content?part=step&index=1",
+  );
+});
+
+test("card 020: RequestContentSection renders the in-trajectory part viewer", async () => {
+  const source = await readFile(join(WEB_ROOT, "components", "RequestContent.tsx"), "utf8");
+  const start = source.indexOf("function RequestContentSection");
+  assert.notEqual(start, -1, "RequestContentSection marker missing");
+  const region = source.slice(start);
+
+  // Payload order: prompt → steps → response entries → tool-call rounds.
+  const order = ["Prompt", "Steps", "Response entries", "Tool-call rounds"].map((label) =>
+    region.indexOf(`>${label}<`),
+  );
+  for (const index of order) assert.notEqual(index, -1, "section heading missing");
+  assert.ok(order[0]! < order[1]!, "Prompt must precede Steps");
+  assert.ok(order[1]! < order[2]!, "Steps must precede Response entries");
+  assert.ok(order[2]! < order[3]!, "Response entries must precede Tool-call rounds");
+
+  // Message carriers request the full body once; flattened tool/round carriers
+  // restart paging at offset 0. No filter exists in the section.
+  assert.ok(region.includes("...(isMessage ? { full: true } : {})"));
+  assert.equal((region.match(/full: true/g) ?? []).length, 1);
+  assert.ok(region.includes("autoFull={isMessage}"));
+  assert.ok(region.includes("pageFromStart"));
+  assert.ok(region.includes("function RequestPartText"));
+  for (const label of [
+    "Full message",
+    "Full step",
+    " · sub-agent",
+    "Step ${index + 1} · ${role}",
+    "Response ${entry.index + 1} · ${entry.kind ?? \"text\"}",
+    "Invocation ${index + 1}",
+    "Round ${index + 1}",
+  ]) {
+    assert.ok(region.includes(label), `missing structural part label: ${label}`);
+  }
+  assert.equal(region.includes('"All"'), false, "no All filter");
+  assert.equal(region.includes('"System"'), false, "no System filter");
+  assert.equal(region.includes("aria-pressed"), false, "no filter toggle loop");
+  assert.equal(region.includes("FILTER_"), false, "no dialog filter state");
+
+  // Gates and honest states: exact content-off sentence + retained-nothing.
+  assert.ok(region.includes("if (!show)"));
+  assert.ok(
+    region.includes(
+      "Content display is off. Enable it in Settings to inspect raw context.",
+    ),
+  );
+  assert.ok(region.includes("No content was retained for this request."));
+
+  // DR-2: bodies only in the inert TextBlock viewer.
+  assert.equal(region.includes("dangerouslySetInnerHTML"), false);
+  assert.equal(region.includes("{part.preview.text}"), false);
+  assert.equal(region.includes("{part.preview?.text}"), false);
+});
+
+test("card 020: SessionTrajectory hosts no dialog and keeps one per-request content section", async () => {
+  const source = await readFile(
+    join(WEB_ROOT, "components", "SessionTrajectory.tsx"),
+    "utf8",
+  );
+  for (const forbidden of [
+    'import { RawContextDialog } from "./RawContextDialog.tsx";',
+    "Raw context",
+    "setRawContextOpen(true)",
+    "<RawContextDialog",
+    "rawContextOpen",
+    "onOpenChange={setRawContextOpen}",
+  ]) {
+    assert.equal(source.includes(forbidden), false, `dialog residue found: ${forbidden}`);
+  }
+  const itemStart = source.indexOf("function TrajectoryItem");
+  const itemEnd = source.indexOf("function ChildSessionSummary");
+  assert.notEqual(itemStart, -1, "TrajectoryItem marker missing");
+  assert.notEqual(itemEnd, -1, "ChildSessionSummary marker missing");
+  const item = source.slice(itemStart, itemEnd);
+  assert.equal((item.match(/<RequestContentSection/g) ?? []).length, 1);
+
+  // Anti-residue scan: button-shaped tokens only (a bare case-insensitive
+  // phrase scan would false-positive on the honest off sentence and comments),
+  // so a reintroduced UI trigger is caught without exempt lists.
+  const srcRoot = join(WEB_ROOT, "..");
+  const srcEntries = await readdir(srcRoot, { recursive: true });
+  for (const relative of srcEntries) {
+    if (!/\.(ts|tsx)$/.test(relative)) continue;
+    const text = await readFile(join(srcRoot, relative), "utf8");
+    assert.equal(text.includes("RawContextDialog"), false, `${relative} still names RawContextDialog`);
+    assert.equal(text.includes("rawContextOpen"), false, `${relative} still has rawContextOpen state`);
+    assert.equal(
+      />\s*Raw context\s*</.test(text),
+      false,
+      `${relative} still has a Raw context button-shaped trigger`,
+    );
+  }
+  const componentEntries = await readdir(join(WEB_ROOT, "components"));
+  let fullIssuerCount = 0;
+  for (const file of componentEntries) {
+    if (!file.endsWith(".tsx")) continue;
+    const text = await readFile(join(WEB_ROOT, "components", file), "utf8");
+    fullIssuerCount += (text.match(/full: true/g) ?? []).length;
+  }
+  assert.equal(fullIssuerCount, 1, "RequestContent is the sole full: true issuer");
+});
+
+test("card 019 P4: the step role union includes system on both wire mirrors", async () => {
+  const server = await readFile(SERVER_ROUTES_PATH, "utf8");
+  const web = await readFile(WEB_API_TYPES_PATH, "utf8");
+  const roleLine = 'role: "user" | "assistant" | "tool" | "system";';
+  assert.ok(server.includes(roleLine));
+  assert.ok(web.includes(roleLine));
 });

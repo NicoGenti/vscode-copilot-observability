@@ -88,7 +88,10 @@ export function OverviewFilterBar({ groups, filters, filterError, onChange }: Ov
   }
 
   return (
-    <section className="glass-panel p-4" aria-label="Metrics filters">
+    // `.glass-panel` (backdrop-filter) creates a stacking context; a positioned
+    // layer keeps this panel above the later KPI cards so the Projects dropdown
+    // overlays them instead of being painted underneath.
+    <section className="glass-panel relative z-30 p-4" aria-label="Metrics filters">
       <div className="flex flex-wrap items-end gap-3">
         <div>
           <label

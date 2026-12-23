@@ -1,0 +1,9 @@
+__schemaVersion: 1
+id: c7a1d2e3-4f5b-4c6d-8e9f-0a1b2c3d4e5f
+cwd: C:/work/synthetic-cli-content-project
+git_root: C:/work/synthetic-cli-content-project
+branch: synthetic-content-branch
+repository: synthetic-org/synthetic-content-repo
+client_name: synthetic-client
+created_at: 2026-02-01T10:00:00.000Z
+updated_at: 2026-02-01T10:07:00.000Z

@@ -13,9 +13,10 @@
  */
 
 import type {
+  ContentPreviewWithSteps,
   ContentResponseEntryPreview,
   ContentTextPreview,
-  RequestContentPage,
+  RequestContentPageWithStep,
 } from "./apiTypes.ts";
 import { formatCount } from "./format.ts";
 
@@ -103,7 +104,7 @@ export function truncationLabel(preview: ContentTextPreview | null): string | nu
 }
 
 /** The counted thing a count line reports. */
-export type ContentCountNoun = "entries" | "parts" | "tool calls" | "rounds";
+export type ContentCountNoun = "entries" | "parts" | "tool calls" | "rounds" | "steps";
 
 /** Singular/plural pair per counted thing (house count-line convention). */
 const COUNT_NOUNS: Record<ContentCountNoun, readonly [string, string]> = {
@@ -111,6 +112,7 @@ const COUNT_NOUNS: Record<ContentCountNoun, readonly [string, string]> = {
   parts: ["part", "parts"],
   "tool calls": ["tool call", "tool calls"],
   rounds: ["round", "rounds"],
+  steps: ["step", "steps"],
 };
 
 /**
@@ -153,6 +155,76 @@ export function hasPreviewText(preview: ContentTextPreview | null): boolean {
   return preview !== null && preview.text.length > 0;
 }
 
+/**
+ * True when a `?content=1` preview has nothing displayable at all.
+ *
+ * A virtual-turn request whose carriers are empty but whose step list is not
+ * MUST NOT render the "No content was retained" empty state (card 015 SC1), so
+ * the step array and its exact count both participate in the check. The
+ * `content === null` case is handled separately by the component: that is a
+ * turn with usage but no attached events (the honest metric-only state).
+ */
+export function contentIsEmpty(content: ContentPreviewWithSteps): boolean {
+  return (
+    content.promptText === null &&
+    content.promptParts.length === 0 &&
+    content.responseEntries.length === 0 &&
+    content.toolCallRounds.length === 0 &&
+    content.toolCallRoundCount === 0 &&
+    content.steps.length === 0 &&
+    content.stepCount === 0
+  );
+}
+
+/**
+ * Honest label for a turn whose metrics are a SUM over its usage rows (card
+ * 015): the UI never recomputes the aggregate, it only states its width. A
+ * missing or non-positive width renders nothing (no invented attribution).
+ */
+export function usageRowsLabel(usageRows: number | null | undefined): string | null {
+  if (usageRows === null || usageRows === undefined || !Number.isFinite(usageRows)) {
+    return null;
+  }
+  const rows = Math.round(usageRows);
+  if (rows <= 0) return null;
+  return rows === 1 ? "metrics: sum of 1 usage row" : `metrics: sum of ${formatCount(rows)} usage rows`;
+}
+
+/**
+ * Next step index to request when the preview carries only the first page
+ * (card 015 fix P2-4). `null` means every step is already reachable. The
+ * sub-route is char-paged per index, so the caller only advances the INDEX.
+ */
+export function nextStepIndex(
+  stepsShown: number | null | undefined,
+  stepCount: number | null | undefined,
+): number | null {
+  if (
+    stepsShown === null ||
+    stepsShown === undefined ||
+    stepCount === null ||
+    stepCount === undefined ||
+    !Number.isFinite(stepsShown) ||
+    !Number.isFinite(stepCount)
+  ) {
+    return null;
+  }
+  const shown = Math.max(0, Math.trunc(stepsShown));
+  const total = Math.max(0, Math.trunc(stepCount));
+  return shown < total ? shown : null;
+}
+
+/** Honest overflow line: `showing first 50 of 63 steps`, or `null` when complete. */
+export function stepOverflowLabel(
+  stepsShown: number | null | undefined,
+  stepCount: number | null | undefined,
+): string | null {
+  if (nextStepIndex(stepsShown, stepCount) === null) return null;
+  const shown = Math.max(0, Math.trunc(stepsShown ?? 0));
+  const total = Math.max(0, Math.trunc(stepCount ?? 0));
+  return `showing first ${formatCount(shown)} of ${formatCount(total)} steps`;
+}
+
 /* ------------------------------------------------------------------- paging */
 
 /**
@@ -163,12 +235,12 @@ export function hasPreviewText(preview: ContentTextPreview | null): boolean {
  * double-click or a re-entrant fetch) is idempotent and can never duplicate a
  * tail. A page at offset 0 starts a fresh body.
  */
-export function appendContentPage(current: string, page: RequestContentPage): string {
+export function appendContentPage(current: string, page: RequestContentPageWithStep): string {
   if (page.offset <= 0) return page.text;
   return `${current.slice(0, page.offset)}${page.text}`;
 }
 
 /** The cursor for the next page, or `null` at the end of the carrier. */
-export function nextContentCursor(page: RequestContentPage): number | null {
+export function nextContentCursor(page: RequestContentPageWithStep): number | null {
   return page.hasMore ? page.nextOffset : null;
 }

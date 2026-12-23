@@ -1,15 +1,29 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer as createHttpServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { after, before, test } from "node:test";
+import { fileURLToPath } from "node:url";
 
+import { scanVsCodeStorage } from "../src/adapter/index.ts";
+import {
+  asRedactable,
+  asRequestContent,
+  normalizeScan,
+  type NormalizedScan,
+} from "../src/core/index.ts";
 import { startServer, type RunningServer } from "../src/server/index.ts";
 import {
   CONTENT_MAX_RESPONSE_ENTRIES,
   CONTENT_PAGE_CHARS,
   CONTENT_PAGE_CHARS_MAX,
   CONTENT_PREVIEW_CHARS,
+  FULL_MESSAGE_CHARS,
+  SESSION_COOKIE_NAME,
+  createRequestHandler,
+  signSessionToken,
 } from "../src/server/routes.ts";
 
 /**
@@ -503,7 +517,7 @@ test("?content=1 returns bounded previews with exact totals and honest flags", a
 });
 
 test("the aggregate ?content=1 preview caps prompt parts and round tool calls", async () => {
-  const { body, text } = await fetchDetail("?content=1");
+  const { body } = await fetchDetail("?content=1");
   const bulk = findRequest(body, BULK_REQUEST);
   const content = bulk.content;
   assert.ok(content !== null && content !== undefined, "bulk request must carry a preview");
@@ -521,12 +535,15 @@ test("the aggregate ?content=1 preview caps prompt parts and round tool calls", 
   assert.equal(round.toolCallsTruncated, true);
 
   // Count + marker are on the wire; the hidden tail never rides the payload.
-  assert.ok(text.includes(`"promptPartCount":${BULK_PART_COUNT}`));
-  assert.ok(text.includes(`"promptPartsTruncated":true`));
-  assert.ok(text.includes(`"toolCallCount":${BULK_TOOL_CALL_COUNT}`));
-  assert.ok(text.includes(`"toolCallsTruncated":true`));
-  assert.equal(text.includes("tool_49"), true, "the last previewed call is present");
-  assert.equal(text.includes("tool_119"), false, "the capped tail is absent");
+  // Card 017 N2: scope the honesty-count assertions to the preview subtree too,
+  // so structural fields (e.g. `toolCallCount`) cannot satisfy them accidentally.
+  const previewText = JSON.stringify(content);
+  assert.ok(previewText.includes(`"promptPartCount":${BULK_PART_COUNT}`));
+  assert.ok(previewText.includes(`"promptPartsTruncated":true`));
+  assert.ok(previewText.includes(`"toolCallCount":${BULK_TOOL_CALL_COUNT}`));
+  assert.ok(previewText.includes(`"toolCallsTruncated":true`));
+  assert.equal(previewText.includes("tool_49"), true, "the last previewed call is present");
+  assert.equal(previewText.includes("tool_119"), false, "the capped preview tail is absent");
 });
 
 test("paged content sub-route advances the cursor and ends with hasMore false", async () => {
@@ -598,6 +615,40 @@ test("paged content sub-route advances the cursor and ends with hasMore false", 
 
   const roundOne = await fetchPage("part=round&index=1");
   assert.equal(roundOne.text, ROUND_ONE_TEXT);
+});
+
+test("card 019 P4: full=1 returns full message carriers, ignores tool carriers and leaves absent/full=0 unchanged", async () => {
+  // Message prompt carrier: `full=1` lifts the limit to FULL_MESSAGE_CHARS and
+  // returns the whole body while still reporting honest totals.
+  const fullPrompt = await fetchPage("part=prompt&limit=10&full=1");
+  assert.equal(fullPrompt.limit, FULL_MESSAGE_CHARS);
+  assert.equal(fullPrompt.text, PROMPT_TEXT);
+  assert.equal(fullPrompt.totalChars, PROMPT_TEXT.length);
+  assert.equal(fullPrompt.hasMore, false);
+  assert.equal(fullPrompt.nextOffset, null);
+
+  // Absent, full=0 and any non-literal value keep the existing clamp.
+  const absent = await fetchPage("part=prompt&limit=10");
+  const explicitZero = await fetchPage("part=prompt&limit=10&full=0");
+  const nonLiteral = await fetchPage("part=prompt&limit=10&full=true");
+  assert.deepEqual(explicitZero, absent);
+  assert.deepEqual(nonLiteral, absent);
+  assert.equal(absent.limit, 10);
+  assert.equal(absent.text, PROMPT_TEXT.slice(0, 10));
+
+  // Tool/result carriers ignore `full=1` byte-for-byte.
+  for (const selector of [
+    "part=round&index=0",
+    "part=response&index=0",
+    "part=invocation&index=" + String(SUB_AGENT_INDEX),
+  ]) {
+    const withFlag = await fetchPage(selector + "&full=1");
+    const withoutFlag = await fetchPage(selector);
+    assert.deepEqual(withFlag, withoutFlag, selector + " must ignore full=1");
+  }
+  const roundWithFlag = await fetchPage("part=round&index=0&full=1");
+  assert.equal(roundWithFlag.limit, CONTENT_PAGE_CHARS);
+  assert.equal(roundWithFlag.hasMore, true, "round paging clamp unchanged");
 });
 
 test("the sub-route clamps hostile paging input like the list precedent", async () => {
@@ -816,5 +867,498 @@ test("both export modes stay behind the session cookie", async () => {
     const { response, text } = await postJson("/api/export", body);
     assert.equal(response.status, 401, "anonymous exports must be refused");
     assert.deepEqual(JSON.parse(text), { error: "unauthorized" });
+  }
+});
+
+/* ------------------------- card 015 Phase 3 — virtual turn steps */
+
+const STEPS_SESSION_ID = "c7a1d2e3-4f5b-4c6d-8e9f-0a1b2c3d4e5f";
+const STEPS_VIRTUAL_SESSION = "cli-" + STEPS_SESSION_ID;
+const STEPS_FIXTURE_DIR = fileURLToPath(
+  new URL("./fixtures/session-state-content-v1/" + STEPS_SESSION_ID, import.meta.url),
+);
+const STEPS_STORE_SQL = fileURLToPath(
+  new URL("./fixtures/copilot-cli-session-store-virtual-turns-v10.sql", import.meta.url),
+);
+const STEPS_TOOL_ARGUMENTS =
+  '{"path":"C:/work/synthetic-cli-content-project/notes.txt"}';
+
+interface StepPreview {
+  id: string | null;
+  role: "user" | "assistant" | "tool" | "system";
+  timestamp: number | null;
+  text: TextPreview | null;
+  reasoningText: TextPreview | null;
+  toolName: string | null;
+  toolArguments: TextPreview | null;
+  toolSuccess: boolean | null;
+}
+
+interface StepsContentPreview extends ContentPreview {
+  steps: StepPreview[];
+  stepCount: number;
+  stepsTruncated: boolean;
+  usageRows: number | null;
+}
+
+interface StepsDetailRequest extends Omit<DetailRequest, "content"> {
+  timestamp: number | null;
+  content?: StepsContentPreview | null;
+}
+
+interface StepsDetailBody {
+  session: { id: string };
+  requests: StepsDetailRequest[];
+}
+
+interface StepPageBody extends Omit<ContentPageBody, "part"> {
+  part: "prompt" | "response" | "invocation" | "round" | "step";
+}
+
+interface StepsServer {
+  url: string;
+  cookie: string;
+  close: () => Promise<void>;
+}
+
+/** Scan the committed Phase 1/2 fixtures from a temp home (never live storage). */
+async function loadStepsScan(): Promise<{ normalized: NormalizedScan; tempRoot: string }> {
+  const tempRoot = await mkdtemp(join(tmpdir(), "vscode-copilot-steps-server-"));
+  const treeRoot = join(tempRoot, "user");
+  const homeRoot = join(tempRoot, "home");
+  const stateDir = join(homeRoot, ".copilot", "session-state", STEPS_SESSION_ID);
+  await mkdir(treeRoot, { recursive: true });
+  await mkdir(stateDir, { recursive: true });
+  await copyFile(join(STEPS_FIXTURE_DIR, "events.jsonl"), join(stateDir, "events.jsonl"));
+  await copyFile(join(STEPS_FIXTURE_DIR, "workspace.yaml"), join(stateDir, "workspace.yaml"));
+
+  const dbPath = join(homeRoot, ".copilot", "session-store.db");
+  await mkdir(dirname(dbPath), { recursive: true });
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec(await readFile(STEPS_STORE_SQL, "utf8"));
+  } finally {
+    db.close();
+  }
+
+  const scan = await scanVsCodeStorage({ root: treeRoot, copilotHome: homeRoot });
+  return { normalized: normalizeScan(scan), tempRoot };
+}
+
+/** In-process HTTP server over a hand-built snapshot (no startServer boot scan). */
+async function startStepsServer(normalized: NormalizedScan): Promise<StepsServer> {
+  const token = "card-015-server-steps-token";
+  const handler = createRequestHandler({
+    token,
+    sessionSignature: signSessionToken(token),
+    uiDir: join(tmpdir(), "vscode-copilot-steps-ui-does-not-exist"),
+    normalized,
+  });
+  const server = createHttpServer(handler);
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => resolve());
+  });
+  const address = server.address();
+  assert.ok(typeof address === "object" && address !== null, "the step server must bind");
+  return {
+    url: "http://127.0.0.1:" + address.port,
+    cookie: SESSION_COOKIE_NAME + "=" + signSessionToken(token),
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
+
+async function fetchStepsDetail(
+  app: StepsServer,
+  query = "",
+  sessionId = STEPS_VIRTUAL_SESSION,
+) {
+  const response = await fetch(new URL("/api/sessions/" + sessionId + query, app.url), {
+    headers: { cookie: app.cookie },
+  });
+  return { response, text: await response.text() };
+}
+
+async function fetchStepPageWithId(
+  app: StepsServer,
+  requestId: string,
+  query: string,
+  sessionId = STEPS_VIRTUAL_SESSION,
+): Promise<StepPageBody> {
+  const response = await fetch(
+    new URL(
+      "/api/sessions/" + sessionId + "/requests/" + requestId + "/content?" + query,
+      app.url,
+    ),
+    { headers: { cookie: app.cookie } },
+  );
+  assert.equal(response.status, 200, "step page must succeed: " + query);
+  return (await response.json()) as StepPageBody;
+}
+
+/** First virtual request in the fixture, the one that owns the three steps. */
+function stepTurn(normalized: NormalizedScan) {
+  const request = normalized.requests.find(
+    (candidate) =>
+      candidate.sessionId === STEPS_VIRTUAL_SESSION && candidate.content?.steps !== undefined,
+  );
+  assert.ok(request?.content?.steps, "the fixture must materialize a steps carrier");
+  return request;
+}
+
+test("card 015 steps ride only the existing ?content=1 gate", async () => {
+  const { normalized, tempRoot } = await loadStepsScan();
+  const app = await startStepsServer(normalized);
+  try {
+    const detail = await fetchStepsDetail(app);
+    assert.equal(detail.response.status, 200);
+    const body = JSON.parse(detail.text) as StepsDetailBody;
+    assert.equal(body.requests.length, 3, "one virtual request per turn group");
+    for (const request of body.requests) {
+      assert.equal(
+        Object.prototype.hasOwnProperty.call(request, "content"),
+        false,
+        "the default detail omits content, so it can carry no steps",
+      );
+    }
+    for (const raw of [
+      "<synthetic prompt one>",
+      "<synthetic assistant reply one>",
+      "<synthetic tool result one>",
+      STEPS_TOOL_ARGUMENTS,
+    ]) {
+      assert.equal(detail.text.includes(raw), false, "gate-off detail leaked step content: " + raw);
+    }
+
+    for (const query of ["?content=0", "?content=true", "?content="]) {
+      const other = await fetchStepsDetail(app, query);
+      assert.equal(
+        other.text.includes("<synthetic prompt one>"),
+        false,
+        query + " must not enable steps",
+      );
+      const parsed = JSON.parse(other.text) as StepsDetailBody;
+      for (const request of parsed.requests) {
+        assert.equal(
+          Object.prototype.hasOwnProperty.call(request, "content"),
+          false,
+          query + " must not carry steps",
+        );
+      }
+    }
+  } finally {
+    await app.close();
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("?content=1 serves a bounded steps preview with exact counts and the usage label", async () => {
+  const { normalized, tempRoot } = await loadStepsScan();
+  const app = await startStepsServer(normalized);
+  try {
+    const detail = await fetchStepsDetail(app, "?content=1");
+    assert.equal(detail.response.status, 200);
+    const body = JSON.parse(detail.text) as StepsDetailBody;
+    const turns = [...body.requests].sort(
+      (left, right) => (left.timestamp ?? 0) - (right.timestamp ?? 0),
+    );
+    const first = turns[0];
+    assert.ok(first?.content, "the first turn must carry a preview");
+    const content = first.content;
+    assert.equal(content.usageRows, 4, "the aggregate width is labelled");
+    assert.equal(content.stepCount, 3);
+    assert.equal(content.stepsTruncated, false);
+    assert.deepEqual(content.steps.map((step) => step.role), ["user", "assistant", "tool"]);
+    const [user, assistant, tool] = content.steps;
+    assert.ok(user && assistant && tool);
+    assert.equal(user.id, "e0000000-0000-4000-8000-000000000002");
+    assert.equal(user.text?.text, "<synthetic prompt one>");
+    assert.equal(user.text?.truncated, false);
+    assert.equal(user.reasoningText, null);
+    assert.equal(user.toolName, null);
+    assert.equal(assistant.text?.text, "<synthetic assistant reply one>");
+    assert.equal(tool.text?.text, "<synthetic tool result one>");
+    assert.equal(tool.toolName, "read_file");
+    assert.equal(tool.toolArguments?.text, STEPS_TOOL_ARGUMENTS);
+    assert.equal(tool.toolSuccess, true);
+
+    assert.equal(turns[1]?.content?.usageRows, 3);
+    assert.deepEqual(
+      turns[1]?.content?.steps.map((step) => step.role),
+      ["user", "assistant", "tool", "assistant"],
+    );
+    assert.equal(turns[2]?.content, null, "metric-only turn keeps an honest empty state");
+
+    // Bounded preview: exceed BOTH caps on the retained carrier, then re-read.
+    const longText =
+      "<synthetic long step> " +
+      "s".repeat(CONTENT_PREVIEW_CHARS + 250) +
+      " <synthetic long step tail>";
+    const source = stepTurn(normalized);
+    const sourceSteps = source.content?.steps;
+    assert.ok(sourceSteps);
+    const firstStep = sourceSteps[0];
+    assert.ok(firstStep);
+    firstStep.text = asRedactable(longText);
+    for (let index = 0; index < 60; index += 1) {
+      sourceSteps.push(
+        asRequestContent({
+          id: "extra-step-" + index,
+          role: "assistant" as const,
+          timestamp: null,
+          text: "<synthetic extra step " + index + ">",
+          reasoningText: null,
+          toolName: null,
+          toolArguments: null,
+          toolSuccess: null,
+        }),
+      );
+    }
+
+    const bounded = await fetchStepsDetail(app, "?content=1");
+    const boundedBody = JSON.parse(bounded.text) as StepsDetailBody;
+    const capped = boundedBody.requests.find((request) => request.content?.stepCount === 63);
+    assert.ok(capped?.content, "the enlarged turn must still preview");
+    assert.equal(capped.content.steps.length, CONTENT_MAX_RESPONSE_ENTRIES);
+    assert.equal(capped.content.stepCount, 63);
+    assert.equal(capped.content.stepsTruncated, true);
+    const head = capped.content.steps[0];
+    assert.ok(head?.text);
+    assert.equal(head.text.text.length, CONTENT_PREVIEW_CHARS);
+    assert.equal(head.text.totalChars, longText.length);
+    assert.equal(head.text.truncated, true);
+    assert.equal(bounded.text.includes("<synthetic long step tail>"), false);
+    assert.equal(bounded.text.includes("<synthetic extra step 59>"), false);
+  } finally {
+    await app.close();
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("step text pages through the existing sub-route with an honest cursor", async () => {
+  const { normalized, tempRoot } = await loadStepsScan();
+  const longText =
+    "<synthetic paged step> " + "p".repeat(30_000) + " <synthetic paged step tail>";
+  const source = stepTurn(normalized);
+  const sourceSteps = source.content?.steps;
+  assert.ok(sourceSteps);
+  const firstStep = sourceSteps[0];
+  assert.ok(firstStep);
+  firstStep.text = asRedactable(longText);
+  const requestId = source.id;
+
+  const app = await startStepsServer(normalized);
+  try {
+    const first = await fetchStepPageWithId(app, requestId, "part=step&index=0&limit=5000");
+    assert.equal(first.part, "step");
+    assert.equal(first.index, 0);
+    assert.equal(first.offset, 0);
+    assert.equal(first.limit, 5_000);
+    assert.equal(first.text, longText.slice(0, 5_000));
+    assert.equal(first.totalChars, longText.length);
+    assert.equal(first.hasMore, true);
+    assert.equal(first.nextOffset, 5_000);
+
+    const second = await fetchStepPageWithId(
+      app,
+      requestId,
+      "part=step&index=0&offset=" + String(first.nextOffset),
+    );
+    assert.equal(second.offset, 5_000);
+    assert.equal(second.limit, CONTENT_PAGE_CHARS);
+    assert.equal(second.text, longText.slice(5_000, 21_000));
+    assert.equal(second.hasMore, true);
+
+    const last = await fetchStepPageWithId(
+      app,
+      requestId,
+      "part=step&index=0&offset=" + String(second.nextOffset),
+    );
+    assert.equal(last.text, longText.slice(21_000));
+    assert.equal(last.hasMore, false);
+    assert.equal(last.nextOffset, null);
+    assert.equal(first.text + second.text + last.text, longText, "pages concatenate to the source");
+
+    // The tool step flattens result, name and arguments like a round.
+    const tool = await fetchStepPageWithId(app, requestId, "part=step&index=2");
+    assert.equal(
+      tool.text,
+      ["<synthetic tool result one>", "read_file", STEPS_TOOL_ARGUMENTS].join("\n\n"),
+    );
+    assert.equal(tool.hasMore, false);
+
+    const outOfRange = await fetch(
+      new URL(
+        "/api/sessions/" +
+          STEPS_VIRTUAL_SESSION +
+          "/requests/" +
+          requestId +
+          "/content?part=step&index=99",
+        app.url,
+      ),
+      { headers: { cookie: app.cookie } },
+    );
+    assert.equal(outOfRange.status, 404);
+    assert.equal((await outOfRange.text()).trim(), '{"error":"not_found"}');
+  } finally {
+    await app.close();
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("card 019 P4: full=1 step returns full message bodies, caps tools, guards 2M and keeps absent/full=0 unchanged", async () => {
+  const { normalized, tempRoot } = await loadStepsScan();
+  const source = stepTurn(normalized);
+  const requestId = source.id;
+  const sourceSteps = source.content?.steps;
+  assert.ok(sourceSteps);
+  const messageStep = sourceSteps[0];
+  const toolStep = sourceSteps[2];
+  assert.ok(messageStep && toolStep);
+  const longMessage =
+    "<synthetic full step> " + "m".repeat(20_000) + " <synthetic full tail>";
+  const longTool = "<synthetic full tool> " + "t".repeat(20_000) + " <synthetic full tool tail>";
+  messageStep.text = asRedactable(longMessage);
+  toolStep.text = asRedactable(longTool);
+
+  const app = await startStepsServer(normalized);
+  try {
+    const full = await fetchStepPageWithId(app, requestId, "part=step&index=0&full=1");
+    assert.equal(full.limit, FULL_MESSAGE_CHARS);
+    assert.equal(full.text, longMessage);
+    assert.equal(full.totalChars, longMessage.length);
+    assert.equal(full.hasMore, false);
+    assert.equal(full.nextOffset, null);
+
+    // Absent, full=0 and a non-literal value keep the existing default clamp.
+    const absent = await fetchStepPageWithId(app, requestId, "part=step&index=0");
+    const explicitZero = await fetchStepPageWithId(
+      app,
+      requestId,
+      "part=step&index=0&full=0",
+    );
+    const nonLiteral = await fetchStepPageWithId(
+      app,
+      requestId,
+      "part=step&index=0&full=yes",
+    );
+    assert.deepEqual(explicitZero, absent);
+    assert.deepEqual(nonLiteral, absent);
+    assert.equal(absent.limit, CONTENT_PAGE_CHARS);
+    assert.equal(absent.text, longMessage.slice(0, CONTENT_PAGE_CHARS));
+    assert.equal(absent.hasMore, true);
+
+    // A tool step ignores full=1 and keeps the 4000/16000 preview+paging path.
+    const toolWithout = await fetchStepPageWithId(app, requestId, "part=step&index=2");
+    const toolWith = await fetchStepPageWithId(app, requestId, "part=step&index=2&full=1");
+    assert.deepEqual(toolWith, toolWithout);
+    assert.equal(toolWith.limit, CONTENT_PAGE_CHARS);
+    assert.equal(toolWith.text.length <= CONTENT_PAGE_CHARS, true);
+    assert.equal(toolWith.hasMore, true);
+
+    // 2M guard: a body above FULL_MESSAGE_CHARS still pages honestly.
+    const overLimit =
+      "<synthetic over ceiling> " + "c".repeat(FULL_MESSAGE_CHARS) + " <synthetic ceiling tail>";
+    messageStep.text = asRedactable(overLimit);
+    const pageOne = await fetchStepPageWithId(app, requestId, "part=step&index=0&full=1");
+    assert.equal(pageOne.limit, FULL_MESSAGE_CHARS);
+    assert.equal(pageOne.text.length, FULL_MESSAGE_CHARS);
+    assert.equal(pageOne.text, overLimit.slice(0, FULL_MESSAGE_CHARS));
+    assert.equal(pageOne.totalChars, overLimit.length);
+    assert.equal(pageOne.hasMore, true);
+    assert.equal(pageOne.nextOffset, FULL_MESSAGE_CHARS);
+    const pageTwo = await fetchStepPageWithId(
+      app,
+      requestId,
+      "part=step&index=0&offset=" + String(pageOne.nextOffset) + "&full=1",
+    );
+    assert.equal(pageTwo.text, overLimit.slice(FULL_MESSAGE_CHARS));
+    assert.equal(pageTwo.hasMore, false);
+    assert.equal(pageTwo.nextOffset, null);
+    assert.equal(pageOne.text + pageTwo.text, overLimit, "pages concatenate to the source");
+  } finally {
+    await app.close();
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+const SYSTEM_SESSION_ID = "8d8d8d8d-1111-4222-8333-444444444444";
+const SYSTEM_VIRTUAL_SESSION = "cli-" + SYSTEM_SESSION_ID;
+const SYSTEM_FIXTURE_DIR = fileURLToPath(
+  new URL("./fixtures/session-state-system-message-v1/" + SYSTEM_SESSION_ID, import.meta.url),
+);
+const SYSTEM_STORE_SQL = fileURLToPath(
+  new URL("./fixtures/copilot-cli-session-store-system-message-v10.sql", import.meta.url),
+);
+
+async function loadSystemScan(): Promise<{ normalized: NormalizedScan; tempRoot: string }> {
+  const tempRoot = await mkdtemp(join(tmpdir(), "vscode-copilot-system-server-"));
+  const treeRoot = join(tempRoot, "user");
+  const homeRoot = join(tempRoot, "home");
+  const stateDir = join(homeRoot, ".copilot", "session-state", SYSTEM_SESSION_ID);
+  await mkdir(treeRoot, { recursive: true });
+  await mkdir(stateDir, { recursive: true });
+  await copyFile(join(SYSTEM_FIXTURE_DIR, "events.jsonl"), join(stateDir, "events.jsonl"));
+  await copyFile(join(SYSTEM_FIXTURE_DIR, "workspace.yaml"), join(stateDir, "workspace.yaml"));
+  const dbPath = join(homeRoot, ".copilot", "session-store.db");
+  await mkdir(dirname(dbPath), { recursive: true });
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec(await readFile(SYSTEM_STORE_SQL, "utf8"));
+  } finally {
+    db.close();
+  }
+  const scan = await scanVsCodeStorage({ root: treeRoot, copilotHome: homeRoot });
+  return { normalized: normalizeScan(scan), tempRoot };
+}
+
+test("card 019 P4: system.message serves a role system step and full=1 returns its full body", async () => {
+  const { normalized, tempRoot } = await loadSystemScan();
+  const source = normalized.requests.find(
+    (request) =>
+      request.sessionId === SYSTEM_VIRTUAL_SESSION && request.content?.steps !== undefined,
+  );
+  assert.ok(source?.content?.steps, "the system fixture must materialize a steps carrier");
+  assert.deepEqual(
+    source.content.steps.map((step) => step.role),
+    ["system", "user", "assistant"],
+  );
+  const systemStep = source.content.steps[0];
+  assert.ok(systemStep);
+  const longSystem =
+    "<synthetic system full body> " + "s".repeat(20_000) + " <synthetic system tail>";
+  systemStep.text = asRedactable(longSystem);
+
+  const app = await startStepsServer(normalized);
+  try {
+    const detail = await fetchStepsDetail(app, "?content=1", SYSTEM_VIRTUAL_SESSION);
+    assert.equal(detail.response.status, 200);
+    const body = JSON.parse(detail.text) as StepsDetailBody;
+    const request = body.requests.find((candidate) => candidate.content?.steps !== undefined);
+    assert.ok(request?.content, "detail ?content=1 must carry the system step");
+    assert.deepEqual(
+      request.content.steps.map((step) => step.role),
+      ["system", "user", "assistant"],
+    );
+    const preview = request.content.steps[0];
+    assert.ok(preview?.text);
+    assert.equal(preview.id, "e0000000-0000-4000-8000-000000000002");
+    assert.equal(preview.text.text.length, CONTENT_PREVIEW_CHARS);
+    assert.equal(preview.text.totalChars, longSystem.length);
+    assert.equal(preview.text.truncated, true);
+
+    const page = await fetchStepPageWithId(
+      app,
+      request.id,
+      "part=step&index=0&full=1",
+      SYSTEM_VIRTUAL_SESSION,
+    );
+    assert.equal(page.limit, FULL_MESSAGE_CHARS);
+    assert.equal(page.text, longSystem);
+    assert.equal(page.totalChars, longSystem.length);
+    assert.equal(page.hasMore, false);
+  } finally {
+    await app.close();
+    await rm(tempRoot, { recursive: true, force: true });
   }
 });

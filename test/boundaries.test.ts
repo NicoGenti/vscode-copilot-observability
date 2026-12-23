@@ -38,7 +38,7 @@ import { fileURLToPath } from "node:url";
 
 const SRC_ROOT = fileURLToPath(new URL("../src/", import.meta.url));
 
-const MODULES = ["adapter", "core", "server", "web"] as const;
+const MODULES = ["adapter", "core", "extension", "server", "web"] as const;
 type ModuleName = (typeof MODULES)[number];
 
 interface ModuleRule {
@@ -84,6 +84,13 @@ const RULES: readonly ModuleRule[] = [
     allowPackages: true,
     allowCrossModules: [],
     packageExceptions: [],
+  },
+  {
+    module: "extension",
+    allowNodeBuiltins: true,
+    allowPackages: false,
+    allowCrossModules: ["server"],
+    packageExceptions: ["vscode"],
   },
 ];
 

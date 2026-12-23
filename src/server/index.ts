@@ -46,6 +46,7 @@ import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { configureRedaction, runScan } from "../core/index.ts";
+import type { RunScanOptions } from "../core/index.ts";
 import { createRequestHandler, signSessionToken } from "./routes.ts";
 
 /** Loopback bind default (DR-5). */
@@ -74,11 +75,22 @@ export interface ServerOptions {
   /** Scan root override; defaults to `VSC_OBSERVABILITY_ROOT` then `%APPDATA%/Code/User`. */
   root?: string;
   /**
+   * Copilot home root for the `.copilot` CLI surfaces; forwarded to the boot
+   * scan and every rescan. Omit to keep the existing default resolution.
+   */
+  copilotHome?: string;
+  /**
    * Built UI directory. Defaults to the bundle-relative `dist-ui` (installed
    * package), then the repo `dist-ui` and legacy `dist/ui` (source run) — never
    * the current working directory. See {@link resolveUiDir}.
    */
   uiDir?: string;
+  /**
+   * Opt-in for embedding the dashboard inside a VS Code webview iframe: emits
+   * the session cookie with `SameSite=None; Secure; Partitioned` instead of the
+   * default `SameSite=Strict`. Default off (npm/CLI path unchanged).
+   */
+  embeddedSession?: boolean;
   /** Token-file directory; defaults to `defaultTokenDir()` in the user profile. */
   tokenDir?: string;
   /**
@@ -147,9 +159,15 @@ export async function startServer(options: ServerOptions = {}): Promise<RunningS
   // Scan at boot: a broken storage root fails startup before any port is bound.
   // After startup the snapshot refreshes only through POST /api/rescan.
   const scanRoot = options.root ?? process.env.VSC_OBSERVABILITY_ROOT;
-  const normalized = await runScan(
-    scanRoot === undefined || scanRoot.length === 0 ? {} : { root: scanRoot },
-  );
+  const copilotHome =
+    options.copilotHome === undefined || options.copilotHome.length === 0
+      ? undefined
+      : options.copilotHome;
+  const scanOptions: RunScanOptions = {
+    ...(scanRoot === undefined || scanRoot.length === 0 ? {} : { root: scanRoot }),
+    ...(copilotHome === undefined ? {} : { copilotHome }),
+  };
+  const normalized = await runScan(scanOptions);
 
   const token = randomBytes(TOKEN_BYTES).toString("hex");
   // H1: key every redaction placeholder with this run's secret. The token is
@@ -200,6 +218,8 @@ export async function startServer(options: ServerOptions = {}): Promise<RunningS
         uiDir,
         normalized,
         scanRoot,
+        ...(copilotHome === undefined ? {} : { copilotHome }),
+        ...(options.embeddedSession === true ? { embeddedSession: true } : {}),
       }),
     );
     await listen(listeningServer, port, host);

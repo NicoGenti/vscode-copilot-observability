@@ -1,0 +1,21 @@
+{
+  "name": "vscode-copilot-observability",
+  "displayName": "Copilot Observability",
+  "description": "Local-first, read-only statistics and trajectory views for VS Code Copilot chat sessions.",
+  "version": "0.1.0",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.105.0"
+  },
+  "categories": ["Other"],
+  "main": "./dist/extension.cjs",
+  "activationEvents": ["onCommand:vscode-copilot-observability.openDashboard"],
+  "contributes": {
+    "commands": [
+      {
+        "command": "vscode-copilot-observability.openDashboard",
+        "title": "Copilot Observability: Open Dashboard"
+      }
+    ]
+  }
+}

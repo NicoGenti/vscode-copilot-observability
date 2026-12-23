@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
+import { createServer as createHttpServer } from "node:http";
 import { connect as netConnect } from "node:net";
 import { homedir, tmpdir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
 import { basename, dirname, join } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -14,6 +16,7 @@ import {
   sessionProjectKey,
   STORE_KEYS,
   STORE_LABELS,
+  type NormalizedScan,
 } from "../src/core/index.ts";
 import {
   assertLoopbackHost,
@@ -21,7 +24,12 @@ import {
   startServer,
   type RunningServer,
 } from "../src/server/index.ts";
-import { projectGroupKey } from "../src/server/routes.ts";
+import {
+  createRequestHandler,
+  projectGroupKey,
+  SESSION_COOKIE_NAME,
+  signSessionToken,
+} from "../src/server/routes.ts";
 
 /**
  * Server API verification (card 002 Phase 4 plus the v1 surface).
@@ -135,7 +143,8 @@ const RAW_FIXTURE_STRINGS = [
   "<synthetic prompt",
   "<synthetic response",
   "<synthetic future",
-  "synthetic-agent",
+  // Card 017 Phase 1: `synthetic-agent` (`result.metadata.agentId`) is now a
+  // structural agent id in the payload and is no longer a forbidden string.
   "<generated location>",
   "<generated requester>",
   "<generated responder>",
@@ -149,8 +158,8 @@ const IDENTITY_FIXTURE_STRINGS = [
   "<synthetic location>",
   "<synthetic requester>",
   "<synthetic responder>",
-  "<synthetic future>",
-  "synthetic-agent",
+  "<synthetic future",
+  // Card 017 Phase 1: `synthetic-agent` is a structural agent id now.
   "<generated location>",
   "<generated requester>",
   "<generated responder>",
@@ -331,6 +340,16 @@ async function writeGeneratedFixtures(): Promise<void> {
     promptTokens: 600,
     outputTokens: 300,
   });
+}
+
+async function buildSqliteFixture(absolutePath: string, script: string): Promise<void> {
+  await mkdir(dirname(absolutePath), { recursive: true });
+  const db = new DatabaseSync(absolutePath);
+  try {
+    db.exec(await readFile(join(FIXTURES_ROOT, script), "utf8"));
+  } finally {
+    db.close();
+  }
 }
 
 async function writeWorkspaceDescriptor(workspaceHash: string, projectPath: string): Promise<void> {
@@ -1272,7 +1291,10 @@ test("returns a redacted session trajectory with metrics, or 404", async () => {
   // no prompt/response/round/reasoning text (the strict pin restored from the
   // Phase 3 interim widening). The full carrier assertions live in
   // test/server-content.test.ts.
-  const detailBody = JSON.parse(detail.text) as { requests: Array<Record<string, unknown>> };
+  const detailBody = JSON.parse(detail.text) as {
+    session: { agentIds?: string[] };
+    requests: Array<Record<string, unknown>>;
+  };
   for (const request of detailBody.requests) {
     assert.equal(
       Object.prototype.hasOwnProperty.call(request, "content"),
@@ -1280,11 +1302,140 @@ test("returns a redacted session trajectory with metrics, or 404", async () => {
       "default detail must not expose a content field",
     );
   }
+  // Card 017 Phase 1: structural agent identity rides the gate-off payload too.
+  assert.deepEqual(detailBody.session.agentIds, ["synthetic-agent"]);
+  assert.equal(detailBody.requests[0]?.agentId, "synthetic-agent");
   assertNoRawFixtureStrings(detail.text);
 
   const missing = await request("/api/sessions/does-not-exist", { cookie: sessionCookie });
   assert.equal(missing.response.status, 404);
   assert.deepEqual(JSON.parse(missing.text), { error: "not_found" });
+});
+
+test("detail without ?content passes usageByModel through (card 017 L1)", async () => {
+  const sessionId = "0170a1a1-1111-4111-8111-111111111111";
+  const normalized: NormalizedScan = {
+    sessions: [
+      {
+        id: sessionId,
+        workspaceHash: "0170",
+        projectPath: null,
+        title: null,
+        createdAt: 1730000000000,
+        lastActivityAt: 1730000000000,
+        initialLocation: null,
+        requesterUsername: null,
+        responderUsername: null,
+        requestCount: 1,
+        modelIds: ["model-a", "model-b"],
+        hasTokenUsage: true,
+        tokenTotal: 30,
+        originStore: "editor-chat",
+        parentId: null,
+        childIds: [],
+        agentIds: [],
+        diagnostics: [],
+      },
+    ],
+    requests: [
+      {
+        id: "017-usage-vector",
+        sessionId,
+        timestamp: 1730000000000,
+        modelId: "model-a",
+        agentId: null,
+        timing: { firstProgressMs: null, totalElapsedMs: null },
+        waitMs: null,
+        usage: {
+          promptTokens: 10,
+          outputTokens: 20,
+          totalTokens: 30,
+          cachedTokens: null,
+          reasoningTokens: null,
+        },
+        usageByModel: [
+          {
+            modelId: "model-a",
+            usage: {
+              promptTokens: 4,
+              outputTokens: 6,
+              totalTokens: 10,
+              cachedTokens: null,
+              reasoningTokens: null,
+            },
+          },
+          {
+            modelId: "model-b",
+            usage: {
+              promptTokens: 6,
+              outputTokens: 14,
+              totalTokens: 20,
+              cachedTokens: null,
+              reasoningTokens: null,
+            },
+          },
+        ],
+        vote: null,
+        content: null,
+      },
+    ],
+    diagnostics: [],
+    stats: { filesScanned: 1, jsonlLines: 0, skipped: 0 },
+  };
+
+  const token = "card-017-usage-vector-token";
+  const handler = createRequestHandler({
+    token,
+    sessionSignature: signSessionToken(token),
+    uiDir: join(tmpdir(), "vscode-copilot-017-ui-does-not-exist"),
+    normalized,
+  });
+  const server = createHttpServer(handler);
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => resolve());
+  });
+  try {
+    const address = server.address();
+    assert.ok(typeof address === "object" && address !== null);
+    const response = await fetch(
+      new URL(`/api/sessions/${sessionId}`, `http://127.0.0.1:${address.port}`),
+      { headers: { cookie: `${SESSION_COOKIE_NAME}=${signSessionToken(token)}` } },
+    );
+    assert.equal(response.status, 200);
+    const body = (await response.json()) as { requests: Array<Record<string, unknown>> };
+    const request = body.requests[0];
+    assert.ok(request);
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(request, "content"),
+      false,
+      "gate-off detail row must not carry content",
+    );
+    assert.deepEqual(request.usageByModel, [
+      {
+        modelId: "model-a",
+        usage: {
+          promptTokens: 4,
+          outputTokens: 6,
+          totalTokens: 10,
+          cachedTokens: null,
+          reasoningTokens: null,
+        },
+      },
+      {
+        modelId: "model-b",
+        usage: {
+          promptTokens: 6,
+          outputTokens: 14,
+          totalTokens: 20,
+          cachedTokens: null,
+          reasoningTokens: null,
+        },
+      },
+    ]);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 });
 
 test("returns numeric aggregate metrics", async () => {
@@ -2184,4 +2335,305 @@ test("shutdown closes the server and deletes the token file", async () => {
   assert.ok(existsSync(app.tokenFilePath));
   await app.close();
   assert.equal(existsSync(app.tokenFilePath), false, "token file must be removed on shutdown");
+});
+
+
+/**
+ * Card 014 Phase 3: the Phase 1-2 join must survive to the HTTP payload.
+ *
+ * Self-contained (own synthetic tree + in-process server) because the shared
+ * fixture tree has no SQLite stores and `startServer` resolves the Copilot home
+ * from the environment. The env override only lives for the boot scan (DR-10:
+ * synthetic temp DBs, never live storage).
+ */
+test("session detail serves Fixture A usage under cli-<session uuid> (card 014)", async () => {
+  const JOIN_SESSION_A = "a1a1a1a1-0000-4000-8000-000000000001";
+  const JOIN_SDK_A = "b2b2b2b2-0000-4000-8000-000000000002";
+  const JOIN_SESSION_B = "c3c3c3c3-0000-4000-8000-000000000003";
+
+  const originalAppData = process.env.APPDATA;
+  const originalUserProfile = process.env.USERPROFILE;
+  const previousSecret = getRedactionRunSecret();
+  const joinBase = await mkdtemp(join(tmpdir(), "vscode-copilot-join-server-"));
+  const joinAppData = join(joinBase, "appdata");
+  const joinRoot = join(joinAppData, "Code", "User");
+  const joinHome = join(joinBase, "home");
+  const joinTokenDir = join(joinBase, "tokens");
+  let joinApp: RunningServer | undefined;
+
+  const restoreEnv = (): void => {
+    if (originalAppData === undefined) delete process.env.APPDATA;
+    else process.env.APPDATA = originalAppData;
+    if (originalUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = originalUserProfile;
+  };
+
+  try {
+    await mkdir(joinTokenDir, { recursive: true });
+    await buildSqliteFixture(
+      join(joinRoot, "globalStorage", "agent-host.db"),
+      "agent-host-sdk-session-join.sql",
+    );
+    await buildSqliteFixture(
+      join(joinHome, ".copilot", "session-store.db"),
+      "copilot-cli-sdk-session-join-v10.sql",
+    );
+
+    process.env.APPDATA = joinAppData;
+    process.env.USERPROFILE = joinHome;
+    try {
+      joinApp = await startServer({
+        host: "127.0.0.1",
+        port: 0,
+        uiDir: join(joinBase, "dist", "ui"),
+        tokenDir: joinTokenDir,
+        log: () => undefined,
+      });
+    } finally {
+      // The scan runs at boot; restore the process env before any assertion.
+      restoreEnv();
+    }
+    assert.ok(joinApp, "the join fixture server must start");
+    const running = joinApp;
+
+    const login = await fetch(new URL("/login", running.url), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ token: running.token }),
+    });
+    const cookie = login.headers.get("set-cookie")?.split(";")[0] ?? "";
+    assert.ok(cookie.startsWith("session="), "login must set the session cookie");
+
+    const getDetail = async (sessionId: string) => {
+      const response = await fetch(new URL(`/api/sessions/${sessionId}`, running.url), {
+        headers: { cookie },
+        redirect: "manual",
+      });
+      return { status: response.status, text: await response.text() };
+    };
+
+    const detail = await getDetail(`cli-${JOIN_SESSION_A}`);
+    assert.equal(detail.status, 200);
+    const body = JSON.parse(detail.text) as {
+      session: {
+        id: string;
+        requestCount: number;
+        tokenTotal: number | null;
+        hasTokenUsage: boolean;
+      };
+      requests: Array<{
+        id: string;
+        sessionId: string;
+        usage: { totalTokens: number | null } | null;
+      }>;
+      metrics: { sessionId: string; requestCount: number } | null;
+    };
+    assert.equal(body.session.id, `cli-${JOIN_SESSION_A}`);
+    assert.equal(body.session.requestCount, 3);
+    assert.equal(body.session.tokenTotal, 420);
+    assert.equal(body.session.hasTokenUsage, true);
+    assert.equal(body.requests.length, 3, "the :1079-1082 sessionId filter keeps all three");
+    for (const request of body.requests) {
+      assert.equal(request.sessionId, `cli-${JOIN_SESSION_A}`);
+      assert.match(request.id, /^[A-Za-z0-9._-]{1,128}$/u);
+    }
+    assert.equal(
+      body.requests.reduce((sum, request) => sum + (request.usage?.totalTokens ?? 0), 0),
+      420,
+    );
+    assert.equal(body.metrics?.requestCount, 3);
+
+    // Phase 2 merged the CLI `sessions` row under the sdkSessionId: no split
+    // detail route can serve it any more.
+    const split = await getDetail(`cli-${JOIN_SDK_A}`);
+    assert.equal(split.status, 404);
+    assert.deepEqual(JSON.parse(split.text), { error: "not_found" });
+
+    // Coincident ids keep their pre-fix detail payload.
+    const coincident = await getDetail(`cli-${JOIN_SESSION_B}`);
+    assert.equal(coincident.status, 200);
+    const coincidentBody = JSON.parse(coincident.text) as {
+      session: { requestCount: number; tokenTotal: number | null };
+      requests: Array<{ sessionId: string }>;
+    };
+    assert.equal(coincidentBody.session.requestCount, 2);
+    assert.equal(coincidentBody.session.tokenTotal, 192);
+    assert.equal(coincidentBody.requests.length, 2);
+    assert.equal(
+      coincidentBody.requests.every(
+        (request) => request.sessionId === `cli-${JOIN_SESSION_B}`,
+      ),
+      true,
+    );
+  } finally {
+    restoreEnv();
+    configureRedaction({ runSecret: previousSecret, showProjectPaths: true });
+    await joinApp?.close();
+    await rm(joinBase, { recursive: true, force: true });
+  }
+});
+
+/**
+ * Card 026 Phase 3 (tabled pin): `ServerOptions.copilotHome` is forwarded to
+ * the boot scan. Synthetic trees only (DR-10): an empty scan root plus a
+ * fixture-built CLI store under an injected home.
+ */
+async function bootScanSessionCount(options: {
+  root: string;
+  copilotHome?: string;
+  tokenDir: string;
+}): Promise<number> {
+  const previousSecret = getRedactionRunSecret();
+  const running = await startServer({
+    host: "127.0.0.1",
+    port: 0,
+    root: options.root,
+    ...(options.copilotHome === undefined ? {} : { copilotHome: options.copilotHome }),
+    uiDir: join(dirname(options.root), "dist", "ui"),
+    tokenDir: options.tokenDir,
+    log: () => undefined,
+  });
+  try {
+    const login = await fetch(new URL("/login", running.url), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ token: running.token }),
+    });
+    const cookie = login.headers.get("set-cookie")?.split(";")[0] ?? "";
+    assert.ok(cookie.startsWith("session="), "login must set the session cookie");
+    const health = await fetch(new URL("/api/health", running.url), { headers: { cookie } });
+    const body = (await health.json()) as { sessions: number };
+    return body.sessions;
+  } finally {
+    await running.close();
+    configureRedaction({ runSecret: previousSecret, showProjectPaths: true });
+  }
+}
+
+test("boot scan forwards copilotHome to runScan when set", async () => {
+  const tempRoot = await mkdtemp(join(tmpdir(), "vscode-copilot-home-boot-"));
+  try {
+    const root = join(tempRoot, "appdata", "Code", "User");
+    const home = join(tempRoot, "home");
+    const tokenDir = join(tempRoot, "tokens");
+    await mkdir(root, { recursive: true });
+    await mkdir(tokenDir, { recursive: true });
+    await buildSqliteFixture(
+      join(home, ".copilot", "session-store.db"),
+      "copilot-cli-session-store-v10.sql",
+    );
+
+    const sessions = await bootScanSessionCount({ root, copilotHome: home, tokenDir });
+    assert.ok(sessions > 0, "the injected copilotHome surfaces must be scanned at boot");
+  } finally {
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("boot scan leaves the copilot home unset when copilotHome is undefined", async () => {
+  const tempRoot = await mkdtemp(join(tmpdir(), "vscode-copilot-home-unset-"));
+  try {
+    const root = join(tempRoot, "appdata", "Code", "User");
+    const home = join(tempRoot, "home");
+    const tokenDir = join(tempRoot, "tokens");
+    await mkdir(root, { recursive: true });
+    await mkdir(tokenDir, { recursive: true });
+    await buildSqliteFixture(
+      join(home, ".copilot", "session-store.db"),
+      "copilot-cli-session-store-v10.sql",
+    );
+
+    const sessions = await bootScanSessionCount({ root, tokenDir });
+    assert.equal(sessions, 0, "without copilotHome the home surfaces stay skipped (unchanged default)");
+  } finally {
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("embeddedSession opt-in emits a SameSite=None; Secure; Partitioned session cookie", async () => {
+  const previousSecret = getRedactionRunSecret();
+  const tempRoot = await mkdtemp(join(tmpdir(), "vscode-copilot-embedded-cookie-"));
+  let running: RunningServer | undefined;
+  try {
+    const root = join(tempRoot, "appdata", "Code", "User");
+    const tokenDir = join(tempRoot, "tokens");
+    await mkdir(root, { recursive: true });
+    await mkdir(tokenDir, { recursive: true });
+    running = await startServer({
+      host: "127.0.0.1",
+      port: 0,
+      root,
+      uiDir: join(tempRoot, "dist", "ui"),
+      tokenDir,
+      embeddedSession: true,
+      log: () => undefined,
+    });
+
+    const login = await fetch(new URL("/login", running.url), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ token: running.token }),
+    });
+    assert.equal(login.status, 200);
+    const setCookie = login.headers.get("set-cookie");
+    assert.ok(setCookie !== null, "login must set the session cookie");
+    assert.match(setCookie, /HttpOnly/);
+    assert.match(setCookie, /SameSite=None/);
+    assert.match(setCookie, /(?:^|; )Secure(?:;|$)/);
+    assert.match(setCookie, /(?:^|; )Partitioned(?:;|$)/);
+    assert.match(setCookie, /Path=\//);
+    assert.match(setCookie, /Max-Age=\d+/);
+    assert.equal(/SameSite=Strict/i.test(setCookie), false);
+  } finally {
+    await running?.close();
+    configureRedaction({ runSecret: previousSecret, showProjectPaths: true });
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("rescan keeps forwarding copilotHome to runScan", async () => {
+  const previousSecret = getRedactionRunSecret();
+  const tempRoot = await mkdtemp(join(tmpdir(), "vscode-copilot-home-rescan-"));
+  let running: RunningServer | undefined;
+  try {
+    const root = join(tempRoot, "appdata", "Code", "User");
+    const home = join(tempRoot, "home");
+    const tokenDir = join(tempRoot, "tokens");
+    await mkdir(root, { recursive: true });
+    await mkdir(tokenDir, { recursive: true });
+    await buildSqliteFixture(
+      join(home, ".copilot", "session-store.db"),
+      "copilot-cli-session-store-v10.sql",
+    );
+    running = await startServer({
+      host: "127.0.0.1",
+      port: 0,
+      root,
+      copilotHome: home,
+      uiDir: join(tempRoot, "dist", "ui"),
+      tokenDir,
+      log: () => undefined,
+    });
+
+    const login = await fetch(new URL("/login", running.url), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ token: running.token }),
+    });
+    const cookie = login.headers.get("set-cookie")?.split(";")[0] ?? "";
+    assert.ok(cookie.startsWith("session="), "login must set the session cookie");
+
+    const rescan = await fetch(new URL("/api/rescan", running.url), {
+      method: "POST",
+      headers: { cookie },
+    });
+    assert.equal(rescan.status, 200);
+    const body = (await rescan.json()) as { ok: boolean; sessions: number };
+    assert.equal(body.ok, true);
+    assert.ok(body.sessions > 0, "rescan must keep forwarding copilotHome to runScan");
+  } finally {
+    await running?.close();
+    configureRedaction({ runSecret: previousSecret, showProjectPaths: true });
+    await rm(tempRoot, { recursive: true, force: true });
+  }
 });

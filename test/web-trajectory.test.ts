@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 
 import type { RedactedRequest, SessionMetrics, TokenUsage } from "../src/web/lib/apiTypes.ts";
 import {
+  formatAxisTokens,
   formatCount,
   formatDuration,
   formatTokens,
@@ -11,14 +15,13 @@ import {
   shortModel,
 } from "../src/web/lib/format.ts";
 import { cacheHitRatio, formatPercent } from "../src/web/lib/overview.ts";
+import { buildContextSplits } from "../src/web/lib/chart-data.ts";
 import {
   buildTrajectory,
   formatRequestCache,
   formatThroughput,
-  modelTokenBreakdown,
   pageBounds,
   requestCacheRatio,
-  requestTokenSum,
   requestTokenTotal,
   requestThroughput,
   sessionCacheRatio,
@@ -29,6 +32,8 @@ import {
   sortRequestsByTime,
   summarizeVotes,
 } from "../src/web/lib/trajectory.ts";
+
+const WEB_ROOT = fileURLToPath(new URL("../src/web/", import.meta.url));
 
 function usage(overrides: Partial<TokenUsage> = {}): TokenUsage {
   return {
@@ -83,6 +88,23 @@ test("formatTokens groups locale digits and hides absent counters", () => {
   assert.equal(formatTokens(null), "—");
   assert.equal(formatTokens(undefined), "—");
   assert.equal(formatTokens(Number.NaN), "—");
+});
+
+test("formatAxisTokens renders compact deterministic y-axis ticks (022 smoke)", () => {
+  assert.equal(formatAxisTokens(0), "0");
+  assert.equal(formatAxisTokens(950), "950");
+  assert.equal(formatAxisTokens(1_000), "1k");
+  assert.equal(formatAxisTokens(12_000), "12k");
+  assert.equal(formatAxisTokens(120_000), "120k");
+  assert.equal(formatAxisTokens(1_200_000), "1.2M");
+  assert.equal(formatAxisTokens(1_500_000), "1.5M");
+  // Trailing ".0" is trimmed; rounding never leaves a "1000k" tick.
+  assert.equal(formatAxisTokens(2_000_000), "2M");
+  assert.equal(formatAxisTokens(999_950), "1M");
+  // Absent/non-finite ticks fall back to an em dash like the other formatters.
+  assert.equal(formatAxisTokens(null), "—");
+  assert.equal(formatAxisTokens(undefined), "—");
+  assert.equal(formatAxisTokens(Number.NaN), "—");
 });
 
 test("formatCount never renders NaN", () => {
@@ -175,16 +197,15 @@ test("requestTokenTotal degrades cleanly when usage is absent", () => {
   );
 });
 
-test("summarizeVotes and requestTokenSum aggregate a trajectory", () => {
+test("summarizeVotes aggregates a trajectory", () => {
   const requests = [
-    request({ id: "a", vote: 1, usage: usage({ totalTokens: 10 }) }),
-    request({ id: "b", vote: -1, usage: usage({ totalTokens: 5 }) }),
+    request({ id: "a", vote: 1 }),
+    request({ id: "b", vote: -1 }),
     request({ id: "c", vote: 0 }),
     request({ id: "d", vote: null }),
   ];
 
   assert.deepEqual(summarizeVotes(requests), { up: 1, down: 1, none: 2 });
-  assert.equal(requestTokenSum(requests), 15);
 });
 
 /* ---------------------------------------------------------------------- paging */
@@ -355,9 +376,9 @@ test("sessionP90WaitMs prefers payload and falls back to nearest-rank", () => {
   assert.equal(sessionP90WaitMs(sessionMetrics(), [request({ id: "only", waitMs: 77 })]), 77);
 });
 
-/* ------------------------------------------------------------------ per-model token breakdown */
+/* --------------------------------------------------------- context splits (018 P3) */
 
-test("modelTokenBreakdown groups, sums, and sorts by raw modelId", () => {
+test("buildContextSplits groups, sums, and sorts by raw modelId", () => {
   const requests = [
     request({
       id: "a",
@@ -375,15 +396,19 @@ test("modelTokenBreakdown groups, sums, and sorts by raw modelId", () => {
       usage: usage({ promptTokens: 5, outputTokens: 5, totalTokens: 10 }),
     }),
   ];
-  const rows = modelTokenBreakdown(requests);
-  assert.deepEqual(rows.map((r) => r.modelId), ["claude", "gpt-4o"]);
-  const gpt = rows.find((r) => r.modelId === "gpt-4o");
+  const rows = buildContextSplits(requests).models;
+  assert.deepEqual(
+    rows.map((r) => r.key),
+    ["claude", "gpt-4o"],
+  );
+  const gpt = rows.find((r) => r.key === "gpt-4o");
   assert.equal(gpt?.promptTokens, 15);
   assert.equal(gpt?.outputTokens, 10);
   assert.equal(gpt?.totalTokens, 25);
+  assert.equal(gpt?.cachedTokens, null);
 });
 
-test("modelTokenBreakdown maps empty modelId to unknown and excludes null usage", () => {
+test("buildContextSplits maps empty modelId to unknown and excludes null usage", () => {
   const requests = [
     request({
       id: "a",
@@ -397,13 +422,15 @@ test("modelTokenBreakdown maps empty modelId to unknown and excludes null usage"
       usage: usage({ promptTokens: 2, outputTokens: 1 }),
     }),
   ];
-  const rows = modelTokenBreakdown(requests);
+  const rows = buildContextSplits(requests).models;
   assert.equal(rows.length, 2);
-  const unknown = rows.find((r) => r.modelId === "unknown");
+  const unknown = rows.find((r) => r.key === "unknown");
   assert.equal(unknown?.promptTokens, 7);
-  const gpt = rows.find((r) => r.modelId === "gpt-4o");
+  const gpt = rows.find((r) => r.key === "gpt-4o");
   assert.equal(gpt?.promptTokens, 2);
   assert.equal(gpt?.outputTokens, 1);
+  assert.equal(gpt?.requestCount, 2, "null-usage request still counts in requestCount");
+  assert.equal(gpt?.requestsWithUsage, 1);
 });
 
 /* ----------------------------------------------------- GREEN review polish L1 */
@@ -419,27 +446,101 @@ test("requestCacheRatio treats non-finite cachedTokens as invalid input", () => 
 
 /* ----------------------------------------------------- GREEN review polish L2 */
 
-test("modelTokenBreakdown drops rows whose every counter is null", () => {
+test("buildContextSplits drops rows whose every counter is null", () => {
   assert.deepEqual(
-    modelTokenBreakdown([
+    buildContextSplits([
       request({ id: "only-null", modelId: "empty-model", usage: usage() }),
-    ]),
+    ]).models,
     [],
   );
 
-  const partial = modelTokenBreakdown([
+  const partial = buildContextSplits([
     request({ id: "keep", modelId: "has-cached", usage: usage({ cachedTokens: 1 }) }),
-  ]);
+  ]).models;
   assert.equal(partial.length, 1);
-  assert.equal(partial[0]?.modelId, "has-cached");
+  assert.equal(partial[0]?.key, "has-cached");
   assert.equal(partial[0]?.cachedTokens, 1);
+  assert.equal(partial[0]?.promptTokens, null);
+  assert.equal(partial[0]?.outputTokens, null);
+  assert.equal(partial[0]?.totalTokens, null);
 
-  const mixed = modelTokenBreakdown([
+  const mixed = buildContextSplits([
     request({ id: "drop", modelId: "all-null", usage: usage() }),
     request({ id: "keep", modelId: "has-cached", usage: usage({ cachedTokens: 7 }) }),
-  ]);
+  ]).models;
   assert.deepEqual(
-    mixed.map((r) => r.modelId),
+    mixed.map((r) => r.key),
     ["has-cached"],
+  );
+});
+
+
+/* --------------------------------------------------- card 014 Phase 3 join */
+
+const JOIN_SESSION_ID = "cli-a1a1a1a1-0000-4000-8000-000000000001";
+const JOIN_SDK_ID = "b2b2b2b2-0000-4000-8000-000000000002";
+
+/** Payload shape served for Fixture A: three usage rows re-keyed to cli-<uuidA>. */
+function joinedFixtureRequests(): RedactedRequest[] {
+  const at = (iso: string): number => Date.parse(iso);
+  return [
+    request({
+      id: `usage-${JOIN_SDK_ID}-join-a-event-1`,
+      sessionId: JOIN_SESSION_ID,
+      timestamp: at("2026-02-01T10:00:00.000Z"),
+      modelId: "synthetic-model",
+      usage: usage({
+        promptTokens: 100,
+        outputTokens: 20,
+        totalTokens: 120,
+        reasoningTokens: 5,
+      }),
+    }),
+    request({
+      id: "usage-1111111111111111",
+      sessionId: JOIN_SESSION_ID,
+      timestamp: at("2026-02-01T10:05:00.000Z"),
+      modelId: "synthetic-model",
+      usage: usage({
+        promptTokens: 200,
+        outputTokens: 40,
+        totalTokens: 240,
+        cachedTokens: 10,
+      }),
+    }),
+    request({
+      id: "usage-2222222222222222",
+      sessionId: JOIN_SESSION_ID,
+      timestamp: at("2026-02-01T10:10:00.000Z"),
+      modelId: "synthetic-model-2",
+      usage: usage({ promptTokens: 50, outputTokens: 10, totalTokens: 60 }),
+    }),
+  ];
+}
+
+test("Fixture A payload renders three trajectory rows, never the empty state (card 014)", async () => {
+  const requests = joinedFixtureRequests();
+  const rows = buildTrajectory(requests);
+  assert.equal(rows.length, 3);
+  assert.deepEqual(
+    rows.map((row) => row.totalTokens),
+    [120, 240, 60],
+  );
+  assert.equal(
+    rows.every((row) => row.sessionId === JOIN_SESSION_ID),
+    true,
+  );
+
+  const source = await readFile(
+    join(WEB_ROOT, "components", "SessionTrajectory.tsx"),
+    "utf8",
+  );
+  const emptyStateIndex = source.indexOf("No requests recorded for this session.");
+  const rowsMapIndex = source.indexOf("rows.map((row) => (");
+  assert.ok(emptyStateIndex > 0, "the empty state still exists for genuinely empty sessions");
+  assert.ok(source.includes("rows.length === 0 ? ("), "the empty state is gated on zero rows");
+  assert.ok(
+    rowsMapIndex > emptyStateIndex,
+    "non-empty rows render the list branch, not the empty state",
   );
 });

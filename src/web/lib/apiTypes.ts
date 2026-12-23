@@ -18,7 +18,9 @@
  *   content wire types (`ContentTextPreview`, `ContentPromptPartPreview`,
  *   `ContentResponseEntryPreview`, `ContentToolCallPreview`,
  *   `ContentRoundPreview`, `ContentPreview`, `ContentPart`,
- *   `RequestContentPage`).
+ *   `RequestContentPage`, and the card 015 step wire types
+ *   (`ContentStepPreview`, `ContentStepsPreview`, `ContentPreviewWithSteps`,
+ *   `ContentPagingPart`, `RequestContentPageWithStep`)).
  *
  * Any change to those core shapes must be mirrored here in the same change.
  * The module is deliberately I/O-free and imports nothing; the one runtime
@@ -113,6 +115,8 @@ export interface RedactedSession {
   /** Verbatim project folder path (redaction posture ON) or a placeholder/null. */
   projectPath: string | null;
   title: string;
+  /** Agent-host metadata-title provenance (card 021); absent for other carriers. */
+  titleSource?: "class-a" | "class-b" | "store" | "session-state" | "agent-host";
   createdAt: number | null;
   lastActivityAt: number | null;
   initialLocation: string | null;
@@ -125,9 +129,69 @@ export interface RedactedSession {
   tokenTotal: number | null;
   /** Origin-store key, or `null` when the session could not be tagged (DR-11). */
   originStore: StoreKey | null;
+  /** Classified session type + provenance (card 017 Phase 4). */
+  sessionType?: string | null;
+  sessionTypeSource?: "stored" | "derived" | null;
   parentId: string | null;
   childIds: string[];
+  /** Distinct sorted structural agent ids (card 017 Phase 1). */
+  agentIds?: string[];
+  /** Summed request tool-call counters (card 017 Phase 2). */
+  toolCallRoundCount?: number;
+  toolCallCount?: number;
+  toolInvocationCount?: number;
+  /** Capped union of request tool ids + honesty markers (card 017 Phase 2). */
+  toolIds?: string[];
+  toolIdCount?: number;
+  toolIdsTruncated?: boolean;
+  /** Capped MCP server union + honesty markers + `mcpRequestCount` (card 017 Phase 3). */
+  mcpServerIds?: string[];
+  mcpServerCount?: number;
+  mcpServerIdsTruncated?: boolean;
+  mcpRequestCount?: number;
+  /** Capped service-linkage union + honesty markers (card 017 Phase 5). */
+  serviceSessionIds?: string[];
+  serviceSessionIdCount?: number;
+  serviceSessionIdsTruncated?: boolean;
+  /** CLI subagent invocations (card 019 Phase 3), event order, capped at 64. */
+  subagentInvocations?: RedactedSubagentInvocation[];
+  subagentInvocationCount?: number;
+  subagentInvocationsTruncated?: boolean;
+  /** Native CLI input-context limit (card 019 Phase 3); absent when unreported. */
+  contextTokenLimit?: number;
+  /** CLI context split from the last session.shutdown snapshot (card 019 Phase 6). */
+  contextSplit?: {
+    systemTokens: number | null;
+    conversationTokens: number | null;
+    toolDefinitionsTokens: number | null;
+  };
+  /** Count of CLI session.compaction_complete events (card 019 Phase 6). */
+  compactionCount?: number;
   diagnostics: CoreDiagnostic[];
+}
+
+/** Status of a CLI subagent invocation event (card 019 Phase 3). */
+export type SubagentInvocationStatus = "started" | "completed" | "failed";
+
+/** Outbound CLI subagent invocation row (card 019 Phase 3). */
+export interface RedactedSubagentInvocation {
+  id: string;
+  name: string | null;
+  displayName: string | null;
+  status: SubagentInvocationStatus;
+  totalTokens: number | null;
+  totalToolCalls: number | null;
+  durationMs: number | null;
+  parentToolCallId: string | null;
+  /** Structural agent id (card 022 P1), same rule as `RedactedRequest.agentId`; absent when unknown. */
+  agentId?: string | null;
+}
+
+/** Finite-positive model limits mirrored from `selectedModel.metadata` (card 019). */
+export interface ModelLimits {
+  maxInputTokens?: number;
+  maxOutputTokens?: number;
+  maxContextWindowTokens?: number;
 }
 
 /**
@@ -143,8 +207,29 @@ export interface RedactedRequest {
   waitMs: number | null;
   usage: TokenUsage | null;
   vote: number | null;
-  /** Bounded chat-content preview; present only when the detail request opted in. */
-  content?: ContentPreview | null;
+  /** Stored model limits (card 019 Phase 1), numeric passthrough; absent when unreported. */
+  modelLimits?: ModelLimits;
+  /** Structural agent id (card 017 Phase 1); `null` when absent. */
+  agentId?: string | null;
+  /** Structural tool-call surface (card 017 Phase 2): counts + id-safe tool ids only. */
+  toolCallRoundCount?: number;
+  toolCallCount?: number;
+  toolInvocationCount?: number;
+  /** First 64 sorted distinct tool ids; `toolIdCount` is the total distinct count. */
+  toolIds?: string[];
+  toolIdCount?: number;
+  toolIdsTruncated?: boolean;
+  /** MCP server surface (card 017 Phase 3): capped ids + honest counts. */
+  mcpServerIds?: string[];
+  mcpServerCount?: number;
+  mcpServerIdsTruncated?: boolean;
+  /** Service linkage key (card 017 Phase 5); `null` when absent/owner. */
+  serviceSessionId?: string | null;
+  /**
+   * Bounded chat-content preview; present only when the detail request opted in.
+   * Card 015: the served object is the card-009 preview plus the step list.
+   */
+  content?: ContentPreviewWithSteps | null;
 }
 
 /* --------------------------------------------------------- chat content (009) */
@@ -222,6 +307,38 @@ export interface ContentPreview {
   toolCallRoundsTruncated: boolean;
 }
 
+/**
+ * One bounded preview of a virtual-turn step (card 015). Mirrors
+ * `ContentStepPreview` in `src/server/routes.ts`: `id`, `role` and
+ * `toolSuccess` are structural, every text carrier is a bounded preview and
+ * the exact source size stays visible through `totalChars`.
+ */
+export interface ContentStepPreview {
+  id: string | null;
+  role: "user" | "assistant" | "tool" | "system";
+  timestamp: number | null;
+  text: ContentTextPreview | null;
+  reasoningText: ContentTextPreview | null;
+  toolName: string | null;
+  toolArguments: ContentTextPreview | null;
+  toolSuccess: boolean | null;
+}
+
+/**
+ * Card 015 additive steps preview. `stepCount` is the EXACT count before the
+ * server cap and `usageRows` is the aggregate width the turn's metrics sum
+ * over (the honesty label for the SUM, never a per-step attribution).
+ */
+export interface ContentStepsPreview {
+  steps: ContentStepPreview[];
+  stepCount: number;
+  stepsTruncated: boolean;
+  usageRows: number | null;
+}
+
+/** `?content=1` content shape: the card-009 preview plus the card-015 steps. */
+export type ContentPreviewWithSteps = ContentPreview & ContentStepsPreview;
+
 /** The parts accepted by the paged content sub-route. */
 export type ContentPart = "prompt" | "response" | "invocation" | "round";
 
@@ -245,6 +362,18 @@ export interface RequestContentPage {
   hasMore: boolean;
   nextOffset: number | null;
 }
+
+/**
+ * The parts accepted by the paged content sub-route (card 015 adds `step`).
+ * Mirrors `ContentPagingPart` in `src/server/routes.ts`; the card-009
+ * `ContentPart` union above stays byte-identical.
+ */
+export type ContentPagingPart = ContentPart | "step";
+
+/** One page of any carrier including a virtual-turn step (card 015). */
+export type RequestContentPageWithStep = Omit<RequestContentPage, "part"> & {
+  part: ContentPagingPart;
+};
 
 /** Numeric token sums for a group of requests. */
 export interface TokenTotals {
@@ -411,6 +540,10 @@ export interface SessionMetrics {
   activeDays: number;
   firstRequestAt: number | null;
   lastRequestAt: number | null;
+  /** Per-tool request counts (card 017 Phase 2), sorted by `toolId`; opt-in detail only. */
+  toolUsage?: Array<{ toolId: string; requestCount: number }>;
+  /** Per-MCP-server request counts (card 017 Phase 3), sorted by `serverId`; opt-in detail only. */
+  mcpServerUsage?: Array<{ serverId: string; requestCount: number }>;
 }
 
 /** `GET /api/sessions?page&pageSize&sort&direction&project` envelope. */

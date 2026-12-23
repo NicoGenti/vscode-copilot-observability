@@ -8,6 +8,7 @@ import type {
   RawToolCallRound,
 } from "../src/adapter/index.ts";
 import {
+  asRedactable,
   buildSessionDigest,
   buildViewData,
   normalizeScan,
@@ -15,6 +16,7 @@ import {
   redactSession,
   redactText,
   sanitizeExportPayload,
+  stripExportContent,
 } from "../src/core/index.ts";
 import { redactTitle } from "../src/core/redact.ts";
 import type { Request, RequestContentEntry } from "../src/core/index.ts";
@@ -390,3 +392,67 @@ test("the review digest stays content-free while content rides the request type"
     assert.equal(digest.includes(token), false, "digest leaked content: " + token);
   }
 });
+
+test("virtual turn steps ride the content subtree verbatim and strip cleanly (card 015 Phase 2)", () => {
+  const step = {
+    id: "event-step-1",
+    role: "tool" as const,
+    timestamp: 1733000000000,
+    text: asRedactable("synthetic-step-result"),
+    reasoningText: null,
+    toolName: asRedactable("synthetic-step-tool"),
+    toolArguments: asRedactable('{"path":"synthetic/step"}'),
+    toolSuccess: true,
+  };
+  const content = {
+    promptText: null,
+    promptParts: [],
+    responseEntries: [],
+    toolCallRounds: [],
+    reasoningText: [],
+    steps: [step],
+    usageRows: 3,
+  };
+  const request: Request = {
+    id: "turn-0000000000000000",
+    sessionId: "cli-step-session",
+    timestamp: 1733000000000,
+    modelId: "content-model-a",
+    timing: { firstProgressMs: null, totalElapsedMs: 10 },
+    waitMs: null,
+    usage: {
+      promptTokens: 1,
+      outputTokens: 1,
+      totalTokens: 2,
+      cachedTokens: null,
+      reasoningTokens: null,
+    },
+    vote: null,
+    content,
+  };
+
+  const redacted = redactRequest(request);
+  assert.deepEqual(redacted.content, content, "steps pass the gate byte-identically");
+
+  const view = buildViewData(
+    {
+      sessions: [],
+      requests: [request],
+      diagnostics: [],
+      stats: { filesScanned: 0, jsonlLines: 0, skipped: 0 },
+    },
+    { generatedAt: FIXED_GENERATED_AT },
+  );
+  const safe = sanitizeExportPayload(view);
+  assert.deepEqual(
+    safe.requests[0]?.content,
+    redacted.content,
+    "the content subtree allowance covers the new step keys",
+  );
+  assert.equal(JSON.stringify(safe).includes("synthetic-step-result"), true);
+
+  const stripped = stripExportContent(view);
+  assert.equal(stripped.requests[0]?.content, null);
+  assert.equal(JSON.stringify(stripped).includes("synthetic-step-result"), false);
+});
+

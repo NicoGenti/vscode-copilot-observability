@@ -12,7 +12,7 @@ import {
 } from "recharts";
 
 import type { SessionTokenChartPoint } from "../lib/chart-data.ts";
-import { formatCount, formatTokens } from "../lib/format.ts";
+import { formatAxisTokens, formatCount, formatTokens } from "../lib/format.ts";
 
 /**
  * Overview grouped-charts pager (card 003 R2, third group in card 004 R3).
@@ -163,7 +163,7 @@ export function ChartPager({
         ) : (
           <div className="h-64 w-full">
             <ResponsiveContainer width="100%" height="100%">
-              <LineChart data={dailyRows} margin={{ top: 8, right: 8, bottom: 8, left: -18 }}>
+              <LineChart data={dailyRows} margin={{ top: 8, right: 8, bottom: 8, left: 0 }}>
                 <CartesianGrid stroke={GRID_STROKE} vertical={false} />
                 <XAxis
                   dataKey="date"
@@ -177,7 +177,8 @@ export function ChartPager({
                   tick={AXIS_TICK}
                   tickLine={false}
                   axisLine={false}
-                  width={34}
+                  width={46}
+                  tickFormatter={formatAxisTokens}
                 />
                 <Tooltip
                   contentStyle={TOOLTIP_STYLE}
@@ -205,7 +206,7 @@ export function ChartPager({
             <ResponsiveContainer width="100%" height="100%">
               <BarChart
                 data={modelRows}
-                margin={{ top: 8, right: 8, bottom: 8, left: -18 }}
+                margin={{ top: 8, right: 8, bottom: 8, left: 0 }}
               >
                 <CartesianGrid stroke={GRID_STROKE} vertical={false} />
                 <XAxis
@@ -223,10 +224,11 @@ export function ChartPager({
                   tick={AXIS_TICK}
                   tickLine={false}
                   axisLine={false}
-                  width={34}
+                  width={46}
+                  tickFormatter={formatAxisTokens}
                 />
                 <Tooltip
-                  cursor={{ fill: "rgba(255, 255, 255, 0.04)" }}
+                  cursor={{ fill: "var(--glass-chart-grid)" }}
                   contentStyle={TOOLTIP_STYLE}
                   labelStyle={{ color: "var(--glass-text-primary)" }}
                   itemStyle={{ color: "var(--glass-accent-text)" }}
@@ -247,7 +249,7 @@ export function ChartPager({
       ) : (
         <div className="h-64 w-full">
           <ResponsiveContainer width="100%" height="100%">
-            <LineChart data={sessionRows} margin={{ top: 8, right: 8, bottom: 8, left: -18 }}>
+            <LineChart data={sessionRows} margin={{ top: 8, right: 8, bottom: 8, left: 0 }}>
               <CartesianGrid stroke={GRID_STROKE} vertical={false} />
               <XAxis
                 dataKey="index"
@@ -262,7 +264,8 @@ export function ChartPager({
                 tick={AXIS_TICK}
                 tickLine={false}
                 axisLine={false}
-                width={34}
+                width={46}
+                tickFormatter={formatAxisTokens}
               />
               <Tooltip
                 contentStyle={TOOLTIP_STYLE}

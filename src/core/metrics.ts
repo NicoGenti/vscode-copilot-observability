@@ -7,6 +7,7 @@
  * become NaN/Infinity.
  */
 
+import { structuralIdFor } from "./ids.ts";
 import { sessionProjectKey } from "./project.ts";
 import type {
   AggregateMetrics,
@@ -17,6 +18,7 @@ import type {
   Request,
   Session,
   SessionMetrics,
+  SessionMetricsOptions,
   SessionTokenSeriesPoint,
   SessionTokenTotal,
   TimingDistribution,
@@ -236,6 +238,7 @@ function requestInWindow(
 export function computeSessionMetrics(
   session: Pick<Session, "id" | "tokenTotal">,
   requests: readonly MetricsRequest[],
+  options: SessionMetricsOptions = {},
 ): SessionMetrics {
   const own = requests.filter((request) => request.sessionId === session.id);
   const daily = computeDaily(own);
@@ -244,7 +247,14 @@ export function computeSessionMetrics(
   return {
     sessionId: session.id,
     requestCount: own.length,
-    modelIds: [...new Set(own.map((request) => request.modelId))].sort(),
+    modelIds: [
+      ...new Set(
+        own.flatMap((request) => [
+          request.modelId,
+          ...(request.usageByModel ?? []).map((entry) => entry.modelId),
+        ]),
+      ),
+    ].sort(),
     hasTokenUsage: own.some((request) => request.usage !== null),
     usage: sumUsage(own),
     tokenTotal: session.tokenTotal ?? computeTokenTotal(own),
@@ -254,7 +264,65 @@ export function computeSessionMetrics(
     activeDays: daily.length,
     firstRequestAt: timestamps.length > 0 ? Math.min(...timestamps) : null,
     lastRequestAt: timestamps.length > 0 ? Math.max(...timestamps) : null,
+    // L4 lazy: only the detail route opts in, so digest/guardrails/etc. pay nothing.
+    ...(options.withUsageBreakdown === true
+      ? {
+          toolUsage: computeToolUsage(own),
+          mcpServerUsage: computeMcpServerUsage(own),
+        }
+      : {}),
   };
+}
+
+/**
+ * Per-MCP-server request counts for the detail metrics (card 017 Phase 3).
+ *
+ * Same multiplicity rule as `computeToolUsage`: `requestCount` counts the
+ * requests whose unique `mcpServerIds` include the server id. Sorted by
+ * `serverId`.
+ */
+function computeMcpServerUsage(
+  requests: readonly MetricsRequest[],
+): Array<{ serverId: string; requestCount: number }> {
+  const counts = new Map<string, number>();
+  for (const request of requests) {
+    for (const serverId of request.mcpServerIds ?? []) {
+      // Defence in depth: a hand-built row cannot smuggle an un-gated id here.
+      const safeId = structuralIdFor("id", serverId);
+      counts.set(safeId, (counts.get(safeId) ?? 0) + 1);
+    }
+  }
+  return [...counts.entries()]
+    .sort(([left], [right]) => compareCodeUnit(left, right))
+    .map(([serverId, requestCount]) => ({ serverId, requestCount }));
+}
+
+/**
+ * Per-tool request counts for the detail metrics (card 017 Phase 2).
+ *
+ * `Request.toolIds` is a sorted unique list per request, so `requestCount`
+ * counts the requests that referenced the tool; per-call multiplicity is not
+ * retained by this structural union. Sorted ascending by `toolId`.
+ */
+function computeToolUsage(
+  requests: readonly MetricsRequest[],
+): Array<{ toolId: string; requestCount: number }> {
+  const counts = new Map<string, number>();
+  for (const request of requests) {
+    for (const toolId of request.toolIds ?? []) {
+      // Defence in depth: a hand-built row cannot smuggle an un-gated id here.
+      const safeId = structuralIdFor("id", toolId);
+      counts.set(safeId, (counts.get(safeId) ?? 0) + 1);
+    }
+  }
+  return [...counts.entries()]
+    .sort(([left], [right]) => compareCodeUnit(left, right))
+    .map(([toolId, requestCount]) => ({ toolId, requestCount }));
+}
+
+/** Code-unit order, matches the structural id lists (locale-independent). */
+function compareCodeUnit(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
 }
 
 /**
@@ -291,12 +359,39 @@ function computeDaily(requests: readonly MetricsRequest[]): DailyRequestCount[] 
     .map(([date, requestsInDay]) => ({ date, requests: requestsInDay }));
 }
 
+/**
+ * One per-model contribution inside a request: a single-model request
+ * contributes once with its own usage, while a virtual turn carrying
+ * `usageByModel` contributes once per model with that model's token SUM
+ * (card 015 fix P1-2). Timing is attributed to every model the request used;
+ * session-level timing is unaffected (it never reads this vector).
+ */
+interface ModelContribution {
+  request: MetricsRequest;
+  modelId: string;
+  usage: TokenUsage | null;
+}
+
+function modelContributions(request: MetricsRequest): ModelContribution[] {
+  const vector = request.usageByModel;
+  if (vector === undefined || vector.length === 0) {
+    return [{ request, modelId: request.modelId, usage: request.usage }];
+  }
+  return vector.map((entry) => ({
+    request,
+    modelId: entry.modelId,
+    usage: entry.usage,
+  }));
+}
+
 function computeModelUsage(requests: readonly MetricsRequest[]): ModelUsage[] {
-  const groups = new Map<string, MetricsRequest[]>();
+  const groups = new Map<string, ModelContribution[]>();
   for (const request of requests) {
-    const bucket = groups.get(request.modelId);
-    if (bucket === undefined) groups.set(request.modelId, [request]);
-    else bucket.push(request);
+    for (const contribution of modelContributions(request)) {
+      const bucket = groups.get(contribution.modelId);
+      if (bucket === undefined) groups.set(contribution.modelId, [contribution]);
+      else bucket.push(contribution);
+    }
   }
 
   return [...groups.entries()]
@@ -304,8 +399,8 @@ function computeModelUsage(requests: readonly MetricsRequest[]): ModelUsage[] {
       modelId,
       requestCount: rows.length,
       requestsWithUsage: rows.filter((row) => row.usage !== null).length,
-      tokenUsage: sumUsage(rows),
-      timing: computeModelTiming(rows),
+      tokenUsage: sumUsageValues(rows.map((row) => row.usage)),
+      timing: computeModelTiming(rows.map((row) => row.request)),
     }))
     .sort(
       (left, right) =>
@@ -368,14 +463,16 @@ function medianOfSorted(samples: readonly number[]): number {
  * no request reported contributes `0`.
  */
 function sumUsage(requests: readonly MetricsRequest[]): TokenTotals | null {
-  const usages = requests
-    .map((request) => request.usage)
-    .filter((usage): usage is TokenUsage => usage !== null);
-  if (usages.length === 0) return null;
+  return sumUsageValues(requests.map((request) => request.usage));
+}
 
-  const promptTokens = sumPresent(usages.map((usage) => usage.promptTokens));
-  const outputTokens = sumPresent(usages.map((usage) => usage.outputTokens));
-  let totalTokens = sumPresent(usages.map((usage) => usage.totalTokens));
+function sumUsageValues(usages: readonly (TokenUsage | null)[]): TokenTotals | null {
+  const present = usages.filter((usage): usage is TokenUsage => usage !== null);
+  if (present.length === 0) return null;
+
+  const promptTokens = sumPresent(present.map((usage) => usage.promptTokens));
+  const outputTokens = sumPresent(present.map((usage) => usage.outputTokens));
+  let totalTokens = sumPresent(present.map((usage) => usage.totalTokens));
   if (totalTokens === null && promptTokens !== null && outputTokens !== null) {
     totalTokens = promptTokens + outputTokens;
   }
@@ -384,8 +481,8 @@ function sumUsage(requests: readonly MetricsRequest[]): TokenTotals | null {
     promptTokens: promptTokens ?? 0,
     outputTokens: outputTokens ?? 0,
     totalTokens: totalTokens ?? 0,
-    cachedTokens: sumPresent(usages.map((usage) => usage.cachedTokens)) ?? 0,
-    reasoningTokens: sumPresent(usages.map((usage) => usage.reasoningTokens)) ?? 0,
+    cachedTokens: sumPresent(present.map((usage) => usage.cachedTokens)) ?? 0,
+    reasoningTokens: sumPresent(present.map((usage) => usage.reasoningTokens)) ?? 0,
   };
 }
 

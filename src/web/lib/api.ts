@@ -20,7 +20,7 @@
  */
 
 import type {
-  ContentPart,
+  ContentPagingPart,
   DigestResponse,
   ExportRequest,
   ExportResponse,
@@ -32,7 +32,7 @@ import type {
   MetricsQuery,
   MetricsResponse,
   RecommendationsResponse,
-  RequestContentPage,
+  RequestContentPageWithStep,
   RescanResponse,
   SessionDetail,
   SessionsPage,
@@ -77,7 +77,7 @@ export interface ApiClient {
     sessionId: string,
     requestId: string,
     query?: RequestContentQuery,
-  ): Promise<RequestContentPage>;
+  ): Promise<RequestContentPageWithStep>;
   /** Advisory recommendations derived from one session's metrics. */
   recommendations(id: string): Promise<RecommendationsResponse>;
   /** Advisory guardrail evaluation for one session and supplied budgets. */
@@ -206,13 +206,15 @@ export function sessionPath(id: string, includeContent = false): string {
 /** Query for the paged content sub-route (card 009 Phase 4 contract). */
 export interface RequestContentQuery {
   /** Text carrier; the server defaults to `prompt`. */
-  part?: ContentPart;
+  part?: ContentPagingPart;
   /** Carrier index (response entry or round); the prompt carrier uses 0. */
   index?: number;
   /** Char offset; the server clamps to the retained length. */
   offset?: number;
   /** Char limit; the server clamps to `CONTENT_PAGE_CHARS_MAX`. */
   limit?: number;
+  /** Card 019 Phase 4: request the FULL body for message carriers (`full=1`). */
+  full?: boolean;
 }
 
 /**
@@ -236,6 +238,7 @@ export function requestContentPath(
   if (query.limit !== undefined && Number.isFinite(query.limit) && query.limit >= 1) {
     params.push(`limit=${Math.trunc(query.limit)}`);
   }
+  if (query.full === true) params.push("full=1");
   const base = `${sessionPath(sessionId)}/requests/${encodeURIComponent(requestId)}/content`;
   return params.length === 0 ? base : `${base}?${params.join("&")}`;
 }
@@ -406,7 +409,7 @@ export function createApiClient(config: ApiClientConfig = {}): ApiClient {
       return get<SessionDetail>(sessionPath(id, includeContent));
     },
     requestContent(sessionId: string, requestId: string, query: RequestContentQuery = {}) {
-      return get<RequestContentPage>(requestContentPath(sessionId, requestId, query));
+      return get<RequestContentPageWithStep>(requestContentPath(sessionId, requestId, query));
     },
     recommendations(id: string) {
       return get<RecommendationsResponse>(recommendationsPath(id));

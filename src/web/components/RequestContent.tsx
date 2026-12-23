@@ -1,11 +1,12 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import type { ApiClient } from "../lib/api.ts";
 import type {
-  ContentPart,
-  ContentPreview,
+  ContentPagingPart,
+  ContentPreviewWithSteps,
   ContentResponseEntryPreview,
   ContentRoundPreview,
+  ContentStepPreview,
   ContentTextPreview,
   ContentToolCallPreview,
 } from "../lib/apiTypes.ts";
@@ -13,12 +14,17 @@ import {
   appendContentPage,
   charCountLabel,
   classifyResponseEntry,
+  contentIsEmpty,
   entriesCountLabel,
   hasPreviewText,
+  nextStepIndex,
   prettyJsonText,
+  stepOverflowLabel,
   technicalTextOrPlaceholder,
   truncationLabel,
+  usageRowsLabel,
 } from "../lib/content.ts";
+import { formatTimestamp } from "../lib/format.ts";
 
 /**
  * Request-detail chat content (card 009 Phase 5).
@@ -47,9 +53,21 @@ interface TextBlockProps extends ContentRequestProps {
   /** Mono styling for tool/technical payloads; body text stays prose. */
   mono?: boolean;
   /** Sub-route carrier when the block may page; `null` keeps it preview-only. */
-  page?: { part: ContentPart; index: number } | null;
+  page?: { part: ContentPagingPart; index: number; full?: boolean } | null;
   /** Placeholder when the carrier holds no text (technical rows keep "(empty)"). */
   emptyLabel?: string;
+  /**
+   * Card 019 Phase 4: when true, fetch the full body from offset 0 with
+   * `full=1` as soon as the block mounts (message carriers only; raw context
+   * dialog). Reuses the same cursor/paging path for bodies above the ceiling.
+   */
+  autoFull?: boolean;
+  /**
+   * Card 019 Phase 4: flattened carriers (`step` tool rows, `round`) restart
+   * their paging cursor at 0 because a per-field preview length is not an
+   * offset into the flattened source.
+   */
+  pageFromStart?: boolean;
 }
 
 /**
@@ -58,7 +76,7 @@ interface TextBlockProps extends ContentRequestProps {
  * click appends only the unseen tail; a loading guard and the server cursor make
  * a re-entrant fetch idempotent (`appendContentPage`).
  */
-function TextBlock({
+export function TextBlock({
   client,
   sessionId,
   requestId,
@@ -67,13 +85,59 @@ function TextBlock({
   mono = false,
   page = null,
   emptyLabel = "(no text)",
+  autoFull = false,
+  pageFromStart = false,
 }: TextBlockProps) {
   const [text, setText] = useState(preview?.text ?? "");
   const [cursor, setCursor] = useState<number | null>(
-    page !== null && preview !== null && preview.truncated ? preview.text.length : null,
+    autoFull
+      ? null
+      : page !== null && preview !== null && preview.truncated
+        ? pageFromStart
+          ? 0
+          : preview.text.length
+        : null,
   );
   const [totalChars, setTotalChars] = useState(preview?.totalChars ?? 0);
   const [status, setStatus] = useState<"idle" | "loading" | "error">("idle");
+
+  const pagePart = page?.part;
+  const pageIndex = page?.index;
+  const pageFull = page?.full === true;
+
+  useEffect(() => {
+    if (
+      !autoFull ||
+      pagePart === undefined ||
+      pageIndex === undefined ||
+      preview === null ||
+      !preview.truncated
+    ) {
+      return;
+    }
+    let cancelled = false;
+    setStatus("loading");
+    client
+      .requestContent(sessionId, requestId, {
+        part: pagePart,
+        index: pageIndex,
+        offset: 0,
+        full: pageFull,
+      })
+      .then((next) => {
+        if (cancelled) return;
+        setText(next.text);
+        setTotalChars(next.totalChars);
+        setCursor(next.hasMore ? next.nextOffset : null);
+        setStatus("idle");
+      })
+      .catch(() => {
+        if (!cancelled) setStatus("error");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [autoFull, client, sessionId, requestId, pagePart, pageIndex, pageFull, preview]);
 
   async function loadMore(): Promise<void> {
     if (page === null || cursor === null || status === "loading") return;
@@ -83,6 +147,7 @@ function TextBlock({
         part: page.part,
         index: page.index,
         offset: cursor,
+        full: page.full === true,
       });
       setText((current) => appendContentPage(current, next));
       setTotalChars(next.totalChars);
@@ -205,6 +270,277 @@ function ToolCallRow({ call }: { call: ContentToolCallPreview }) {
   );
 }
 
+/**
+ * Pages the whole flattened step text (body, reasoning, tool name and JSON
+ * arguments, blank-line separated) once ANY field was truncated. The sub-route
+ * `step` carrier is the only faithful whole-step source, so the cursor always
+ * starts at 0 — per-field preview lengths are not offsets into the flattened
+ * carrier.
+ */
+function StepFullText({
+  client,
+  sessionId,
+  requestId,
+  index,
+}: ContentRequestProps & { index: number }) {
+  const [text, setText] = useState<string | null>(null);
+  const [cursor, setCursor] = useState<number | null>(0);
+  const [status, setStatus] = useState<"idle" | "loading" | "error">("idle");
+
+  async function loadMore(): Promise<void> {
+    if (cursor === null || status === "loading") return;
+    setStatus("loading");
+    try {
+      const page = await client.requestContent(sessionId, requestId, {
+        part: "step",
+        index,
+        offset: cursor,
+      });
+      setText((current) => appendContentPage(current ?? "", page));
+      setCursor(page.hasMore ? page.nextOffset : null);
+      setStatus("idle");
+    } catch {
+      setStatus("error");
+    }
+  }
+
+  return (
+    <div className="space-y-1">
+      {cursor !== null ? (
+        <button
+          type="button"
+          className="glass-button"
+          data-size="sm"
+          disabled={status === "loading"}
+          onClick={() => void loadMore()}
+        >
+          {status === "loading" ? "Loading…" : "Load full step text"}
+        </button>
+      ) : null}
+      {text !== null ? <pre className={TEXT_BLOCK_CLASS}>{text}</pre> : null}
+      {status === "error" ? (
+        <p role="alert" className="text-xs text-danger">
+          Could not load the full step text.
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * One virtual-turn step (card 015, Raw-messages style).
+ *
+ * The summary keeps the structural fields — role badge, `events.jsonl` id,
+ * timestamp, and for a tool step the tool name and outcome — while the body is
+ * inert text inside a native `details` disclosure. Tool arguments are parsed
+ * JSON pretty-printed (never `eval`'d), and any truncated carrier pages the
+ * whole step through the same content sub-route.
+ */
+function StepRow({
+  step,
+  index,
+  client,
+  sessionId,
+  requestId,
+}: ContentRequestProps & { step: ContentStepPreview; index: number }) {
+  const isTool = step.role === "tool";
+  const outcome =
+    step.toolSuccess === true ? "ok" : step.toolSuccess === false ? "failed" : null;
+  const pretty =
+    step.toolArguments === null ? null : prettyJsonText(step.toolArguments.text);
+  const truncated =
+    step.text?.truncated === true ||
+    step.reasoningText?.truncated === true ||
+    step.toolArguments?.truncated === true;
+
+  return (
+    <li className="glass-raised space-y-2 p-2.5">
+      <p className="text-xs font-medium text-ink-soft">
+        {stepPartLabel(index, step.role)}
+      </p>
+      <details>
+        <summary className={SUMMARY_CLASS}>
+          <span className="badge" data-tone={isTool ? undefined : "accent"}>
+            {step.role}
+          </span>{" "}
+          <span className="break-all font-mono text-ink-muted">{step.id ?? "—"}</span>{" "}
+          <span className="text-ink-muted">{formatTimestamp(step.timestamp)}</span>
+          {step.toolName !== null ? (
+            <>
+              {" · "}
+              <span className="font-mono text-ink-soft">{step.toolName}</span>
+            </>
+          ) : null}
+          {outcome !== null ? <span className="text-ink-muted"> · {outcome}</span> : null}
+        </summary>
+        <div className="mt-2 space-y-2">
+          {step.text !== null ? (
+            <RequestPartText
+              client={client}
+              sessionId={sessionId}
+              requestId={requestId}
+              preview={step.text}
+              page={{ part: "step", index }}
+              isMessage={!isTool}
+              mono={isTool}
+            />
+          ) : (
+            <p className="text-sm text-ink-muted">(no text)</p>
+          )}
+          {step.reasoningText !== null ? (
+            <TextBlock
+              client={client}
+              sessionId={sessionId}
+              requestId={requestId}
+              preview={step.reasoningText}
+              label="Reasoning"
+            />
+          ) : null}
+          {pretty !== null ? (
+            <div className="space-y-1">
+              <p className="text-xs text-ink-muted">Arguments</p>
+              <pre className={TEXT_BLOCK_CLASS}>{pretty.text}</pre>
+              {step.toolArguments !== null && step.toolArguments.truncated ? (
+                <p className="text-xs text-ink-muted">truncated — full text</p>
+              ) : null}
+            </div>
+          ) : null}
+          {truncated ? (
+            <StepFullText
+              client={client}
+              sessionId={sessionId}
+              requestId={requestId}
+              index={index}
+            />
+          ) : null}
+        </div>
+      </details>
+    </li>
+  );
+}
+
+/** One overflow step body (beyond the server's per-view step cap). */
+interface OverflowStepBody {
+  index: number;
+  text: string;
+  cursor: number | null;
+}
+
+/**
+ * Reach the steps past the server cap (card 015 fix P2-4): the preview carries
+ * the first `CONTENT_MAX_RESPONSE_ENTRIES` steps plus the EXACT count, and each
+ * remaining step is fetched by INDEX through the existing content sub-route
+ * (`part=step&index=N`). The metadata beyond the cap is intentionally not
+ * invented: the overflow rows are labelled by position and show the real text.
+ */
+function StepOverflow({
+  client,
+  sessionId,
+  requestId,
+  firstIndex,
+  total,
+}: ContentRequestProps & { firstIndex: number; total: number }) {
+  const [rows, setRows] = useState<OverflowStepBody[]>([]);
+  const [nextIndex, setNextIndex] = useState<number | null>(() =>
+    nextStepIndex(firstIndex, total),
+  );
+  const [status, setStatus] = useState<"idle" | "loading" | "error">("idle");
+
+  async function loadNext(): Promise<void> {
+    if (nextIndex === null || status === "loading") return;
+    setStatus("loading");
+    try {
+      const page = await client.requestContent(sessionId, requestId, {
+        part: "step",
+        index: nextIndex,
+        offset: 0,
+      });
+      setRows((current) => [
+        ...current,
+        {
+          index: nextIndex,
+          text: page.text,
+          cursor: page.hasMore ? page.nextOffset : null,
+        },
+      ]);
+      setNextIndex(nextStepIndex(nextIndex + 1, total));
+      setStatus("idle");
+    } catch {
+      setStatus("error");
+    }
+  }
+
+  async function loadFull(index: number): Promise<void> {
+    const row = rows.find((candidate) => candidate.index === index);
+    if (row === undefined || row.cursor === null || status === "loading") return;
+    setStatus("loading");
+    try {
+      const page = await client.requestContent(sessionId, requestId, {
+        part: "step",
+        index,
+        offset: row.cursor,
+      });
+      setRows((current) =>
+        current.map((candidate) =>
+          candidate.index === index
+            ? {
+                index,
+                text: appendContentPage(candidate.text, page),
+                cursor: page.hasMore ? page.nextOffset : null,
+              }
+            : candidate,
+        ),
+      );
+      setStatus("idle");
+    } catch {
+      setStatus("error");
+    }
+  }
+
+  const overflow = stepOverflowLabel(firstIndex + rows.length, total);
+
+  return (
+    <div className="space-y-2">
+      {overflow !== null ? <p className="text-xs text-ink-muted">{overflow}</p> : null}
+      <ul className="space-y-2">
+        {rows.map((row) => (
+          <li key={row.index} className="glass-raised space-y-1 p-2.5">
+            <p className="text-xs font-medium text-ink-soft">Step {row.index + 1}</p>
+            <pre className={TEXT_BLOCK_CLASS}>{row.text}</pre>
+            {row.cursor !== null ? (
+              <button
+                type="button"
+                className="glass-button"
+                data-size="sm"
+                disabled={status === "loading"}
+                onClick={() => void loadFull(row.index)}
+              >
+                {status === "loading" ? "Loading…" : "Load full step text"}
+              </button>
+            ) : null}
+          </li>
+        ))}
+      </ul>
+      {nextIndex !== null ? (
+        <button
+          type="button"
+          className="glass-button"
+          data-size="sm"
+          disabled={status === "loading"}
+          onClick={() => void loadNext()}
+        >
+          {status === "loading" ? "Loading…" : "Load more steps"}
+        </button>
+      ) : null}
+      {status === "error" ? (
+        <p role="alert" className="text-xs text-danger">
+          Could not load the remaining steps.
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
 function RoundBlock({
   round,
   client,
@@ -220,7 +556,9 @@ function RoundBlock({
 
   return (
     <li className="glass-raised space-y-2 p-2.5">
-      <p className="text-xs font-medium text-ink-soft">Round {round.index + 1}</p>
+      <p className="text-xs font-medium text-ink-soft">
+        {roundPartLabel(round.index)}
+      </p>
       {empty ? <p className="text-xs text-ink-muted">(empty)</p> : null}
       {round.response !== null ? (
         <TextBlock
@@ -271,7 +609,7 @@ function ResponseEntry({
   sessionId,
   requestId,
 }: ContentRequestProps & { entry: ContentResponseEntryPreview }) {
-  const treatment = classifyResponseEntry(entry);
+  const treatment = responsePartTreatment(entry);
   const heading = entry.kind === null ? "Response" : entry.kind;
   const valueBlock = (
     <TextBlock
@@ -289,7 +627,7 @@ function ResponseEntry({
     return (
       <li>
         <details className={TECHNICAL_ROW_CLASS}>
-          <summary className={SUMMARY_CLASS}>Sub-agent turn · {heading}</summary>
+          <summary className={SUMMARY_CLASS}>{responsePartLabel(entry)}</summary>
           <div className="mt-2 space-y-2">
             {entry.invocationMessage !== null ? (
               <TextBlock
@@ -297,7 +635,7 @@ function ResponseEntry({
                 sessionId={sessionId}
                 requestId={requestId}
                 preview={entry.invocationMessage}
-                label="Invocation"
+                label={invocationPartLabel(entry.index)}
                 page={{ part: "invocation", index: entry.index }}
               />
             ) : null}
@@ -312,7 +650,8 @@ function ResponseEntry({
     return (
       <li className="glass-raised space-y-2 p-2.5">
         <p className="text-xs font-medium text-ink-soft">
-          Tool <span className="font-mono">{entry.toolId ?? "unnamed"}</span>
+          {responsePartLabel(entry)} · Tool{" "}
+          <span className="font-mono">{entry.toolId ?? "unnamed"}</span>
         </p>
         {entry.invocationMessage !== null ? (
           <TextBlock
@@ -320,7 +659,7 @@ function ResponseEntry({
             sessionId={sessionId}
             requestId={requestId}
             preview={entry.invocationMessage}
-            label="Invocation"
+            label={invocationPartLabel(entry.index)}
             page={{ part: "invocation", index: entry.index }}
           />
         ) : null}
@@ -334,7 +673,8 @@ function ResponseEntry({
       <li>
         <details className={TECHNICAL_ROW_CLASS}>
           <summary className={SUMMARY_CLASS}>{heading} · technical</summary>
-          <div className="mt-2">
+          <div className="mt-2 space-y-1">
+            <p className="text-xs text-ink-muted">{responsePartLabel(entry)}</p>
             <TextBlock
               client={client}
               sessionId={sessionId}
@@ -353,6 +693,7 @@ function ResponseEntry({
 
   return (
     <li className="glass-raised space-y-1 p-2.5">
+      <p className="text-xs font-medium text-ink-soft">{responsePartLabel(entry)}</p>
       <TextBlock
         client={client}
         sessionId={sessionId}
@@ -366,14 +707,17 @@ function ResponseEntry({
 }
 
 export interface RequestContentSectionProps extends ContentRequestProps {
-  content: ContentPreview | null;
+  content: ContentPreviewWithSteps | null;
   /** False hides the section entirely (toggle OFF; the fetch is skipped too). */
   show: boolean;
 }
 
 /**
- * The per-request content section: prompt, response entries (reasoning, tool and
- * technical carriers included) and tool-call rounds. Inert text only.
+ * The per-request content section: prompt → steps → response entries
+ * (reasoning, tool and technical carriers included) → tool-call rounds
+ * (card 020 Phase 1 order). Inert text only. Message carriers fetch their full
+ * body through the shared `RequestPartText` viewer (`autoFull` / `full=1`);
+ * tool/result carriers keep bounded previews and paging. No filter exists.
  */
 export function RequestContentSection({
   client,
@@ -382,7 +726,15 @@ export function RequestContentSection({
   content,
   show,
 }: RequestContentSectionProps) {
-  if (!show) return null;
+  if (!show) {
+    return (
+      <section aria-label="Request content" className="mt-3 border-t border-hairline pt-3">
+        <p className="text-xs text-ink-muted">
+          Content display is off. Enable it in Settings to inspect raw context.
+        </p>
+      </section>
+    );
+  }
 
   if (content === null) {
     return (
@@ -396,8 +748,9 @@ export function RequestContentSection({
   const emptyEntries = content.responseEntries.length === 0;
   const emptyRounds =
     content.toolCallRounds.length === 0 && content.toolCallRoundCount === 0;
+  const emptySteps = content.steps.length === 0 && content.stepCount === 0;
 
-  if (emptyPrompt && emptyEntries && emptyRounds) {
+  if (contentIsEmpty(content)) {
     return (
       <section aria-label="Request content" className="mt-3 border-t border-hairline pt-3">
         <p className="text-xs text-ink-muted">No content was retained for this request.</p>
@@ -412,16 +765,17 @@ export function RequestContentSection({
         <span className="text-xs text-ink-muted">your own data · shown locally</span>
       </div>
 
+      {emptyPrompt && !emptySteps ? null : (
       <div className="space-y-1">
         <p className="text-xs font-semibold text-ink">Prompt</p>
         {content.promptText !== null ? (
-          <TextBlock
+          <RequestPartText
             client={client}
             sessionId={sessionId}
             requestId={requestId}
             preview={content.promptText}
-            label="Prompt"
             page={{ part: "prompt", index: 0 }}
+            isMessage
           />
         ) : emptyPrompt ? (
           <p className="text-sm text-ink-muted">(no text)</p>
@@ -448,7 +802,44 @@ export function RequestContentSection({
           </>
         )}
       </div>
+      )}
 
+      {emptySteps ? null : (
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <p className="text-xs font-semibold text-ink">Steps</p>
+            <span className="text-xs text-ink-muted">
+              {entriesCountLabel(content.stepCount, content.stepsTruncated, "steps")}
+            </span>
+          </div>
+          {usageRowsLabel(content.usageRows) !== null ? (
+            <p className="text-xs text-ink-muted">{usageRowsLabel(content.usageRows)}</p>
+          ) : null}
+          <ul className="space-y-2">
+            {content.steps.map((step, position) => (
+              <StepRow
+                key={(step.id ?? "step") + "-" + position}
+                step={step}
+                index={position}
+                client={client}
+                sessionId={sessionId}
+                requestId={requestId}
+              />
+            ))}
+          </ul>
+          {stepOverflowLabel(content.steps.length, content.stepCount) !== null ? (
+            <StepOverflow
+              client={client}
+              sessionId={sessionId}
+              requestId={requestId}
+              firstIndex={content.steps.length}
+              total={content.stepCount}
+            />
+          ) : null}
+        </div>
+      )}
+
+      {emptyEntries && !emptySteps ? null : (
       <div className="space-y-2">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
           <p className="text-xs font-semibold text-ink">Response entries</p>
@@ -476,6 +867,7 @@ export function RequestContentSection({
           </ul>
         )}
       </div>
+      )}
 
       {emptyRounds ? null : (
         <div className="space-y-2">
@@ -504,4 +896,74 @@ export function RequestContentSection({
       )}
     </section>
   );
+}
+
+/**
+ * Shared per-request part viewer call (card 020 Phase 1): the single
+ * full-message carrier site (`autoFull`, `full=1`) plus `pageFromStart` for
+ * flattened tool/round carriers. The single paging state machine stays
+ * `TextBlock`; no duplicate fetch logic, no filter, labels structural.
+ */
+function RequestPartText({
+  client,
+  sessionId,
+  requestId,
+  preview,
+  page,
+  isMessage,
+  label,
+  mono = false,
+  emptyLabel = "(no text)",
+}: ContentRequestProps & {
+  preview: ContentTextPreview | null;
+  page: { part: ContentPagingPart; index: number };
+  isMessage: boolean;
+  label?: string;
+  mono?: boolean;
+  emptyLabel?: string;
+}) {
+  const { part, index } = page;
+  return (
+    <TextBlock
+      client={client}
+      sessionId={sessionId}
+      requestId={requestId}
+      preview={preview}
+      label={
+        label ??
+        (part === "prompt" ? "Full message" : isMessage ? "Full step" : "Preview")
+      }
+      mono={mono}
+      emptyLabel={emptyLabel}
+      page={{
+        part,
+        index,
+        ...(isMessage ? { full: true } : {}),
+      }}
+      autoFull={isMessage}
+      pageFromStart={part === "round" || (part === "step" && !isMessage)}
+    />
+  );
+}
+
+/** Shared response-carrier classification (card 020 Phase 1 lift). */
+function responsePartTreatment(entry: ContentResponseEntryPreview) {
+  return classifyResponseEntry(entry);
+}
+
+/** Structural part labels carried over from the dialog (card 020 Phase 1). */
+function stepPartLabel(index: number, role: string): string {
+  return `Step ${index + 1} · ${role}`;
+}
+
+function responsePartLabel(entry: ContentResponseEntryPreview): string {
+  return `Response ${entry.index + 1} · ${entry.kind ?? "text"}${entry.fromSubAgent ? " · sub-agent" : ""}`;
+}
+
+function invocationPartLabel(index: number): string {
+  return `Invocation ${index + 1}`;
+}
+
+function roundPartLabel(index: number): string {
+  return `Round ${index + 1}`;
 }

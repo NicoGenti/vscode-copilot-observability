@@ -1,0 +1,9 @@
+{"kind":0,"v":{"__schemaVersion":3,"__originStore":"editor-chat","version":3,"sessionId":"90909090-9090-4090-8090-909090909090","creationDate":1730010000000,"isImported":false,"initialLocation":"<synthetic oplog location>","requesterUsername":"<synthetic oplog requester>","responderUsername":"<synthetic oplog responder>","requests":[{"requestId":"req-oplog-0","timestamp":1730010001000,"modelId":"synthetic-model-oplog-old","inputState":{"selectedModel":{"identifier":"synthetic-model-oplog-old-identifier"}}}]}}
+{"kind":2,"v":{"requests":[{"requestId":"req-oplog-0","timestamp":1730010001000,"modelId":"synthetic-model-oplog-0"},{"requestId":"req-oplog-1","timestamp":1730010002000}]}}
+{"kind":1,"k":["requests",0,"result","usage"],"v":{"promptTokens":321,"completionTokens":123,"promptTokenDetails":{"cached_tokens":11}}}
+{"kind":1,"k":["requests",0,"result","metadata","sessionId"],"v":"synthetic-service-session-oplog"}
+{"kind":1,"k":["requests",0,"result","metadata","toolCallRounds"],"v":[{"id":"synthetic-oplog-round-1","toolCalls":[{"id":"synthetic-oplog-call-1","name":"synthetic-tool-oplog","arguments":"<synthetic oplog tool arguments>"}]}]}
+{"kind":1,"k":["requests",0,"response"],"v":[{"kind":"mcpServersStarting","id":"synthetic-oplog-mcp","didStartServerIds":["synthetic-mcp-server-oplog"]}]}
+{"kind":1,"k":["requests",1,"requestId"],"v":"req-oplog-1"}
+{"kind":1,"k":["requests",1,"timestamp"],"v":1730010002000}
+{"kind":1,"k":["requests",1,"inputState","selectedModel","identifier"],"v":"synthetic-model-oplog-identifier"}

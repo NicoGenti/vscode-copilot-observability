@@ -38,12 +38,30 @@ import type {
   RawFileRef,
   RawInputState,
   RawMessage,
+  RawModelLimits,
   RawRequestResult,
   RawRequestRow,
   RawResponseEntry,
   RawSession,
+  RawSessionStateAssistantMessage,
+  RawSessionStateAttachment,
+  RawSessionStateCompaction,
   RawSessionStateEvent,
+  RawSessionStateFileEdit,
   RawSessionStateSession,
+  RawSessionStateShellExecution,
+  RawSessionStateShutdown,
+  RawSessionStateSubagent,
+  RawSessionStateSystemMessage,
+  RawSessionStateTitleChanged,
+  RawSessionStateToolError,
+  RawSessionStateToolExecution,
+  RawSessionStateToolRequest,
+  RawSessionStateToolResult,
+  RawSessionStateTurn,
+  RawSessionStateUsageInfo,
+  RawSessionStateUsageRecord,
+  RawSessionStateUserMessage,
   RawSessionStateWorkspace,
   RawStoreChatLink,
   RawStoreScan,
@@ -594,6 +612,148 @@ function sqliteRows(
   }
 }
 
+/**
+ * `chats_v2` projection for the agent-host scan (card 014 Phase 1).
+ *
+ * The live store carries `provider_data` (dossier-verified) plus card 021's
+ * `metadata`/`tombstoned` columns, but an older agent-host schema may predate
+ * them. The fallback is the PRE-021 projection (`provider_data`/`metadata`/
+ * `tombstoned` omitted): a legacy store still surfaces its chat links and the
+ * parent/child surface without titles, and emits no diagnostic (DR-11).
+ */
+function selectAgentHostChatRows(
+  db: DatabaseSync,
+  diagnostics: AdapterDiagnostic[],
+  stats: AdapterStats,
+): Record<string, unknown>[] {
+  try {
+    const rows = db
+      .prepare(
+        "SELECT chat_uri, owner_session_uri, parent_chat, chat_order, is_read, archived, provider_data, metadata, tombstoned FROM chats_v2",
+      )
+      .all();
+    stats.sqliteRows = (stats.sqliteRows ?? 0) + rows.length;
+    return rows;
+  } catch {
+    return sqliteRows(
+      db,
+      "SELECT chat_uri, owner_session_uri, parent_chat, chat_order, is_read, archived FROM chats_v2",
+      AGENT_HOST_RELATIVE_PATH,
+      diagnostics,
+      stats,
+    );
+  }
+}
+
+/**
+ * One session's default-chat `sdkSessionId` candidate.
+ *
+ * Live evidence shows exactly one default chat per session; should a store ever
+ * own several `provider_data`-bearing chats, the winner is deterministic:
+ * lowest `chat_order`, then lexicographically smallest `chat_uri` (see
+ * {@link rememberDefaultChatSdk}). Sub-agent chats (`parent_chat` set) never
+ * enter this map.
+ */
+interface DefaultChatSdkSelection {
+  sdkSessionId: string;
+  chatOrder?: number;
+  chatUri?: string;
+}
+
+/** Keep the deterministic default-chat winner per session (see interface docs). */
+function rememberDefaultChatSdk(
+  bySessionUri: Map<string, DefaultChatSdkSelection>,
+  ownerSessionUri: string,
+  candidate: DefaultChatSdkSelection,
+): void {
+  const existing = bySessionUri.get(ownerSessionUri);
+  if (existing === undefined || isPreferredDefaultChat(candidate, existing)) {
+    bySessionUri.set(ownerSessionUri, candidate);
+  }
+}
+
+function isPreferredDefaultChat(
+  candidate: DefaultChatSdkSelection,
+  current: DefaultChatSdkSelection,
+): boolean {
+  const candidateOrder = candidate.chatOrder ?? Number.POSITIVE_INFINITY;
+  const currentOrder = current.chatOrder ?? Number.POSITIVE_INFINITY;
+  if (candidateOrder !== currentOrder) return candidateOrder < currentOrder;
+  const candidateUri = candidate.chatUri ?? "\uffff";
+  const currentUri = current.chatUri ?? "\uffff";
+  return candidateUri < currentUri;
+}
+
+/**
+ * Extract ONLY `sdkSessionId` from `chats_v2.provider_data` (DR-2).
+ *
+ * Tolerant by contract (DR-11): NULL/missing, malformed JSON, non-object JSON,
+ * a non-string value, an empty string or a value that is not id-shaped all
+ * yield `undefined`, which keeps today's uuid-based join. No other provider
+ * payload field is read, and the value never enters diagnostics or logs.
+ */
+function sdkSessionIdFromProviderData(providerData: string | undefined): string | undefined {
+  if (providerData === undefined) return undefined;
+  const trimmed = providerData.trim();
+  if (trimmed.length === 0) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return undefined;
+  }
+  const record = asRecord(parsed);
+  if (record === undefined) return undefined;
+  const value = record.sdkSessionId;
+  if (typeof value !== "string") return undefined;
+  const sdkSessionId = value.trim();
+  if (sdkSessionId.length === 0) return undefined;
+  return STRUCTURAL_ID_PATTERN.test(sdkSessionId) ? sdkSessionId : undefined;
+}
+
+/**
+ * Extract ONLY `data.summary` / `data.titleSource` from `chats_v2.metadata`
+ * (card 021 Phase 1, DR-2). `metadata` is the JSON envelope
+ * `{"data":…,"metadataVersion":…}`; `data` may be an object or a JSON-encoded
+ * string. NULL/missing/malformed/non-object/empty values yield `undefined`
+ * without a throw or diagnostic (DR-11); no other metadata key is read.
+ */
+function chatTitleFromMetadata(
+  metadata: string | undefined,
+): { title: string; source?: "user" | "agent" | "auto" } | undefined {
+  if (metadata === undefined) return undefined;
+  const trimmed = metadata.trim();
+  if (trimmed.length === 0) return undefined;
+  let envelope: unknown;
+  try {
+    envelope = JSON.parse(trimmed);
+  } catch {
+    return undefined;
+  }
+  const envelopeRecord = asRecord(envelope);
+  if (envelopeRecord === undefined) return undefined;
+  let rawData: unknown = envelopeRecord.data;
+  if (typeof rawData === "string") {
+    const dataText = rawData.trim();
+    if (dataText.length === 0) return undefined;
+    try {
+      rawData = JSON.parse(dataText);
+    } catch {
+      return undefined;
+    }
+  }
+  const data = asRecord(rawData);
+  if (data === undefined) return undefined;
+  const summary = data.summary;
+  if (typeof summary !== "string" || summary.trim().length === 0) return undefined;
+  const rawSource = data.titleSource;
+  const source =
+    rawSource === "user" || rawSource === "agent" || rawSource === "auto"
+      ? rawSource
+      : undefined;
+  return source === undefined ? { title: summary } : { title: summary, source };
+}
+
 function scanAgentHostStore(
   db: DatabaseSync,
   diagnostics: AdapterDiagnostic[],
@@ -610,6 +770,7 @@ function scanAgentHostStore(
   );
 
   const copilotSessionUris = new Set<string>();
+  const agentHostSessionsByUri = new Map<string, RawStoreSession>();
   let filteredTotal = 0;
   for (const row of sessionRows) {
     const sessionUri = stringField(row, "session_uri");
@@ -622,7 +783,7 @@ function scanAgentHostStore(
       continue;
     }
     copilotSessionUris.add(sessionUri);
-    stores.sessions.push({
+    const session: RawStoreSession = {
       store: "agent-host",
       sessionId: sessionUri,
       provider,
@@ -630,7 +791,9 @@ function scanAgentHostStore(
       modifiedTime: numberField(row, "modified_time"),
       external: sqliteBooleanField(row, "external"),
       chatBacking: sqliteBooleanField(row, "is_chat_backing"),
-    });
+    };
+    stores.sessions.push(session);
+    agentHostSessionsByUri.set(sessionUri, session);
   }
 
   if (filteredTotal > 0) {
@@ -643,13 +806,11 @@ function scanAgentHostStore(
 
   if (copilotSessionUris.size === 0) return;
 
-  const chatRows = sqliteRows(
-    db,
-    "SELECT chat_uri, owner_session_uri, parent_chat, chat_order, is_read, archived FROM chats_v2",
-    AGENT_HOST_RELATIVE_PATH,
-    diagnostics,
-    stats,
-  );
+  const chatRows = selectAgentHostChatRows(db, diagnostics, stats);
+  // Session -> `provider_data.sdkSessionId` of its DEFAULT chat. Filled while
+  // walking the chat rows and attached to the session records afterwards, so
+  // `scanCopilotCliStore()` can consume the mapping in the same pass.
+  const defaultChatSdkBySessionUri = new Map<string, DefaultChatSdkSelection>();
   for (const row of chatRows) {
     const ownerSessionUri = stringField(row, "owner_session_uri");
     if (ownerSessionUri === undefined || !copilotSessionUris.has(ownerSessionUri)) continue;
@@ -665,7 +826,30 @@ function scanAgentHostStore(
     if (isRead !== undefined) chatLink.isRead = isRead;
     const archived = sqliteBooleanField(row, "archived");
     if (archived !== undefined) chatLink.archived = archived;
+    const tombstoned = sqliteBooleanField(row, "tombstoned");
+    if (tombstoned !== undefined) chatLink.tombstoned = tombstoned;
+    const title = chatTitleFromMetadata(stringField(row, "metadata"));
+    if (title !== undefined) {
+      chatLink.chatTitle = title.title;
+      if (title.source !== undefined) chatLink.chatTitleSource = title.source;
+    }
     stores.chatLinks.push(chatLink);
+
+    // The default chat is the session-owned row WITHOUT `parent_chat` (live
+    // evidence: one default + sub-agent chats that always carry it). Only its
+    // `provider_data.sdkSessionId` is read (DR-2); sub-agent chats never join.
+    if (parentChat !== undefined && parentChat.length > 0) continue;
+    const sdkSessionId = sdkSessionIdFromProviderData(stringField(row, "provider_data"));
+    if (sdkSessionId === undefined) continue;
+    rememberDefaultChatSdk(defaultChatSdkBySessionUri, ownerSessionUri, {
+      sdkSessionId,
+      chatOrder,
+      chatUri,
+    });
+  }
+  for (const [ownerSessionUri, selection] of defaultChatSdkBySessionUri) {
+    const session = agentHostSessionsByUri.get(ownerSessionUri);
+    if (session !== undefined) session.sdkSessionId = selection.sdkSessionId;
   }
 
   const project = readAgentHostProjectMappings(
@@ -750,6 +934,12 @@ function scanCopilotCliStore(
     stores.sessions.push(session);
   }
 
+  // Card 014 Phase 1 join surface: the agent-host store is scanned first in
+  // this pass, so its session records already carry the default chat's
+  // `sdkSessionId`. Usage recorded under that id is re-keyed to the owning
+  // agent-host session; the raw usage rows and chat links stay untouched.
+  const sessionIdBySdkSessionId = agentHostSessionIdsBySdkSessionId(stores.sessions);
+
   const usageRows = sqliteRows(
     db,
     "SELECT session_id, turn_index, agent_id, parent_tool_call_id, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, duration_ms, time_to_first_token_ms, initiator, created_at, event_id FROM assistant_usage_events",
@@ -780,7 +970,7 @@ function scanCopilotCliStore(
     // Every `assistant_usage_events` row is a real request: emitting it here
     // (not in core) keeps the store schema knowledge in the adapter and lets
     // the existing accumulator/merge path attribute tokens unchanged.
-    const requestRow = storeUsageRequestRow(usage);
+    const requestRow = storeUsageRequestRow(usage, sessionIdBySdkSessionId);
     if (requestRow !== undefined) requestRows.push(requestRow);
   }
 }
@@ -800,12 +990,45 @@ function storeSessionTail(value: string | undefined): string | undefined {
 }
 
 /**
+ * Map each known default-chat `sdkSessionId` to the owning agent-host
+ * session's store-qualified id (`cli-<session tail>`).
+ *
+ * Built from the agent-host rows already scanned in the same pass. If two
+ * sessions ever claim the same sdkSessionId, the lexicographically smallest
+ * qualified id wins, so the mapping stays scan-order independent.
+ */
+function agentHostSessionIdsBySdkSessionId(
+  sessions: readonly RawStoreSession[],
+): ReadonlyMap<string, string> {
+  const bySdkSessionId = new Map<string, string>();
+  for (const session of sessions) {
+    if (session.store !== "agent-host") continue;
+    const sdkSessionId = session.sdkSessionId;
+    if (sdkSessionId === undefined) continue;
+    const sessionTail = storeSessionTail(session.sessionId);
+    if (sessionTail === undefined) continue;
+    const qualifiedId = `cli-${sessionTail}`;
+    if (!STRUCTURAL_ID_PATTERN.test(qualifiedId)) continue;
+    const existing = bySdkSessionId.get(sdkSessionId);
+    if (existing === undefined || qualifiedId < existing) {
+      bySdkSessionId.set(sdkSessionId, qualifiedId);
+    }
+  }
+  return bySdkSessionId;
+}
+
+/**
  * Deterministic request id for one usage event.
  *
  * Derivation (documented for the API contract):
  * - `event_id` present and id-shaped → `usage-<uuid>-<event_id>`;
  * - otherwise a content-free SHA-256 prefix over
  *   `session uuid | turn_index | agent_id | created_at | model`.
+ *
+ * `rawSessionId` is ALWAYS the `assistant_usage_events.session_id` tail — the
+ * store's own id, never the re-keyed agent-host session id (card 014 Phase 1).
+ * The re-keying therefore changes only `RawRequestRow.sessionId`, so ids stay
+ * stable across the join and cannot duplicate or renumber on a re-scan.
  *
  * Both forms satisfy `/^[A-Za-z0-9._-]{1,128}$/`, so two scans of unchanged
  * storage yield byte-identical request ids and the id can pass the DR-3 gate
@@ -838,9 +1061,19 @@ function usageEventRequestId(rawSessionId: string, usage: RawStoreUsageEvent): s
  * `time_to_first_token_ms` becomes the request wait. The turns table is never
  * read: content columns stay unread per the structure-only census.
  */
-function storeUsageRequestRow(usage: RawStoreUsageEvent): RawRequestRow | undefined {
-  const rawSessionId = storeSessionTail(usage.sessionId);
-  if (rawSessionId === undefined) return undefined;
+function storeUsageRequestRow(
+  usage: RawStoreUsageEvent,
+  sessionIdBySdkSessionId: ReadonlyMap<string, string>,
+): RawRequestRow | undefined {
+  const usageSessionTail = storeSessionTail(usage.sessionId);
+  if (usageSessionTail === undefined) return undefined;
+
+  // Card 014 Phase 1: a usage row recorded under the default chat's
+  // `provider_data.sdkSessionId` belongs to the owning agent-host session, so
+  // the emitted key is that session's `cli-<session tail>`. Coincident ids and
+  // missing/malformed `provider_data` miss the map and keep today's
+  // `cli-<store tail>` keying (DR-11 fallback).
+  const sessionId = sessionIdBySdkSessionId.get(usageSessionTail) ?? `cli-${usageSessionTail}`;
 
   const row: RawRequestRow = {
     workspaceHash: "copilot-cli",
@@ -850,12 +1083,17 @@ function storeUsageRequestRow(usage: RawStoreUsageEvent): RawRequestRow | undefi
     // Store-qualified session id. `cli-` (not `cli:`) because core's DR-3 id
     // gate accepts only `/^[A-Za-z0-9._-]{1,128}$/`; core adds the matching
     // synthetic session under the same id.
-    sessionId: `cli-${rawSessionId}`,
-    requestId: usageEventRequestId(rawSessionId, usage),
+    sessionId,
+    requestId: usageEventRequestId(usageSessionTail, usage),
   };
 
   const timestamp = parseIsoTimestamp(usage.createdAt);
   if (timestamp !== undefined) row.timestamp = timestamp;
+  // Card 022 P1: the usage row's `agent_id` is the same attribution key as the
+  // `subagent.*` envelope `agentId`; core projects it through `agentIdFor` so
+  // `requests[].agentId` joins the invocation rows client-side.
+  const usageAgentId = usage.agentId?.trim();
+  if (usageAgentId !== undefined && usageAgentId.length > 0) row.agentId = usageAgentId;
   if (usage.model !== undefined && usage.model.length > 0) row.modelId = usage.model;
   if (usage.durationMs !== undefined) row.elapsedMs = usage.durationMs;
   if (usage.timeToFirstTokenMs !== undefined) row.timeSpentWaiting = usage.timeToFirstTokenMs;
@@ -916,6 +1154,11 @@ function sqliteBooleanField(record: Record<string, unknown>, key: string): boole
   const value = record[key];
   if (typeof value === "boolean") return value;
   if (typeof value === "number") return value !== 0;
+  if (typeof value === "string") {
+    const normalized = value.trim().toLowerCase();
+    if (normalized === "1" || normalized === "true") return true;
+    if (normalized === "0" || normalized === "false") return false;
+  }
   return undefined;
 }
 
@@ -998,6 +1241,7 @@ async function scanSessionState(
       );
     }
 
+    const contextTokenLimit = contextTokenLimitFromEvents(events);
     sessions.push({
       sessionId,
       relativePath,
@@ -1006,6 +1250,7 @@ async function scanSessionState(
       eventsPresent,
       eventCount: events.length,
       events,
+      ...(contextTokenLimit === undefined ? {} : { contextTokenLimit }),
     });
   }
 
@@ -1088,6 +1333,8 @@ async function readSessionStateEvents(
       const event: RawSessionStateEvent = {};
       assignString(event, "id", record, "id");
       assignString(event, "type", record, "type");
+      assignString(event, "agentId", record, "agentId");
+      assignString(event, "occurredAt", record, "occurredAt");
       assignString(event, "parentId", record, "parentId");
       const timestamp = record.timestamp;
       if (
@@ -1097,7 +1344,10 @@ async function readSessionStateEvents(
         event.timestamp = timestamp;
       }
       const data = asRecord(record.data);
-      if (data !== undefined) event.data = data;
+      if (data !== undefined) {
+        event.data = data;
+        extractSessionStateCarriers(event, data);
+      }
       events.push(event);
     }
   } catch {
@@ -1110,6 +1360,259 @@ async function readSessionStateEvents(
     lines.close();
     stream.destroy();
   }
+}
+
+/**
+ * Extract the probe-verified typed carriers from one modeled `events.jsonl`
+ * record (card 015 Phase 1).
+ *
+ * Additive by construction: `event.data` keeps the whole raw record and is
+ * never replaced. Only the five probe-verified types get a carrier; an unknown
+ * type is left raw (skip, DR-11), and a missing/drifted field yields a typed
+ * partial instead of a throw. Diagnostics are never emitted from here — no
+ * content ever leaves this function except on the event itself (DR-2).
+ */
+function extractSessionStateCarriers(
+  event: RawSessionStateEvent,
+  data: Record<string, unknown>,
+): void {
+  switch (event.type) {
+    case "user.message": {
+      const carrier: RawSessionStateUserMessage = {};
+      assignString(carrier, "content", data, "content");
+      assignString(carrier, "messageId", data, "messageId");
+      assignString(carrier, "turnId", data, "turnId");
+      assignString(carrier, "interactionId", data, "interactionId");
+      assignString(carrier, "parentAgentTaskId", data, "parentAgentTaskId");
+      const attachments = sessionStateAttachments(data.attachments);
+      if (attachments !== undefined) carrier.attachments = attachments;
+      event.userMessage = carrier;
+      return;
+    }
+    case "assistant.message": {
+      const carrier: RawSessionStateAssistantMessage = {};
+      assignString(carrier, "content", data, "content");
+      assignString(carrier, "reasoningText", data, "reasoningText");
+      assignString(carrier, "messageId", data, "messageId");
+      assignString(carrier, "model", data, "model");
+      const toolRequests = sessionStateToolRequests(data.toolRequests);
+      if (toolRequests !== undefined) carrier.toolRequests = toolRequests;
+      event.assistantMessage = carrier;
+      return;
+    }
+    case "tool.execution_start":
+    case "tool.execution_complete": {
+      const carrier: RawSessionStateToolExecution = {};
+      assignString(carrier, "toolCallId", data, "toolCallId");
+      assignString(carrier, "toolName", data, "toolName");
+      if (data.arguments !== undefined) carrier.arguments = data.arguments;
+      assignString(carrier, "turnId", data, "turnId");
+      assignString(carrier, "model", data, "model");
+      if (typeof data.success === "boolean") carrier.success = data.success;
+      const result = sessionStateToolResult(data.result);
+      if (result !== undefined) carrier.result = result;
+      const error = sessionStateToolError(data.error);
+      if (error !== undefined) carrier.error = error;
+      const fileEdits = sessionStateFileEdits(data.fileEdits);
+      if (fileEdits !== undefined) carrier.fileEdits = fileEdits;
+      const shellExecution = sessionStateShellExecution(data.shellExecution);
+      if (shellExecution !== undefined) carrier.shellExecution = shellExecution;
+      event.toolExecution = carrier;
+      return;
+    }
+    case "assistant.turn_start":
+    case "assistant.turn_end": {
+      const carrier: RawSessionStateTurn = {};
+      assignString(carrier, "turnId", data, "turnId");
+      assignString(carrier, "interactionId", data, "interactionId");
+      assignString(carrier, "agentMode", data, "agentMode");
+      assignString(carrier, "parentToolCallId", data, "parentToolCallId");
+      event.turn = carrier;
+      return;
+    }
+    case "subagent.started":
+    case "subagent.completed":
+    case "subagent.failed": {
+      // Status comes from the event type; `agentDescription` is never read (DR-2).
+      const carrier: RawSessionStateSubagent = {};
+      assignString(carrier, "toolCallId", data, "toolCallId");
+      assignString(carrier, "agentName", data, "agentName");
+      assignString(carrier, "agentDisplayName", data, "agentDisplayName");
+      assignString(carrier, "model", data, "model");
+      assignString(carrier, "parentToolCallId", data, "parentToolCallId");
+      assignString(carrier, "agentType", data, "agentType");
+      assignString(carrier, "executionMode", data, "executionMode");
+      assignNumber(carrier, "totalTokens", data, "totalTokens");
+      assignNumber(carrier, "totalToolCalls", data, "totalToolCalls");
+      assignNumber(carrier, "durationMs", data, "durationMs");
+      event.subagent = carrier;
+      return;
+    }
+    case "session.usage_info": {
+      const carrier: RawSessionStateUsageInfo = {};
+      assignNumber(carrier, "currentTokens", data, "currentTokens");
+      assignNumber(carrier, "tokenLimit", data, "tokenLimit");
+      assignNumber(carrier, "messagesLength", data, "messagesLength");
+      event.usageInfo = carrier;
+      return;
+    }
+    case "session.usage_record": {
+      const carrier: RawSessionStateUsageRecord = {};
+      const usage = asRecord(data.usage);
+      const maxPromptTokens = usage === undefined ? undefined : numberField(usage, "maxPromptTokens");
+      if (maxPromptTokens !== undefined && maxPromptTokens > 0) {
+        carrier.usage = { maxPromptTokens };
+      }
+      event.usageRecord = carrier;
+      return;
+    }
+    case "session.title_changed": {
+      const carrier: RawSessionStateTitleChanged = {};
+      assignString(carrier, "title", data, "title");
+      event.titleChanged = carrier;
+      return;
+    }
+    case "session.shutdown": {
+      const carrier: RawSessionStateShutdown = {};
+      assignNumber(carrier, "currentTokens", data, "currentTokens");
+      assignNumber(carrier, "systemTokens", data, "systemTokens");
+      assignNumber(carrier, "conversationTokens", data, "conversationTokens");
+      assignNumber(carrier, "toolDefinitionsTokens", data, "toolDefinitionsTokens");
+      event.shutdown = carrier;
+      return;
+    }
+    case "session.compaction_start":
+    case "session.compaction_complete": {
+      const carrier: RawSessionStateCompaction = {};
+      assignNumber(carrier, "systemTokens", data, "systemTokens");
+      assignNumber(carrier, "conversationTokens", data, "conversationTokens");
+      assignNumber(carrier, "toolDefinitionsTokens", data, "toolDefinitionsTokens");
+      assignNumber(carrier, "currentTokens", data, "currentTokens");
+      assignNumber(carrier, "tokenLimit", data, "tokenLimit");
+      assignNumber(carrier, "targetPromptTokenLimit", data, "targetPromptTokenLimit");
+      if (event.type === "session.compaction_complete") {
+        assignNumber(carrier, "preCompactionTokens", data, "preCompactionTokens");
+        assignNumber(carrier, "postCompactionTokens", data, "postCompactionTokens");
+        assignNumber(carrier, "tokensRemoved", data, "tokensRemoved");
+      }
+      event.compaction = carrier;
+      return;
+    }
+    case "system.message": {
+      const carrier: RawSessionStateSystemMessage = {};
+      assignString(carrier, "content", data, "content");
+      assignString(carrier, "messageId", data, "messageId");
+      assignString(carrier, "turnId", data, "turnId");
+      event.systemMessage = carrier;
+      return;
+    }
+    default:
+      return;
+  }
+}
+
+/** Native CLI context limit: first finite usage_info.tokenLimit, else usage_record. */
+function contextTokenLimitFromEvents(
+  events: readonly RawSessionStateEvent[],
+): number | undefined {
+  let tokenLimit: number | undefined;
+  let maxPrompt: number | undefined;
+  for (const event of events) {
+    if (event.type === "session.usage_info" && tokenLimit === undefined) {
+      const value = event.usageInfo?.tokenLimit;
+      if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+        tokenLimit = value;
+      }
+    } else if (event.type === "session.usage_record" && maxPrompt === undefined) {
+      const value = event.usageRecord?.usage?.maxPromptTokens;
+      if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+        maxPrompt = value;
+      }
+    }
+  }
+  return tokenLimit ?? maxPrompt;
+}
+
+/** Attachment metadata only: no asset content is ever read into the carrier. */
+function sessionStateAttachments(value: unknown): RawSessionStateAttachment[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const attachments: RawSessionStateAttachment[] = [];
+  for (const entry of value) {
+    const record = asRecord(entry);
+    if (record === undefined) continue;
+    const attachment: RawSessionStateAttachment = {};
+    assignString(attachment, "type", record, "type");
+    assignString(attachment, "path", record, "path");
+    assignString(attachment, "displayName", record, "displayName");
+    assignString(attachment, "assetId", record, "assetId");
+    assignString(attachment, "mimeType", record, "mimeType");
+    assignNumber(attachment, "byteLength", record, "byteLength");
+    attachments.push(attachment);
+  }
+  return attachments;
+}
+
+function sessionStateToolRequests(value: unknown): RawSessionStateToolRequest[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const requests: RawSessionStateToolRequest[] = [];
+  for (const entry of value) {
+    const record = asRecord(entry);
+    if (record === undefined) continue;
+    const request: RawSessionStateToolRequest = {};
+    assignString(request, "toolCallId", record, "toolCallId");
+    assignString(request, "name", record, "name");
+    if (record.arguments !== undefined) request.arguments = record.arguments;
+    assignString(request, "type", record, "type");
+    assignString(request, "intentionSummary", record, "intentionSummary");
+    assignString(request, "toolTitle", record, "toolTitle");
+    assignString(request, "mcpServerName", record, "mcpServerName");
+    assignString(request, "mcpToolName", record, "mcpToolName");
+    requests.push(request);
+  }
+  return requests;
+}
+
+function sessionStateToolResult(value: unknown): RawSessionStateToolResult | undefined {
+  const record = asRecord(value);
+  if (record === undefined) return undefined;
+  const result: RawSessionStateToolResult = {};
+  assignString(result, "content", record, "content");
+  assignString(result, "detailedContent", record, "detailedContent");
+  if ("structuredContent" in record) result.structuredContent = record.structuredContent;
+  return result;
+}
+
+function sessionStateToolError(value: unknown): RawSessionStateToolError | undefined {
+  const record = asRecord(value);
+  if (record === undefined) return undefined;
+  const error: RawSessionStateToolError = {};
+  assignString(error, "message", record, "message");
+  assignString(error, "code", record, "code");
+  return error;
+}
+
+function sessionStateFileEdits(value: unknown): RawSessionStateFileEdit[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const edits: RawSessionStateFileEdit[] = [];
+  for (const entry of value) {
+    const record = asRecord(entry);
+    if (record === undefined) continue;
+    const edit: RawSessionStateFileEdit = {};
+    assignString(edit, "path", record, "path");
+    assignString(edit, "kind", record, "kind");
+    edits.push(edit);
+  }
+  return edits;
+}
+
+function sessionStateShellExecution(
+  value: unknown,
+): RawSessionStateShellExecution | undefined {
+  const record = asRecord(value);
+  if (record === undefined) return undefined;
+  const execution: RawSessionStateShellExecution = {};
+  assignNumber(execution, "exitCode", record, "exitCode");
+  return execution;
 }
 
 async function scanSnapshotFile(
@@ -1817,9 +2320,23 @@ function buildRequestRow(
   if (timestamp !== undefined) row.timestamp = timestamp;
   else diagnostics.push(missingField(file, "missing-request-field", "timestamp"));
 
+  // Card 017 M1: the model still renders from `inputState.selectedModel.identifier`
+  // when `requests[].modelId` is absent, so only diagnose when BOTH are missing.
+  const selectedModelRecord = asRecord(asRecord(request.inputState)?.selectedModel);
+  const selectedModelIdentifier =
+    selectedModelRecord === undefined ? undefined : stringField(selectedModelRecord, "identifier");
+  // Card 019 Phase 1: project the model limits tolerantly from
+  // `selectedModel.metadata`; only finite numbers > 0 survive, per field.
+  const modelLimits = modelLimitsFromRecord(
+    selectedModelRecord === undefined ? undefined : asRecord(selectedModelRecord.metadata),
+  );
+  if (modelLimits !== undefined) row.modelLimits = modelLimits;
+
   const modelId = stringField(request, "modelId");
   if (modelId !== undefined) row.modelId = modelId;
-  else diagnostics.push(missingField(file, "missing-request-field", "modelId"));
+  else if (selectedModelIdentifier === undefined) {
+    diagnostics.push(missingField(file, "missing-request-field", "modelId"));
+  }
 
   const message = asRecord(request.message);
   if (message !== undefined) row.message = message as unknown as RawMessage;
@@ -1872,6 +2389,15 @@ function buildRequestRow(
   const inputState = asRecord(request.inputState);
   if (inputState !== undefined) row.inputState = inputState as unknown as RawInputState;
 
+  // Card 017 Phase 1: agent identity and model-identifier fallback. Absence is
+  // not a diagnostic (DR-11): Class A rows and older patches never carry them.
+  const agent = asRecord(request.agent);
+  if (agent !== undefined) {
+    const agentId = stringField(agent, "id");
+    if (agentId !== undefined) row.agentId = agentId;
+  }
+  if (selectedModelIdentifier !== undefined) row.selectedModelIdentifier = selectedModelIdentifier;
+
   return row;
 }
 
@@ -1890,6 +2416,21 @@ function missingField(
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
   return value as Record<string, unknown>;
+}
+
+/** Finite positive model limits from a metadata record, each field optional. */
+function modelLimitsFromRecord(
+  record: Record<string, unknown> | undefined,
+): RawModelLimits | undefined {
+  if (record === undefined) return undefined;
+  const limits: RawModelLimits = {};
+  const input = numberField(record, "maxInputTokens");
+  if (input !== undefined && input > 0) limits.maxInputTokens = input;
+  const output = numberField(record, "maxOutputTokens");
+  if (output !== undefined && output > 0) limits.maxOutputTokens = output;
+  const window = numberField(record, "maxContextWindowTokens");
+  if (window !== undefined && window > 0) limits.maxContextWindowTokens = window;
+  return Object.keys(limits).length > 0 ? limits : undefined;
 }
 
 function stringField(record: Record<string, unknown>, key: string): string | undefined {
@@ -1941,8 +2482,25 @@ export type {
   RawOpLogRootLine,
   RawRequestRow,
   RawSession,
+  RawSessionStateAssistantMessage,
+  RawSessionStateAttachment,
+  RawSessionStateCompaction,
   RawSessionStateEvent,
+  RawSessionStateFileEdit,
   RawSessionStateSession,
+  RawSessionStateShellExecution,
+  RawSessionStateShutdown,
+  RawSessionStateSubagent,
+  RawSessionStateSystemMessage,
+  RawSessionStateTitleChanged,
+  RawSessionStateToolError,
+  RawSessionStateToolExecution,
+  RawSessionStateToolRequest,
+  RawSessionStateToolResult,
+  RawSessionStateTurn,
+  RawSessionStateUsageInfo,
+  RawSessionStateUsageRecord,
+  RawSessionStateUserMessage,
   RawSessionStateWorkspace,
   RawSnapshotRequest,
   RawStoreChatLink,
@@ -1964,10 +2522,13 @@ export type {
   RawModelMetadata,
   RawReasoningMetadata,
   RawReasoningResponseEntry,
+  RawRequestAgent,
   RawRequestMetadata,
   RawRequestResult,
   RawRequestSummary,
   RawRequestTimings,
+  RawRequestUsage,
+  RawRequestUsageDetails,
   RawResponseEntry,
   RawRoundThinking,
   RawSelectedModel,

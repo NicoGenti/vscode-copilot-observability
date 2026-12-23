@@ -53,30 +53,30 @@
   color-scheme: dark;
 
   --glass-base: #070910;
-  --glass-panel: rgba(20, 24, 34, 0.62);
-  --glass-raised: rgba(34, 40, 54, 0.72);
-  --glass-input: rgba(8, 10, 16, 0.72);
-  --glass-toast: rgba(26, 31, 43, 0.9);
+  --glass-panel: rgba(16, 20, 30, 0.72);
+  --glass-raised: rgba(26, 31, 44, 0.78);
+  --glass-input: rgba(9, 11, 18, 0.78);
+  --glass-toast: rgba(21, 26, 37, 0.94);
 
   --glass-text-primary: #f3f6fc;
   --glass-text-secondary: #c9d2e0;
   --glass-text-muted: #a4aec0;
   --glass-text-inverse: #081018;
 
-  --glass-accent: #6f9dfb;
-  --glass-accent-text: #aac8ff;
-  --glass-danger: #ff9fa8;
-  --glass-success: #88dfb0;
-  --glass-warning: #ffd189;
+  --glass-accent: #6d94e8;
+  --glass-accent-text: #a6c2f2;
+  --glass-danger: #f59ca6;
+  --glass-success: #84d6aa;
+  --glass-warning: #f6cb84;
 
-  --glass-border-hairline: rgba(255, 255, 255, 0.1);
-  --glass-border-control: rgba(255, 255, 255, 0.5);
-  --glass-focus-ring: #98bbff;
+  --glass-border-hairline: rgba(154, 178, 224, 0.12);
+  --glass-border-control: rgba(190, 208, 242, 0.46);
+  --glass-focus-ring: #94b6f4;
 
-  --glass-chart-bar: #7aa7ff;
-  --glass-chart-line: #b3a4ff;
-  --glass-chart-grid: rgba(255, 255, 255, 0.08);
-  --glass-chart-tooltip-bg: rgba(16, 20, 28, 0.94);
+  --glass-chart-bar: #7199e6;
+  --glass-chart-line: #a79ce8;
+  --glass-chart-grid: rgba(255, 255, 255, 0.16);
+  --glass-chart-tooltip-bg: rgba(13, 17, 26, 0.96);
 }
 
 /*
@@ -126,9 +126,21 @@ body {
   min-height: 100vh;
   background-color: var(--glass-base);
   background-image:
-    radial-gradient(1100px 720px at 12% -10%, rgba(111, 157, 251, 0.16), transparent 62%),
-    radial-gradient(900px 620px at 92% 4%, rgba(179, 164, 255, 0.12), transparent 58%),
-    radial-gradient(760px 520px at 50% 118%, rgba(136, 223, 176, 0.08), transparent 64%);
+    radial-gradient(
+      1100px 720px at 12% -10%,
+      color-mix(in srgb, var(--glass-accent) 16%, transparent),
+      transparent 62%
+    ),
+    radial-gradient(
+      900px 620px at 92% 4%,
+      color-mix(in srgb, var(--glass-chart-line) 12%, transparent),
+      transparent 58%
+    ),
+    radial-gradient(
+      760px 520px at 50% 118%,
+      color-mix(in srgb, var(--glass-success) 8%, transparent),
+      transparent 64%
+    );
   background-attachment: fixed;
   color: var(--glass-text-primary);
   font-family: var(--font-sans, system-ui, -apple-system, "Segoe UI", sans-serif);
@@ -137,7 +149,7 @@ body {
 }
 
 ::selection {
-  background: rgba(111, 157, 251, 0.4);
+  background: color-mix(in srgb, var(--glass-accent) 40%, transparent);
   color: var(--glass-text-primary);
 }
 
@@ -178,6 +190,39 @@ body {
 
 .glass-input::placeholder {
   color: var(--glass-text-muted);
+}
+
+/*
+ * Context-panel primitives (card 018 Phase 4): CSS-only cosmetics built from
+ * the existing glass tokens. Phase 5 applies them via className; no logic here.
+ */
+.context-ring {
+  display: inline-grid;
+  place-items: center;
+}
+
+.context-ring-track {
+  fill: none;
+  stroke: var(--glass-chart-grid);
+}
+
+.context-ring-fill {
+  fill: none;
+  stroke: var(--glass-chart-bar);
+}
+
+.context-strip {
+  display: grid;
+  gap: 0.5rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--glass-border-hairline);
+}
+
+.metric-card {
+  padding: 0.75rem;
+  border: 1px solid var(--glass-border-hairline);
+  border-radius: var(--radius-glass-sm, 12px);
+  background-color: var(--glass-raised);
 }
 
 /* -------------------------------------------------------------------- controls */
@@ -252,33 +297,33 @@ body {
 }
 
 .badge[data-tone="up"] {
-  border-color: rgba(136, 223, 176, 0.5);
+  border-color: color-mix(in srgb, var(--glass-success) 50%, transparent);
   color: var(--glass-success);
 }
 
 .badge[data-tone="down"] {
-  border-color: rgba(255, 159, 168, 0.5);
+  border-color: color-mix(in srgb, var(--glass-danger) 50%, transparent);
   color: var(--glass-danger);
 }
 
 .badge[data-tone="accent"] {
-  border-color: rgba(111, 157, 251, 0.5);
+  border-color: color-mix(in srgb, var(--glass-accent) 50%, transparent);
   color: var(--glass-accent-text);
 }
 
 /* Guardrail state pills: color plus the state word are both rendered. */
 .badge[data-tone="ok"] {
-  border-color: rgba(136, 223, 176, 0.5);
+  border-color: color-mix(in srgb, var(--glass-success) 50%, transparent);
   color: var(--glass-success);
 }
 
 .badge[data-tone="warn"] {
-  border-color: rgba(255, 209, 137, 0.5);
+  border-color: color-mix(in srgb, var(--glass-warning) 50%, transparent);
   color: var(--glass-warning);
 }
 
 .badge[data-tone="exceeded"] {
-  border-color: rgba(255, 159, 168, 0.5);
+  border-color: color-mix(in srgb, var(--glass-danger) 50%, transparent);
   color: var(--glass-danger);
 }
 
@@ -288,7 +333,7 @@ body {
   position: fixed;
   inset: 0;
   z-index: 50;
-  background-color: rgba(4, 6, 11, 0.72);
+  background-color: color-mix(in srgb, var(--glass-base) 72%, transparent);
   -webkit-backdrop-filter: blur(6px);
   backdrop-filter: blur(6px);
 }
@@ -303,6 +348,16 @@ body {
   overflow-y: auto;
   padding: 1.5rem;
   transform: translate(-50%, -50%);
+}
+
+/*
+ * Card 022 P2: viewport-sized dialog variant (subagent trajectory modal).
+ * Extends the base shell with the existing tokens only; the internal scroll
+ * stays on `.dialog-content`.
+ */
+.dialog-content-wide {
+  width: min(92vw, 1100px);
+  max-height: min(90vh, calc(100vh - 2rem));
 }
 
 /* Radix Tabs triggers. */

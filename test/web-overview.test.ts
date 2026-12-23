@@ -427,6 +427,24 @@ test("ChartPager pages all three chart groups with labelled arrow buttons", asyn
   assert.ok(source.includes("No model usage recorded yet."));
 });
 
+test("all three ChartPager y-axes tick compactly with no negative left margin (022 smoke)", async () => {
+  const source = await readFile(join(WEB_ROOT, "components", "ChartPager.tsx"), "utf8");
+
+  // Owner smoke fix round 2 (plan 022): the Attività line, the Modelli bars
+  // and the Sessioni line all format y ticks compactly so wide values fit the
+  // axis width, matching the session charts fix.
+  assert.equal(source.match(/tickFormatter=\{formatAxisTokens\}/g)?.length, 3);
+  assert.ok(source.includes("formatAxisTokens"), "ChartPager wires the compact formatter");
+  assert.equal(source.includes("left: -18"), false, "ChartPager keeps no negative left margin");
+  assert.equal(
+    source.match(/margin=\{\{ top: 8, right: 8, bottom: 8, left: 0 \}\}/g)?.length,
+    3,
+    "all three chart margins pin left at 0",
+  );
+  // Exact values stay in tooltips and aria summaries via formatTokens.
+  assert.ok(source.includes("formatTokens("), "ChartPager keeps exact value formatting");
+});
+
 test("OverviewFilterBar wires presets, the multiselect and the inline banner", async () => {
   const source = await readFile(
     join(WEB_ROOT, "components", "OverviewFilterBar.tsx"),
@@ -439,6 +457,52 @@ test("OverviewFilterBar wires presets, the multiselect and the inline banner", a
   assert.ok(source.includes("groupFilterValue"));
   assert.ok(source.includes('role="alert"'));
   assert.equal(/localStorage|sessionStorage/.test(source), false);
+});
+
+test("Overview filter panel lifts the projects dropdown above the KPI cards (stacking contract)", async () => {
+  const filterBar = await readFile(
+    join(WEB_ROOT, "components", "OverviewFilterBar.tsx"),
+    "utf8",
+  );
+  const dashboard = await readFile(join(WEB_ROOT, "components", "StatsDashboard.tsx"), "utf8");
+  const menu = await readFile(
+    join(WEB_ROOT, "components", "ProjectMultiSelect.tsx"),
+    "utf8",
+  );
+
+  // `.glass-panel` uses backdrop-filter, which establishes a stacking context:
+  // without a positioned positive z-index on the filter panel, that context is
+  // painted in DOM order and the later KPI cards cover the overflowing menu.
+  const sectionTag =
+    /<section[^>]*aria-label="Metrics filters"[^>]*>/.exec(filterBar)?.[0] ?? "";
+  assert.ok(sectionTag.includes("glass-panel"), "the filter panel keeps the glass surface");
+  assert.ok(/\brelative\b/.test(sectionTag), "the filter panel is positioned for z-index");
+  const zMatch = /\bz-(\d+)\b/.exec(sectionTag);
+  assert.ok(zMatch !== null, "the filter panel carries a positive z-index layer");
+  const zValue = Number(zMatch[1]);
+  assert.ok(
+    zValue >= 30,
+    `the filter panel z-index (${zValue}) must paint above the later KPI cards`,
+  );
+
+  const menuTag =
+    /<div[^>]*id=\{`\$\{idPrefix\}-panel`\}[^>]*>/.exec(menu)?.[0] ?? "";
+  assert.ok(
+    menuTag.includes("absolute") && menuTag.includes("z-20"),
+    "the dropdown menu keeps its own layer inside the lifted filter panel",
+  );
+
+  const filterIndex = dashboard.indexOf("<OverviewFilterBar");
+  const kpiIndex = dashboard.indexOf('aria-label="Key performance indicators"');
+  assert.ok(filterIndex >= 0 && kpiIndex > filterIndex, "KPI cards follow the filter bar in DOM order");
+  const kpiSectionStart = dashboard.lastIndexOf("<section", kpiIndex);
+  const kpiSectionEnd = dashboard.indexOf("</section>", kpiIndex);
+  assert.ok(kpiSectionStart >= 0 && kpiSectionEnd > kpiSectionStart);
+  assert.equal(
+    /\bz-\d+\b|\brelative\b/.test(dashboard.slice(kpiSectionStart, kpiSectionEnd)),
+    false,
+    "the KPI cards stay unpositioned, so the lifted filter panel paints above them",
+  );
 });
 
 test("CustomRangeDialog validates with the pure helper before submitting", async () => {

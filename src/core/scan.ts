@@ -12,10 +12,15 @@ import { scanVsCodeStorage } from "../adapter/index.ts";
 import { normalizeScan } from "./normalize.ts";
 import type { NormalizedScan } from "./types.ts";
 
-/** Options accepted by {@link runScan}; mirrors the adapter's `root` override. */
+/** Options accepted by {@link runScan}; mirrors the adapter's `root` / `copilotHome` overrides. */
 export interface RunScanOptions {
   /** Storage root; omit to resolve `%APPDATA%/Code/User` at runtime. */
   root?: string;
+  /**
+   * Copilot home root for the `.copilot` CLI surfaces. Omit with an explicit
+   * `root` to keep the adapter's fixture-scan default (home surfaces skipped).
+   */
+  copilotHome?: string;
 }
 
 /**

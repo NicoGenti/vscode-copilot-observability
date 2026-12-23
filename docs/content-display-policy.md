@@ -24,8 +24,10 @@ treated as instructions by the application or by any LLM review surface.
 ## 2. Retained content fields
 
 Exactly and only the shapes verified read-only on disk in Phase 0 (215 chat
-files, 214 requests, 5 832 response entries, 939 `toolCallRounds`). Anything not
-listed here is not modeled; unverified shapes stay untyped or absent (DR-11).
+files, 214 requests, 5 832 response entries, 939 `toolCallRounds`), plus the
+card-015 `events.jsonl` subset in § 2.6 (verified by the 2026-12-03 schema
+probe). Anything not listed here is not modeled; unverified shapes stay untyped
+or absent (DR-11).
 
 ### 2.1 Prompt side
 
@@ -73,6 +75,51 @@ Reasoning TEXT exists in exactly the two carriers above. The numeric counters
 `reasoning_tokens` / `reasoningTokens` keep their existing handling.
 `summaries[]` was absent in this dataset, so no field is invented from it.
 Absence of reasoning text is tolerated everywhere (em dash placeholder).
+
+### 2.6 `events.jsonl` virtual-turn steps (card 015 — added verified carrier)
+
+`events.jsonl` under `.copilot/session-state/<sessionId>/` is declared as an
+**added verified carrier source**. The schema probe of 2026-12-03 (read-only,
+one store) satisfies the § 2 verification bar; the shapes below are exactly the
+probe-verified keys, and anything else (other envelope types, unexpanded
+`reasoningBlocks.blocks` / `metadata.variables`, attachment asset content)
+stays unmodeled and is never displayed (DR-11).
+
+| Source | Verified shape | Retained as |
+| --- | --- | --- |
+| Envelope | `id` (36), `type`, `agentId` (36), `parentId` (36), `timestamp`/`occurredAt` ISO, `data` | structural header; `data` kept wholesale, never displayed |
+| `system.message` | `content`, `messageId`, `turnId` | system step (`role: "system"`): body text; no token counts are derived |
+| `user.message` | `content`, `attachments[{type,path,displayName,assetId,mimeType,byteLength}]`, `messageId`, `turnId`, `interactionId`, `parentAgentTaskId` | user step: body text; attachments as metadata only (never asset content) |
+| `assistant.message` | `content` (empty is legal), `reasoningText`, `toolRequests[{toolCallId,name,arguments,…}]`, `messageId`, `model` | assistant step: body text, reasoning text and tool requests |
+| `tool.execution_start` / `tool.execution_complete` | `toolCallId`, `toolName`, `arguments`, `success`, `result{content,detailedContent,structuredContent}`, `error`, `fileEdits`, `shellExecution` | tool step: name, JSON arguments, result/error text, success flag |
+| `assistant.turn_start` / `assistant.turn_end` | `turnId`, `interactionId`, `agentMode`, `parentToolCallId` | turn grouping only (no step) |
+
+Join and honesty rules (unchanged by display):
+
+- **J1** usage ↔ turn via `(session_id, turn_index)` is the PRIMARY attach for
+  the per-turn aggregate metrics; the `turns` table stays unread.
+- **J3** timestamp window ≤ 1 s is the ONLY event-turn ↔ turn correlation. The
+  49 rows outside the window in the probe stay **metric-only**: never widened,
+  never step-attributed, never dropped from the aggregate.
+- **J2** (`event_id` ↔ `events.id` / `interactionId`) is rejected and unused.
+- Token counters and elapsed time are a **SUM** over that turn's usage rows; the server labels
+  the aggregate width (`usageRows`) and no step is ever presented as
+  usage-attributed. `waitMs` is the turn's **MAX** row wait (never a sum),
+  so aggregation cannot fabricate a p90 above the default budget (fix P1-1);
+  `totalElapsedMs` keeps the SUM. The numeric `usageByModel` vector preserves
+  the per-model token breakdown of a mixed-model turn (fix P1-2).
+
+Display treatment (through the existing gates only, § 3): each virtual turn
+renders a step list with a role badge (`user`/`assistant`/`system`/`tool`), the
+`events.jsonl` id, the timestamp, expandable inert text (native
+`details`/`summary`, `TextBlock` + `Load full step text`) and, where present,
+reasoning text and tool rows (name, parsed + pretty-printed JSON arguments,
+result text, ok/failed marker). Steps obey § 5 verbatim: inert text, no HTML or
+Markdown interpretation, no `eval`; the § 6 constants bound every preview and
+page the full step through the same content sub-route. The empty state is shown
+only when a turn has neither steps nor any legacy carrier; a turn with usage but
+zero attached events keeps `content: null` — the honest metric-only state, not
+a bug, and not a reason to widen the window.
 
 ## 3. Display controls
 

@@ -39,6 +39,19 @@ export function trajectoryIsScrollable(rowCount: number): boolean {
   return Number.isFinite(rowCount) && rowCount > TRAJECTORY_VISIBLE_ITEMS;
 }
 
+/**
+ * Card 022 P2: keep only the requests attributed to one structural agent id.
+ * A missing or empty agent id matches nothing, so the subagent modal degrades
+ * to its honest empty state instead of listing the parent's other requests.
+ */
+export function filterRequestsByAgent(
+  requests: readonly RedactedRequest[],
+  agentId: string | null | undefined,
+): RedactedRequest[] {
+  if (agentId === null || agentId === undefined || agentId.length === 0) return [];
+  return requests.filter((request) => request.agentId === agentId);
+}
+
 /** Total tokens for one request, degrading to prompt + output, else null. */
 export function requestTokenTotal(request: Pick<RedactedRequest, "usage">): number | null {
   const usage = request.usage;
@@ -107,67 +120,6 @@ export function summarizeVotes(
     else down += 1;
   }
   return { up, down, none };
-}
-
-/** Sum of available request token totals (absent counters contribute 0). */
-export function requestTokenSum(requests: readonly RedactedRequest[]): number {
-  let total = 0;
-  for (const request of requests) {
-    total += requestTokenTotal(request) ?? 0;
-  }
-  return total;
-}
-
-/** Client-side token-distribution sums for the session-detail cards (R8). */
-export interface TokenBreakdown {
-  promptTokens: number | null;
-  outputTokens: number | null;
-  cachedTokens: number | null;
-  reasoningTokens: number | null;
-  /**
-   * Sum of {@link requestTokenTotal}: an authoritative `totalTokens` when
-   * reported, else prompt + output. Null when no request yields a total.
-   */
-  totalTokens: number | null;
-}
-
-/**
- * Sum one counter across requests. Absent (`null`/non-finite) counters are
- * skipped, and a counter no request reported stays `null` so the UI renders the
- * em dash instead of a `0` that would masquerade as data. `null` in the output
- * is therefore distinct from a genuine zero sum.
- */
-function sumCounter(values: readonly (number | null)[]): number | null {
-  let total = 0;
-  let seen = false;
-  for (const value of values) {
-    if (value === null || !Number.isFinite(value)) continue;
-    total += value;
-    seen = true;
-  }
-  return seen ? total : null;
-}
-
-/**
- * Per-token sums used by the Advanced token-distribution cards. Each field is
- * independent: a request without usage contributes nothing, and a counter no
- * request carried stays `null`. When no request carries usage at all, every
- * field is `null`.
- */
-export function requestTokenBreakdown(
-  requests: readonly RedactedRequest[],
-): TokenBreakdown {
-  const usages = requests
-    .map((request) => request.usage)
-    .filter((usage): usage is TokenUsage => usage !== null);
-
-  return {
-    promptTokens: sumCounter(usages.map((usage) => usage.promptTokens)),
-    outputTokens: sumCounter(usages.map((usage) => usage.outputTokens)),
-    cachedTokens: sumCounter(usages.map((usage) => usage.cachedTokens)),
-    reasoningTokens: sumCounter(usages.map((usage) => usage.reasoningTokens)),
-    totalTokens: sumCounter(requests.map((request) => requestTokenTotal(request))),
-  };
 }
 
 /** Paged-list state: clamped page plus the bounds the switcher disables on. */
@@ -368,62 +320,3 @@ export function sessionP90WaitMs(
 
 /* ---------------------------------------------------- per-model breakdown */
 
-/** One row of the per-model token breakdown. */
-export interface ModelTokenBreakdown {
-  modelId: string;
-  promptTokens: number | null;
-  outputTokens: number | null;
-  cachedTokens: number | null;
-  reasoningTokens: number | null;
-  totalTokens: number | null;
-}
-
-/** Alias so callers can refer to a single row by either name. */
-export type ModelTokenBreakdownItem = ModelTokenBreakdown;
-
-/**
- * Group requests by raw `modelId` (empty id → `"unknown"`) and sum each token
- * counter independently. Each field follows the same `sumCounter` semantics as
- * {@link requestTokenBreakdown}: a counter reported by no request in the group
- * stays `null`. Rows are sorted ascending by `modelId`.
- */
-export function modelTokenBreakdown(
-  requests: readonly RedactedRequest[],
-): ModelTokenBreakdown[] {
-  const groups = new Map<string, RedactedRequest[]>();
-  for (const request of requests) {
-    const key = request.modelId.length === 0 ? "unknown" : request.modelId;
-    const existing = groups.get(key);
-    if (existing === undefined) {
-      groups.set(key, [request]);
-    } else {
-      existing.push(request);
-    }
-  }
-
-  const rows: ModelTokenBreakdown[] = [];
-  for (const [modelId, group] of groups) {
-    const usages = group
-      .map((request) => request.usage)
-      .filter((usage): usage is TokenUsage => usage !== null);
-
-    rows.push({
-      modelId,
-      promptTokens: sumCounter(usages.map((usage) => usage.promptTokens)),
-      outputTokens: sumCounter(usages.map((usage) => usage.outputTokens)),
-      cachedTokens: sumCounter(usages.map((usage) => usage.cachedTokens)),
-      reasoningTokens: sumCounter(usages.map((usage) => usage.reasoningTokens)),
-      totalTokens: sumCounter(group.map((request) => requestTokenTotal(request))),
-    });
-  }
-
-  rows.sort((a, b) => (a.modelId < b.modelId ? -1 : a.modelId > b.modelId ? 1 : 0));
-  return rows.filter(
-    (row) =>
-      row.promptTokens !== null ||
-      row.outputTokens !== null ||
-      row.cachedTokens !== null ||
-      row.reasoningTokens !== null ||
-      row.totalTokens !== null,
-  );
-}
