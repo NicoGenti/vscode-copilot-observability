@@ -3,11 +3,14 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import * as vscode from "vscode";
 import { OPEN_DASHBOARD_COMMAND, OPEN_DASHBOARD_TITLE } from "./commands.ts";
-import { createDashboardPanel } from "./dashboard-panel.ts";
+import { createDashboardPanel, revealOrCreatePanel } from "./dashboard-panel.ts";
 import { createStructuralLog, startDashboardSession } from "./dashboard-session.ts";
 import { resolveExtensionScanOptions } from "./scan-root.ts";
 
 const NONCE_BYTES = 16;
+
+/** The single dashboard panel; a second command invocation reveals it. */
+let activePanel: vscode.WebviewPanel | undefined;
 
 /**
  * Extension entry point (bundled to `extension/dist/extension.cjs`).
@@ -40,10 +43,18 @@ export function activate(context: vscode.ExtensionContext): void {
           copilotHome: resolved.options.copilotHome,
           log: createStructuralLog((line) => console.log(line)),
         });
-        createDashboardPanel({
-          session,
-          nonce: randomBytes(NONCE_BYTES).toString("base64"),
-        });
+        const { panel, created } = revealOrCreatePanel(activePanel, () =>
+          createDashboardPanel({
+            session,
+            nonce: randomBytes(NONCE_BYTES).toString("base64"),
+          }),
+        );
+        if (created) {
+          activePanel = panel;
+          panel.onDidDispose(() => {
+            if (activePanel === panel) activePanel = undefined;
+          });
+        }
       } catch {
         void vscode.window.showErrorMessage(
           `${OPEN_DASHBOARD_TITLE}: could not start the local dashboard server.`,

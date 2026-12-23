@@ -61,6 +61,7 @@ export async function startDashboardSession(
       uiDir: options.uiDir,
       ...(options.root === undefined ? {} : { root: options.root }),
       ...(options.copilotHome === undefined ? {} : { copilotHome: options.copilotHome }),
+      embeddedSession: true,
       ...(options.log === undefined ? {} : { log: options.log }),
     });
 

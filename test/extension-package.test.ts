@@ -219,6 +219,8 @@ test("extension workflow triggers and job graph stay build-and-audit only", () =
   assert.match(workflow, /^[ ]{2}check:\s*$/m);
   assert.match(workflow, /^[ ]{2}package:\s*$/m);
   assert.match(workflow, /^\s+needs:\s*check\s*$/m);
+  assert.ok(workflow.includes("npm run audit:extension:files"));
+  assert.ok(workflow.includes("npm run package:extension"));
 });
 
 test("extension workflow pins actions, runs the vsce recipe and never publishes", () => {
@@ -240,12 +242,17 @@ test("extension workflow pins actions, runs the vsce recipe and never publishes"
     "npm run build:extension",
     "node --test test/extension-bundle.test.ts",
     "node --test test/extension-package.test.ts",
-    "vsce ls",
-    "vsce package --allow-missing-repository --skip-license --no-dependencies",
+    "npm run audit:extension:files",
+    "npm run package:extension",
     "upload-artifact",
   ]) {
     assert.ok(workflow.includes(required), `workflow is missing: ${required}`);
   }
+  assert.equal(
+    /npx\s+(?:--no-install\s+)?vsce/i.test(workflow),
+    false,
+    "the workflow must invoke vsce through root npm scripts, never npx from extension/",
+  );
   assert.equal(/vsce\s+publish/i.test(workflow), false, "no publish step may exist");
   assert.equal(/VSCE_PAT/.test(workflow), false, "no publish token reference may exist");
   assert.equal(/secrets\./i.test(workflow), false, "no secret reference may exist");

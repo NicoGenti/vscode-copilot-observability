@@ -8,9 +8,9 @@ import { fileURLToPath } from "node:url";
  *
  * `resolveScanRoot` derives the `User` directory from the VS Code-provided
  * `globalStorageUri` (never `%APPDATA%`), accepts only a local `file:` URI and
- * verifies the `workspaceStorage` sibling directory exists. Only existence
- * checks run here — nothing is ever created or written (DR-1). Error messages
- * are structural: no path or storage internals are echoed (DR-2).
+ * verifies the candidate contains `globalStorage` or `workspaceStorage`. Only
+ * existence checks run here — nothing is ever created or written (DR-1). Error
+ * messages are structural: no path or storage internals are echoed (DR-2).
  */
 
 const FILE_SCHEME = "file";
@@ -33,9 +33,10 @@ export interface ResolveScanRootOptions {
  *
  * Accepts the VS Code extension-context shape (`.../User/globalStorage/<ext>`)
  * as well as the bare `globalStorage` directory URI; in both cases the nearest
- * candidate directory containing a `workspaceStorage` directory is the `User`
- * root. Fails structurally on a non-`file:` scheme, an empty path, or a missing
- * `workspaceStorage` sibling.
+ * existing candidate directory containing a `globalStorage` or
+ * `workspaceStorage` directory is the `User` root (a profile that never opened
+ * a workspace still has `globalStorage`). Fails structurally on a non-`file:`
+ * scheme, an empty path, or a candidate with neither storage directory.
  */
 export function resolveScanRoot(options: ResolveScanRootOptions): string {
   const storagePath = storagePathFromUri(options.globalStorageUri);
@@ -43,9 +44,15 @@ export function resolveScanRoot(options: ResolveScanRootOptions): string {
   const candidates =
     basename(parent) === GLOBAL_STORAGE_DIR ? [parent, dirname(parent)] : [parent];
   for (const candidate of candidates) {
-    if (isDirectory(join(candidate, WORKSPACE_STORAGE_DIR))) return candidate;
+    if (!isDirectory(candidate)) continue;
+    if (
+      isDirectory(join(candidate, GLOBAL_STORAGE_DIR)) ||
+      isDirectory(join(candidate, WORKSPACE_STORAGE_DIR))
+    ) {
+      return candidate;
+    }
   }
-  throw new Error("scan root is missing its workspaceStorage directory");
+  throw new Error("scan root is missing its globalStorage and workspaceStorage directories");
 }
 
 export interface ExtensionScanEnvironment {

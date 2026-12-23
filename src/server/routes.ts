@@ -110,6 +110,12 @@ export interface RouteContext {
   /** Copilot home override used by the boot scan and every rescan. */
   copilotHome?: string;
   /**
+   * When true, the session cookie is emitted with `SameSite=None; Secure;
+   * Partitioned` so the dashboard can be embedded in a VS Code webview iframe.
+   * Absent/false keeps the default `SameSite=Strict` cookie.
+   */
+  embeddedSession?: boolean;
+  /**
    * Rescan serialization flag (single-threaded event loop): `true` while a scan
    * is in flight, so a concurrent submission is rejected with 409 instead of
    * queueing an unbounded number of full scans.
@@ -408,7 +414,10 @@ async function handleLogin(
     return;
   }
 
-  const cookie = serializeSessionCookie(context.sessionSignature);
+  const cookie = serializeSessionCookie(
+    context.sessionSignature,
+    context.embeddedSession === true,
+  );
   if (formEncoded) {
     response.writeHead(303, {
       "Set-Cookie": cookie,
@@ -1834,13 +1843,17 @@ function readCookie(header: string | undefined, name: string): string | null {
   return null;
 }
 
-// Register notes 22/32: no Secure flag — DR-5 keeps transport loopback-only HTTP;
-// any future non-loopback transport must add TLS plus Secure here.
-function serializeSessionCookie(signature: string): string {
+// Register notes 22/32: the default cookie has no Secure flag — DR-5 keeps
+// transport loopback-only HTTP; any future non-loopback transport must add TLS
+// plus Secure here. The narrow embedded-session opt-in sets SameSite=None;
+// Secure; Partitioned (CHIPS) so a VS Code webview iframe on trustworthy
+// loopback can authenticate; the default Strict form stays byte-identical.
+function serializeSessionCookie(signature: string, embeddedSession = false): string {
   return [
     `${SESSION_COOKIE_NAME}=${signature}`,
     "HttpOnly",
-    "SameSite=Strict",
+    embeddedSession ? "SameSite=None" : "SameSite=Strict",
+    ...(embeddedSession ? ["Secure", "Partitioned"] : []),
     "Path=/",
     `Max-Age=${SESSION_COOKIE_MAX_AGE_SECONDS}`,
   ].join("; ");

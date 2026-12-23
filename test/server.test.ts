@@ -2549,3 +2549,91 @@ test("boot scan leaves the copilot home unset when copilotHome is undefined", as
     await rm(tempRoot, { recursive: true, force: true });
   }
 });
+
+test("embeddedSession opt-in emits a SameSite=None; Secure; Partitioned session cookie", async () => {
+  const previousSecret = getRedactionRunSecret();
+  const tempRoot = await mkdtemp(join(tmpdir(), "vscode-copilot-embedded-cookie-"));
+  let running: RunningServer | undefined;
+  try {
+    const root = join(tempRoot, "appdata", "Code", "User");
+    const tokenDir = join(tempRoot, "tokens");
+    await mkdir(root, { recursive: true });
+    await mkdir(tokenDir, { recursive: true });
+    running = await startServer({
+      host: "127.0.0.1",
+      port: 0,
+      root,
+      uiDir: join(tempRoot, "dist", "ui"),
+      tokenDir,
+      embeddedSession: true,
+      log: () => undefined,
+    });
+
+    const login = await fetch(new URL("/login", running.url), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ token: running.token }),
+    });
+    assert.equal(login.status, 200);
+    const setCookie = login.headers.get("set-cookie");
+    assert.ok(setCookie !== null, "login must set the session cookie");
+    assert.match(setCookie, /HttpOnly/);
+    assert.match(setCookie, /SameSite=None/);
+    assert.match(setCookie, /(?:^|; )Secure(?:;|$)/);
+    assert.match(setCookie, /(?:^|; )Partitioned(?:;|$)/);
+    assert.match(setCookie, /Path=\//);
+    assert.match(setCookie, /Max-Age=\d+/);
+    assert.equal(/SameSite=Strict/i.test(setCookie), false);
+  } finally {
+    await running?.close();
+    configureRedaction({ runSecret: previousSecret, showProjectPaths: true });
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("rescan keeps forwarding copilotHome to runScan", async () => {
+  const previousSecret = getRedactionRunSecret();
+  const tempRoot = await mkdtemp(join(tmpdir(), "vscode-copilot-home-rescan-"));
+  let running: RunningServer | undefined;
+  try {
+    const root = join(tempRoot, "appdata", "Code", "User");
+    const home = join(tempRoot, "home");
+    const tokenDir = join(tempRoot, "tokens");
+    await mkdir(root, { recursive: true });
+    await mkdir(tokenDir, { recursive: true });
+    await buildSqliteFixture(
+      join(home, ".copilot", "session-store.db"),
+      "copilot-cli-session-store-v10.sql",
+    );
+    running = await startServer({
+      host: "127.0.0.1",
+      port: 0,
+      root,
+      copilotHome: home,
+      uiDir: join(tempRoot, "dist", "ui"),
+      tokenDir,
+      log: () => undefined,
+    });
+
+    const login = await fetch(new URL("/login", running.url), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ token: running.token }),
+    });
+    const cookie = login.headers.get("set-cookie")?.split(";")[0] ?? "";
+    assert.ok(cookie.startsWith("session="), "login must set the session cookie");
+
+    const rescan = await fetch(new URL("/api/rescan", running.url), {
+      method: "POST",
+      headers: { cookie },
+    });
+    assert.equal(rescan.status, 200);
+    const body = (await rescan.json()) as { ok: boolean; sessions: number };
+    assert.equal(body.ok, true);
+    assert.ok(body.sessions > 0, "rescan must keep forwarding copilotHome to runScan");
+  } finally {
+    await running?.close();
+    configureRedaction({ runSecret: previousSecret, showProjectPaths: true });
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});

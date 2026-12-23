@@ -85,6 +85,12 @@ export interface ServerOptions {
    * the current working directory. See {@link resolveUiDir}.
    */
   uiDir?: string;
+  /**
+   * Opt-in for embedding the dashboard inside a VS Code webview iframe: emits
+   * the session cookie with `SameSite=None; Secure; Partitioned` instead of the
+   * default `SameSite=Strict`. Default off (npm/CLI path unchanged).
+   */
+  embeddedSession?: boolean;
   /** Token-file directory; defaults to `defaultTokenDir()` in the user profile. */
   tokenDir?: string;
   /**
@@ -213,6 +219,7 @@ export async function startServer(options: ServerOptions = {}): Promise<RunningS
         normalized,
         scanRoot,
         ...(copilotHome === undefined ? {} : { copilotHome }),
+        ...(options.embeddedSession === true ? { embeddedSession: true } : {}),
       }),
     );
     await listen(listeningServer, port, host);

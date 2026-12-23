@@ -32,5 +32,9 @@ a one-time token, and makes no outbound requests. No telemetry is collected or
 transmitted. Chat content stays local and is redacted according to the content
 display policy.
 
+The extension resolves the `.copilot` home from the user profile and does not
+honour a custom `COPILOT_HOME` environment override; parity with the shipped CLI
+under that override is out of scope of card 026.
+
 The fate of the npm distribution (coexist or deprecate) is a pending owner
 decision and is not settled by the extension.

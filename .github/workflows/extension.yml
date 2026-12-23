@@ -64,15 +64,10 @@ jobs:
         run: npm run build:extension
 
       - name: List the files that will be packaged (vsce ls audit)
-        working-directory: extension
-        run: npx --no-install vsce ls
+        run: npm run audit:extension:files
 
       - name: Package the .vsix (no dependencies, no interactive prompts)
-        run: |
-          set -euo pipefail
-          mkdir -p dist-extension
-          cd extension
-          npx --no-install vsce package --allow-missing-repository --skip-license --no-dependencies -o ../dist-extension/vscode-copilot-observability.vsix
+        run: npm run package:extension
 
       - name: Audit the packaged .vsix
         run: node --test test/extension-package.test.ts

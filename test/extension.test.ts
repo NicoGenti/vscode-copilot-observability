@@ -178,7 +178,14 @@ test("dashboard session starts the existing server on loopback with uiDir and no
   assert.equal(captured.length, 1);
   const options = captured[0];
   assert.ok(options !== undefined);
-  assert.deepEqual(Object.keys(options).sort(), ["host", "log", "port", "uiDir"]);
+  assert.deepEqual(Object.keys(options).sort(), [
+    "embeddedSession",
+    "host",
+    "log",
+    "port",
+    "uiDir",
+  ]);
+  assert.equal(options.embeddedSession, true, "the embedded webview session opts into the iframe cookie");
   assert.equal(options.host, "127.0.0.1");
   assert.equal(options.port, 0);
   assert.equal(options.uiDir, uiDir);
@@ -395,6 +402,54 @@ test("dashboard panel contract: options, csp-bound html and exactly-once dispose
   assert.equal(closeCalls, 1, "panel dispose closes the session exactly once");
 });
 
+test("dashboard panel contract: a second open reveals the existing panel without creating another", async () => {
+  Object.defineProperty(globalThis, "__vscodeFake", {
+    value: { ViewColumn: { Active: -1 }, window: {} },
+    configurable: true,
+  });
+  registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === "vscode") {
+        const source =
+          "export const ViewColumn = globalThis.__vscodeFake.ViewColumn; " +
+          "export const window = globalThis.__vscodeFake.window;";
+        return {
+          url: `data:text/javascript,${encodeURIComponent(source)}`,
+          shortCircuit: true,
+        };
+      }
+      return nextResolve(specifier, context);
+    },
+  });
+
+  const { revealOrCreatePanel } = await import("../src/extension/dashboard-panel.ts");
+  const revealed: Array<number | undefined> = [];
+  const existing = {
+    reveal: (viewColumn?: number) => {
+      revealed.push(viewColumn);
+    },
+  };
+  let createCalls = 0;
+  const outcome = revealOrCreatePanel(existing, () => {
+    createCalls += 1;
+    throw new Error("must not create a second panel");
+  });
+  assert.equal(outcome.created, false);
+  assert.equal(outcome.panel, existing);
+  assert.deepEqual(revealed, [-1], "the existing panel is revealed in ViewColumn.Active");
+  assert.equal(createCalls, 0, "no second panel is created");
+
+  const fresh = { reveal: () => undefined };
+  let freshCalls = 0;
+  const created = revealOrCreatePanel(undefined, () => {
+    freshCalls += 1;
+    return fresh;
+  });
+  assert.equal(created.created, true);
+  assert.equal(created.panel, fresh);
+  assert.equal(freshCalls, 1);
+});
+
 test("the embedded server login response carries no frame-blocking headers", async (t) => {
   const { scanRoot, uiDir, tokenDir } = await createSyntheticSessionRoot(t);
   await writeFile(join(uiDir, "index.html"), "<!doctype html><title>test</title>\n");
@@ -429,7 +484,10 @@ interface ScanRootTree {
   homeDir: string;
 }
 
-async function createScanRootTree(t: TempCleanup): Promise<ScanRootTree> {
+async function createScanRootTree(
+  t: TempCleanup,
+  options: { createGlobalStorage?: boolean } = {},
+): Promise<ScanRootTree> {
   const tempRoot = await mkdtemp(join(tmpdir(), "vsc-obs-scan-root-"));
   t.after(async () => {
     await rm(tempRoot, { recursive: true, force: true });
@@ -437,38 +495,54 @@ async function createScanRootTree(t: TempCleanup): Promise<ScanRootTree> {
   const userDir = join(tempRoot, "User");
   const globalStorage = join(userDir, "globalStorage");
   const homeDir = join(tempRoot, "home");
-  await mkdir(globalStorage, { recursive: true });
+  await mkdir(userDir, { recursive: true });
+  if (options.createGlobalStorage !== false) {
+    await mkdir(globalStorage, { recursive: true });
+  }
   await mkdir(homeDir, { recursive: true });
   return { tempRoot, userDir, globalStorage, homeDir };
 }
 
 test("resolveScanRoot returns the User directory and normalizes trailing separators", async (t) => {
-  const { userDir, globalStorage } = await createScanRootTree(t);
-  await mkdir(join(userDir, "workspaceStorage"), { recursive: true });
+  const withWorkspace = await createScanRootTree(t, { createGlobalStorage: false });
+  await mkdir(join(withWorkspace.userDir, "workspaceStorage"), { recursive: true });
 
   const fromObject = resolveScanRoot({
-    globalStorageUri: { scheme: "file", fsPath: globalStorage },
+    globalStorageUri: { scheme: "file", fsPath: withWorkspace.globalStorage },
   });
-  assert.equal(fromObject, userDir);
+  assert.equal(fromObject, withWorkspace.userDir);
   assert.equal(
-    resolveScanRoot({ globalStorageUri: { scheme: "file", fsPath: `${globalStorage}${sep}` } }),
-    userDir,
+    resolveScanRoot({
+      globalStorageUri: { scheme: "file", fsPath: `${withWorkspace.globalStorage}${sep}` },
+    }),
+    withWorkspace.userDir,
     "a trailing separator resolves to the same directory",
   );
   assert.equal(
     resolveScanRoot({
       globalStorageUri: {
         scheme: "file",
-        fsPath: join(globalStorage, "publisher.extension"),
+        fsPath: join(withWorkspace.globalStorage, "publisher.extension"),
       },
     }),
-    userDir,
+    withWorkspace.userDir,
     "the extension-scoped globalStorage path still resolves the User directory",
+  );
+
+  const globalStorageOnly = await createScanRootTree(t);
+  assert.equal(
+    resolveScanRoot({
+      globalStorageUri: { scheme: "file", fsPath: globalStorageOnly.globalStorage },
+    }),
+    globalStorageOnly.userDir,
+    "a profile with globalStorage only (never opened a workspace) is accepted",
   );
 });
 
-test("resolveScanRoot fails structurally without workspaceStorage and on non-file schemes", async (t) => {
-  const { tempRoot, userDir, globalStorage } = await createScanRootTree(t);
+test("resolveScanRoot fails structurally when neither storage dir exists and on non-file schemes", async (t) => {
+  const { tempRoot, globalStorage } = await createScanRootTree(t, {
+    createGlobalStorage: false,
+  });
 
   let missingMessage = "";
   try {
@@ -477,10 +551,11 @@ test("resolveScanRoot fails structurally without workspaceStorage and on non-fil
     assert.ok(error instanceof Error);
     missingMessage = error.message;
   }
+  assert.match(missingMessage, /globalStorage/);
   assert.match(missingMessage, /workspaceStorage/);
   assert.equal(missingMessage.includes(tempRoot), false, "structural errors never echo paths");
 
-  await mkdir(join(userDir, "workspaceStorage"), { recursive: true });
+  await mkdir(globalStorage, { recursive: true });
   assert.throws(
     () =>
       resolveScanRoot({
@@ -555,12 +630,14 @@ test("dashboard session forwards root and copilotHome to the server starter", as
   assert.ok(options !== undefined);
   assert.deepEqual(Object.keys(options).sort(), [
     "copilotHome",
+    "embeddedSession",
     "host",
     "log",
     "port",
     "root",
     "uiDir",
   ]);
+  assert.equal(options.embeddedSession, true);
   assert.equal(options.root, scanRoot, "the resolved VS Code storage root is forwarded");
   assert.equal(
     options.copilotHome,

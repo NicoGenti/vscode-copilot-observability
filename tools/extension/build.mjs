@@ -34,10 +34,16 @@ await build({
   configFile: join(repoRoot, "vite.extension.config.ts"),
 });
 
+const extensionBundle = join(extensionDir, "dist", "extension.cjs");
+if (!existsSync(extensionBundle)) {
+  throw new Error("extension bundle is missing after the vite build");
+}
+
 rmSync(extensionDistUiDir, { recursive: true, force: true });
 cpSync(distUiDir, extensionDistUiDir, { recursive: true });
 cpSync(join(repoRoot, "LICENSE"), join(extensionDir, "LICENSE"));
 cpSync(join(repoRoot, "CHANGELOG.md"), join(extensionDir, "CHANGELOG.md"));
 mkdirSync(distExtensionDir, { recursive: true });
+rmSync(join(distExtensionDir, "vscode-copilot-observability.vsix"), { force: true });
 
 stdout.write("extension build ready: dist/extension.cjs, dist-ui assets and docs copied\n");

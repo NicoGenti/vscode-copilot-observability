@@ -16,6 +16,26 @@ export interface CreateDashboardPanelOptions {
   nonce: string;
 }
 
+export interface DashboardPanelHandle {
+  reveal(viewColumn: vscode.ViewColumn): void;
+}
+
+/**
+ * Single-panel rule: reveal the existing panel (in `ViewColumn.Active`) when
+ * one is open, otherwise create one. The caller keeps the module-level
+ * reference and clears it on dispose.
+ */
+export function revealOrCreatePanel<T extends DashboardPanelHandle>(
+  existing: T | undefined,
+  create: () => T,
+): { panel: T; created: boolean } {
+  if (existing !== undefined) {
+    existing.reveal(vscode.ViewColumn.Active);
+    return { panel: existing, created: false };
+  }
+  return { panel: create(), created: true };
+}
+
 export function createDashboardPanel({
   session,
   nonce,
