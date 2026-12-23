@@ -5,7 +5,7 @@ import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { startServer, type ServerOptions } from "../src/server/index.ts";
 import {
@@ -537,6 +537,59 @@ test("resolveScanRoot returns the User directory and normalizes trailing separat
     globalStorageOnly.userDir,
     "a profile with globalStorage only (never opened a workspace) is accepted",
   );
+});
+
+test("resolveScanRoot accepts the real desktop VS Code vscode-userdata globalStorageUri shape", async (t) => {
+  const { userDir, globalStorage, homeDir } = await createScanRootTree(t);
+
+  // Desktop VS Code exposes context.globalStorageUri with scheme
+  // "vscode-userdata" (the file-backed user-data provider), not "file".
+  const prototypeUri = Object.create({
+    get scheme(): string {
+      return "vscode-userdata";
+    },
+    get fsPath(): string {
+      return globalStorage;
+    },
+  }) as { scheme: string; fsPath: string };
+  assert.equal(resolveScanRoot({ globalStorageUri: prototypeUri }), userDir);
+  assert.equal(
+    resolveScanRoot({
+      globalStorageUri: {
+        scheme: "vscode-userdata",
+        fsPath: join(globalStorage, "undefined.vscode-copilot-observability"),
+      },
+    }),
+    userDir,
+    "the real extension-scoped globalStorage URI (no publisher id yet) is accepted",
+  );
+  assert.equal(
+    resolveScanRoot({ globalStorageUri: { scheme: "FILE", fsPath: globalStorage } }),
+    userDir,
+    "the scheme comparison is case-insensitive",
+  );
+
+  const encodedFileHref = pathToFileURL(globalStorage).href.replace(
+    /^file:\/\/\/([A-Za-z]):/,
+    (_match, drive: string) => `file:///${drive.toLowerCase()}%3A`,
+  );
+  assert.equal(
+    resolveScanRoot({ globalStorageUri: encodedFileHref }),
+    userDir,
+    "the percent-encoded file:// string form resolves through fileURLToPath",
+  );
+  const encodedUserDataHref = encodedFileHref.replace(/^file:/, "vscode-userdata:");
+  assert.equal(
+    resolveScanRoot({ globalStorageUri: encodedUserDataHref }),
+    userDir,
+    "the percent-encoded vscode-userdata: string form resolves too",
+  );
+
+  const accepted = resolveExtensionScanOptions({
+    globalStorageUri: prototypeUri,
+    home: homeDir,
+  });
+  assert.deepEqual(accepted, { ok: true, options: { root: userDir, copilotHome: homeDir } });
 });
 
 test("resolveScanRoot fails structurally when neither storage dir exists and on non-file schemes", async (t) => {

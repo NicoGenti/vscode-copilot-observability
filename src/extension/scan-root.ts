@@ -7,13 +7,20 @@ import { fileURLToPath } from "node:url";
  * Phase 3).
  *
  * `resolveScanRoot` derives the `User` directory from the VS Code-provided
- * `globalStorageUri` (never `%APPDATA%`), accepts only a local `file:` URI and
- * verifies the candidate contains `globalStorage` or `workspaceStorage`. Only
- * existence checks run here — nothing is ever created or written (DR-1). Error
- * messages are structural: no path or storage internals are echoed (DR-2).
+ * `globalStorageUri` (never `%APPDATA%`), accepts only a local desktop
+ * `file:` / `vscode-userdata:` URI and verifies the candidate contains
+ * `globalStorage` or `workspaceStorage`. Only existence checks run here —
+ * nothing is ever created or written (DR-1). Error messages are structural: no
+ * path or storage internals are echoed (DR-2).
  */
 
-const FILE_SCHEME = "file";
+/**
+ * Local desktop VS Code user-data schemes: `file` and the desktop-only
+ * `vscode-userdata` scheme (the file-backed user-data provider VS Code uses
+ * for `context.globalStorageUri`; its `fsPath` is the real local path). Remote
+ * and other non-local schemes stay refused.
+ */
+const LOCAL_FILE_SCHEMES = new Set(["file", "vscode-userdata"]);
 const GLOBAL_STORAGE_DIR = "globalStorage";
 const WORKSPACE_STORAGE_DIR = "workspaceStorage";
 
@@ -100,19 +107,41 @@ export function resolveExtensionScanOptions(
 
 function storagePathFromUri(uri: ScanRootUri | string): string {
   if (typeof uri === "string") {
-    if (!uri.startsWith("file://")) throw new Error("scan root requires a file: URI");
+    const schemeMatch = /^([A-Za-z][A-Za-z0-9+.-]*):/.exec(uri);
+    const scheme = schemeMatch?.[1]?.toLowerCase();
+    if (schemeMatch === null || scheme === undefined || !LOCAL_FILE_SCHEMES.has(scheme)) {
+      throw new Error("scan root requires a file: URI");
+    }
+    const rest = uri.slice(schemeMatch[0].length);
+    const fileUrl =
+      scheme === "file" ? `file:${rest}` : `file:///${rest.replace(/^\/+/, "")}`;
     let fromUri: string;
     try {
-      fromUri = fileURLToPath(uri);
+      fromUri = fileURLToPath(fileUrl);
     } catch {
       throw new Error("scan root requires a valid file: URI");
     }
     if (fromUri.length === 0) throw new Error("scan root path is empty");
-    return resolve(fromUri);
+    return normalizeAbsolutePath(fromUri);
   }
-  if (uri.scheme !== FILE_SCHEME) throw new Error("scan root requires a file: URI");
-  if (uri.fsPath.length === 0) throw new Error("scan root path is empty");
-  return resolve(uri.fsPath);
+  if (uri === null || typeof uri !== "object") {
+    throw new Error("scan root requires a file: URI");
+  }
+  const scheme = typeof uri.scheme === "string" ? uri.scheme.trim().toLowerCase() : "";
+  if (!LOCAL_FILE_SCHEMES.has(scheme)) throw new Error("scan root requires a file: URI");
+  if (typeof uri.fsPath !== "string" || uri.fsPath.length === 0) {
+    throw new Error("scan root path is empty");
+  }
+  return normalizeAbsolutePath(uri.fsPath);
+}
+
+/** `resolve` plus a consistent Windows drive-letter case for deterministic roots. */
+function normalizeAbsolutePath(path: string): string {
+  const resolved = resolve(path);
+  if (process.platform !== "win32") return resolved;
+  return /^[a-z]:/.test(resolved)
+    ? `${resolved.charAt(0).toUpperCase()}${resolved.slice(1)}`
+    : resolved;
 }
 
 function isDirectory(path: string): boolean {
